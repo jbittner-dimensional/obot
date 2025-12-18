@@ -26,16 +26,29 @@ type GitHubRepoInfo struct {
 
 func isGitHubURL(catalogURL string) bool {
 	u, err := url.Parse(catalogURL)
-	return err == nil && u.Host == "github.com"
+	if err != nil {
+		return false
+	}
+	// Accept github.com or any GitHub Enterprise Server instance
+	// GitHub Enterprise URLs typically follow the pattern: github.enterprise.com
+	return u.Host == "github.com" || strings.Contains(u.Host, "github")
 }
 
 // checkRepoSize checks the repository size using GitHub API before cloning
-func checkRepoSize(org, repo string, maxSizeMB int) error {
+func checkRepoSize(host, org, repo string, maxSizeMB int) error {
 	if org == "obot-platform" {
 		return nil
 	}
 
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s", org, repo)
+	// Construct API URL based on GitHub type
+	var apiURL string
+	if host == "github.com" {
+		// Public GitHub
+		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/%s", org, repo)
+	} else {
+		// GitHub Enterprise Server - API is at /api/v3/
+		apiURL = fmt.Sprintf("https://%s/api/v3/repos/%s/%s", host, org, repo)
+	}
 
 	// Create HTTP client with timeout
 	client := &http.Client{
@@ -148,14 +161,15 @@ func readGitHubCatalog(catalogURL string) ([]types.MCPServerCatalogEntryManifest
 		return nil, fmt.Errorf("invalid GitHub URL: %w", err)
 	}
 
-	// Should not be possible, but check anyway.
-	if u.Host != "github.com" {
+	// Verify it's a GitHub URL (public or enterprise)
+	if !isGitHubURL(catalogURL) {
 		return nil, fmt.Errorf("not a GitHub URL: %s", catalogURL)
 	}
 
+	host := u.Host
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) < 2 {
-		return nil, fmt.Errorf("invalid GitHub URL format, expected github.com/org/repo")
+		return nil, fmt.Errorf("invalid GitHub URL format, expected %s/org/repo", host)
 	}
 	org, repo := parts[0], parts[1]
 	branch := "main"
@@ -169,7 +183,7 @@ func readGitHubCatalog(catalogURL string) ([]types.MCPServerCatalogEntryManifest
 
 	// Check repository size before cloning (limit to 100 MB)
 	const maxRepoSizeMB = 100
-	if err := checkRepoSize(org, repo, maxRepoSizeMB); err != nil {
+	if err := checkRepoSize(host, org, repo, maxRepoSizeMB); err != nil {
 		return nil, fmt.Errorf("repository size check failed: %w", err)
 	}
 
@@ -180,8 +194,8 @@ func readGitHubCatalog(catalogURL string) ([]types.MCPServerCatalogEntryManifest
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Clone the repository
-	cloneURL := fmt.Sprintf("https://github.com/%s/%s.git", org, repo)
+	// Clone the repository - works for both public GitHub and GitHub Enterprise
+	cloneURL := fmt.Sprintf("https://%s/%s/%s.git", host, org, repo)
 
 	// Set up clone options
 	cloneOptions := &git.CloneOptions{

@@ -71,6 +71,20 @@ You will need to create an OAuth App in GitHub following these [instructions](ht
 
 You can view the source code for GitHub provider in this [repo](https://github.com/obot-platform/tools).
 
+#### GitHub Enterprise Server
+
+If you're using GitHub Enterprise Server instead of public GitHub.com, you can configure Obot to use your enterprise instance by providing the **GitHub Enterprise URL** field during OAuth app configuration.
+
+**Example:** If your GitHub Enterprise Server is hosted at `https://github.enterprise.com`, enter that URL in the GitHub Enterprise URL field.
+
+When configured:
+- OAuth endpoints will automatically be set to your enterprise instance (e.g., `https://github.enterprise.com/login/oauth/authorize`)
+- API calls will use your enterprise instance's API (e.g., `https://github.enterprise.com/api/v3/`)
+- MCP server catalogs can be loaded from repositories hosted on your enterprise instance
+
+**Environment Variables:**
+- `GITHUB_AUTH_TOKEN`: Optional token for authenticating API calls to your GitHub Enterprise instance (e.g., for checking repository sizes before cloning catalogs)
+
 ### Google
 
 Follow the instructions [here](https://developers.google.com/identity/protocols/oauth2/web-server#creatingcred) to create the OAuth app for Obot.
