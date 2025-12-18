@@ -46,6 +46,8 @@ type OAuthAppManifest struct {
 	InstanceURL string `json:"instanceURL,omitempty"`
 	// This field is used for GitLab enterprise instances
 	GitLabBaseURL string `json:"gitlabBaseURL,omitempty"`
+	// This field is used for GitHub Enterprise Server instances
+	GitHubEnterpriseURL string `json:"githubEnterpriseURL,omitempty"`
 	// AuthorizationServerURL is the URL used in the MCP oauth flow
 	AuthorizationServerURL string `json:"authorizationServerURL,omitempty"`
 }

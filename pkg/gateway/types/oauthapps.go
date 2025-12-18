@@ -89,8 +89,30 @@ func ValidateAndSetDefaultsOAuthAppManifest(r *types.OAuthAppManifest, create bo
 		defaultAuthURL = GoogleAuthorizeURL
 		defaultTokenURL = GoogleTokenURL
 	case types.OAuthAppTypeGitHub:
-		defaultAuthURL = GitHubAuthorizeURL
-		defaultTokenURL = GitHubTokenURL
+		githubAuthorizeFragment := "/login/oauth/authorize"
+		githubTokenFragment := "/login/oauth/access_token"
+
+		// Default to public GitHub if no enterprise URL is provided
+		baseURL := "https://github.com"
+		if r.GitHubEnterpriseURL != "" {
+			u, err := url.Parse(r.GitHubEnterpriseURL)
+			if err != nil {
+				errs = append(errs, err)
+				break
+			}
+			if u.Scheme == "" {
+				u.Scheme = "https"
+			}
+			baseURL = u.String()
+		}
+
+		var err error
+		if r.AuthURL, err = url.JoinPath(baseURL, githubAuthorizeFragment); err != nil {
+			errs = append(errs, err)
+		}
+		if r.TokenURL, err = url.JoinPath(baseURL, githubTokenFragment); err != nil {
+			errs = append(errs, err)
+		}
 	case types.OAuthAppTypeZoom:
 		defaultAuthURL = ZoomAuthorizeURL
 		defaultTokenURL = ZoomTokenURL
@@ -205,12 +227,12 @@ func MergeOAuthAppManifests(r, other types.OAuthAppManifest) types.OAuthAppManif
 	if other.ClientSecret != "" {
 		retVal.ClientSecret = other.ClientSecret
 	}
-	if other.AuthURL != "" && other.GitLabBaseURL == "" {
-		// Only keep custom auth URL if GitLabBaseURL isn't changing
+	if other.AuthURL != "" && other.GitLabBaseURL == "" && other.GitHubEnterpriseURL == "" {
+		// Only keep custom auth URL if GitLabBaseURL or GitHubEnterpriseURL isn't changing
 		retVal.AuthURL = other.AuthURL
 	}
-	if other.TokenURL != "" && other.GitLabBaseURL == "" {
-		// Only keep custom token URL if GitLabBaseURL isn't changing
+	if other.TokenURL != "" && other.GitLabBaseURL == "" && other.GitHubEnterpriseURL == "" {
+		// Only keep custom token URL if GitLabBaseURL or GitHubEnterpriseURL isn't changing
 		retVal.TokenURL = other.TokenURL
 	}
 	if other.Type != "" {
@@ -239,6 +261,12 @@ func MergeOAuthAppManifests(r, other types.OAuthAppManifest) types.OAuthAppManif
 	}
 	if other.GitLabBaseURL != "" {
 		retVal.GitLabBaseURL = other.GitLabBaseURL
+		//Will reset during validation
+		retVal.AuthURL = ""
+		retVal.TokenURL = ""
+	}
+	if other.GitHubEnterpriseURL != "" {
+		retVal.GitHubEnterpriseURL = other.GitHubEnterpriseURL
 		//Will reset during validation
 		retVal.AuthURL = ""
 		retVal.TokenURL = ""

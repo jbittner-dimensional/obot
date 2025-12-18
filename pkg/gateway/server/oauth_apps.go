@@ -447,6 +447,20 @@ func (s *Server) refreshOAuthApp(apiContext api.Context) error {
 			}
 			tokenResp.Extras["GPTSCRIPT_GITLAB_BASEURL"] = app.Spec.Manifest.GitLabBaseURL
 		}
+	case types2.OAuthAppTypeGitHub:
+		// For GitHub, decode the standard token response and then add the enterprise URL to extras
+		if err := json.NewDecoder(resp.Body).Decode(tokenResp); err != nil {
+			return fmt.Errorf("failed to parse token response: %w", err)
+		}
+		tokenResp.RefreshToken = refreshToken
+
+		// Add GitHub Enterprise URL to extras if it's a custom instance
+		if app.Spec.Manifest.GitHubEnterpriseURL != "" {
+			if tokenResp.Extras == nil {
+				tokenResp.Extras = map[string]string{}
+			}
+			tokenResp.Extras["GPTSCRIPT_GITHUB_ENTERPRISE_URL"] = app.Spec.Manifest.GitHubEnterpriseURL
+		}
 	default:
 		if err := json.NewDecoder(resp.Body).Decode(tokenResp); err != nil {
 			return fmt.Errorf("failed to parse token response: %w", err)
@@ -585,6 +599,14 @@ func (s *Server) callbackOAuthApp(apiContext api.Context) error {
 			AccessToken: values.Get("access_token"),
 			Ok:          true, // Assuming true if no error is present
 			CreatedAt:   time.Now(),
+		}
+
+		// Add GitHub Enterprise URL to extras if it's a custom instance
+		if app.Spec.Manifest.GitHubEnterpriseURL != "" {
+			if tokenResp.Extras == nil {
+				tokenResp.Extras = map[string]string{}
+			}
+			tokenResp.Extras["GPTSCRIPT_GITHUB_ENTERPRISE_URL"] = app.Spec.Manifest.GitHubEnterpriseURL
 		}
 	case types2.OAuthAppTypeGoogle:
 		googleTokenResp := new(types.GoogleOAuthTokenResponse)
