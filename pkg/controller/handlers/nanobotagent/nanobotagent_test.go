@@ -144,7 +144,7 @@ func TestNanobotParseModelProviderBuiltinFallbacks(t *testing.T) {
 	}{
 		{system.OpenAIModelProviderTool, nanobottypes.DialectOpenAIResponses, "https://obot.example.com/api/llm-proxy/openai"},
 		{system.AnthropicModelProviderTool, nanobottypes.DialectAnthropicMessages, "https://obot.example.com/api/llm-proxy/anthropic"},
-		{"unknown-model-provider", nanobottypes.DialectOpenResponses, "https://obot.example.com/api/llm-proxy"},
+		{"unknown-model-provider", nanobottypes.DialectOpenAIChatCompletions, "https://obot.example.com/api/llm-proxy"},
 	} {
 		model := resolvedLLMModel{TargetModel: "my-model", ModelProvider: tc.modelProvider}
 		p, qualifiedName := h.parseModelProvider(model)

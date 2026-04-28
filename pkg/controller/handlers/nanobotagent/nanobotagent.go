@@ -437,7 +437,7 @@ func (h *Handler) parseModelProvider(model resolvedLLMModel) (nanobotLLMProvider
 		case system.OpenAIModelProviderTool:
 			dialect = nanobottypes.DialectOpenAIResponses
 		default:
-			dialect = nanobottypes.DialectOpenResponses
+			dialect = nanobottypes.DialectOpenAIChatCompletions
 		}
 	}
 
