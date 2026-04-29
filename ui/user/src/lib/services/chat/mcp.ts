@@ -7,12 +7,15 @@ import {
 	type LaunchServerType,
 	type MCPCatalogEntry,
 	type MCPCatalogServer,
+	type MCPCatalogServerManifest,
 	type MCPServer,
 	type MCPServerInstance,
 	type MCPSubField,
 	type OrgUser,
 	type Project,
-	type ProjectMCP
+	type ProjectMCP,
+	type RuntimeFormData,
+	type SystemMCPServerCatalogEntry
 } from '..';
 
 export interface MCPServerInfo extends MCPServer {
@@ -77,19 +80,22 @@ export function convertEnvHeadersToRecord(
 	return secretValues;
 }
 
-export function hasEditableConfiguration(item: MCPCatalogEntry) {
+export function hasEditableConfiguration(item: MCPCatalogEntry | SystemMCPServerCatalogEntry) {
+	if (!item.manifest) return false;
 	// For composite servers, check if any component has editable configuration
-	if (item.manifest?.runtime === 'composite') {
-		const componentServers = item.manifest?.compositeConfig?.componentServers || [];
-		return componentServers.some((component) => {
-			const hasEnvs = component.manifest?.env && component.manifest.env.length > 0;
-			const hasHeaders =
-				(component?.manifest?.remoteConfig?.headers?.filter?.((header) => !header.value)?.length ??
-					0) > 0;
-			const hasUrlToFill =
-				!component.manifest?.remoteConfig?.fixedURL && component.manifest?.remoteConfig?.hostname;
-			return hasEnvs || hasHeaders || hasUrlToFill;
-		});
+	if ('compositeConfig' in item.manifest) {
+		if (item.manifest?.runtime === 'composite') {
+			const componentServers = item.manifest?.compositeConfig?.componentServers || [];
+			return componentServers.some((component) => {
+				const hasEnvs = component.manifest?.env && component.manifest.env.length > 0;
+				const hasHeaders =
+					(component?.manifest?.remoteConfig?.headers?.filter?.((header) => !header.value)
+						?.length ?? 0) > 0;
+				const hasUrlToFill =
+					!component.manifest?.remoteConfig?.fixedURL && component.manifest?.remoteConfig?.hostname;
+				return hasEnvs || hasHeaders || hasUrlToFill;
+			});
+		}
 	}
 
 	const hasUrlToFill =
@@ -500,3 +506,240 @@ export const getMcpServerDeploymentStatus = (
 
 	return { updateStatus, updatesAvailable, updateStatusTooltip };
 };
+
+export const validateRuntimeForm = (
+	formData: RuntimeFormData,
+	type: LaunchServerType,
+	nameNotRequired: boolean = false
+): Record<string, boolean> => {
+	const missingFields: Record<string, boolean> = {};
+	// Basic validation - name is required
+	if (!nameNotRequired && !formData.name.trim()) {
+		missingFields.name = true;
+	}
+
+	// Runtime-specific validation
+	switch (formData.runtime) {
+		case 'npx':
+			if (!formData.npxConfig?.package?.trim()) {
+				missingFields.package = true;
+			}
+			break;
+		case 'uvx':
+			if (!formData.uvxConfig?.package?.trim()) {
+				missingFields.package = true;
+			}
+			break;
+		case 'containerized':
+			if (!formData.containerizedConfig?.image?.trim()) {
+				missingFields.image = true;
+			}
+			if (!formData.containerizedConfig?.path?.trim()) {
+				missingFields.path = true;
+			}
+			if ((formData.containerizedConfig?.port ?? 0) <= 0) {
+				missingFields.port = true;
+			}
+			break;
+		case 'remote':
+			if (type === 'remote') {
+				// For remote catalog entries, one of fixedURL, hostname, or urlTemplate is required
+				if (
+					!formData.remoteConfig?.fixedURL?.trim() &&
+					!formData.remoteConfig?.hostname?.trim() &&
+					!formData.remoteConfig?.urlTemplate?.trim()
+				) {
+					missingFields.fixedURL = true;
+					missingFields.hostname = true;
+					missingFields.urlTemplate = true;
+				}
+				break;
+			} else {
+				// For multi-user servers with remote runtime, URL is required
+				if (!formData.remoteServerConfig?.url?.trim()) {
+					missingFields.url = true;
+				}
+				break;
+			}
+		default:
+			break;
+	}
+
+	return missingFields;
+};
+
+export const convertCategoriesToMetadata = (categories: string[]) => {
+	const validCategories = categories.filter((c) => c);
+	return validCategories
+		? {
+				metadata: {
+					categories: validCategories.join(',')
+				}
+			}
+		: undefined;
+};
+
+export const convertServerRuntimeFormDataToManifest = (
+	formData: RuntimeFormData
+): MCPCatalogServerManifest => {
+	const { categories, ...baseData } = formData;
+
+	// Build base manifest structure for server
+	const serverManifest: MCPCatalogServerManifest = {
+		manifest: {
+			name: baseData.name,
+			description: baseData.description,
+			icon: baseData.icon,
+			env: baseData.env,
+			runtime: baseData.runtime,
+			...convertCategoriesToMetadata(categories)
+		}
+	};
+
+	// Add runtime-specific config based on the runtime type
+	switch (baseData.runtime) {
+		case 'npx':
+			if (baseData.npxConfig) {
+				serverManifest.manifest.npxConfig = {
+					package: baseData.npxConfig.package,
+					args: baseData.npxConfig.args?.filter((arg) => arg.trim()) || []
+				};
+			}
+			break;
+		case 'uvx':
+			if (baseData.uvxConfig) {
+				serverManifest.manifest.uvxConfig = {
+					package: baseData.uvxConfig.package,
+					command: baseData.uvxConfig.command || undefined,
+					args: baseData.uvxConfig.args?.filter((arg) => arg.trim()) || []
+				};
+			}
+			break;
+		case 'containerized':
+			if (baseData.containerizedConfig) {
+				serverManifest.manifest.containerizedConfig = {
+					image: baseData.containerizedConfig.image,
+					port: baseData.containerizedConfig.port,
+					path: baseData.containerizedConfig.path,
+					command: baseData.containerizedConfig.command || undefined,
+					args: baseData.containerizedConfig.args?.filter((arg) => arg.trim()) || []
+				};
+			}
+			break;
+		case 'remote':
+			if (baseData.remoteServerConfig) {
+				serverManifest.manifest.remoteConfig = {
+					url: baseData.remoteServerConfig.url,
+					headers: baseData.remoteServerConfig.headers || []
+				};
+			}
+			break;
+	}
+
+	return serverManifest;
+};
+
+// deriveToolPrefix turns a human-readable component name into a sensible
+// default MCP tool-name prefix — lower_snake_case with a trailing underscore.
+// Returns "" when name is empty or contains no alphanumerics.
+export function deriveToolPrefix(name: string): string {
+	if (!name) return '';
+	const base = name
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, '_')
+		.replace(/^_+|_+$/g, '');
+	return base ? `${base}_` : '';
+}
+
+// TOOL_NAME_CHARSET_REGEX mirrors the server-side charset check for composite
+// component tool names and prefixes (see pkg/validation/mcpvalidators.go's
+// toolNameRegex). '.' and '/' are permitted but trigger a soft warning on the
+// resulting effective tool names because some MCP clients don't support them.
+export const TOOL_NAME_CHARSET_REGEX = /^[A-Za-z0-9._/-]*$/;
+export const MAX_TOOL_PREFIX_LENGTH = 64;
+export const MAX_TOOL_NAME_LENGTH = 128;
+export const TOOL_NAME_SPECIAL_CHAR_WARNING =
+	"'.' and '/' in MCP server tool names are not supported by some clients.";
+
+export type ToolNameIssue = { severity: 'warning' | 'error'; message: string };
+
+// effectiveToolName reconstructs the final name an MCP client will see for a
+// composite-component tool: prefix + (override name if set, otherwise original).
+export function effectiveToolName(
+	originalName: string,
+	overrideName: string | undefined,
+	toolPrefix: string | undefined
+): string {
+	const base = (overrideName ?? '').trim() || originalName;
+	return (toolPrefix ?? '') + base;
+}
+
+// toolNameIssue returns the highest-priority interop issue with an effective
+// tool name, or undefined if the name is clean. Callers pass the FINAL name
+// (prefix + override || original). Errors are checked before warnings; within
+// the same severity, first match wins.
+export function toolNameIssue(effectiveName: string): ToolNameIssue | undefined {
+	if (!TOOL_NAME_CHARSET_REGEX.test(effectiveName)) {
+		return { severity: 'error', message: 'Tool name contains invalid characters.' };
+	}
+	if (effectiveName.length > MAX_TOOL_NAME_LENGTH) {
+		return {
+			severity: 'error',
+			message: `Tool name exceeds the maximum length of ${MAX_TOOL_NAME_LENGTH} characters.`
+		};
+	}
+	if (effectiveName.length > 64) {
+		return {
+			severity: 'warning',
+			message: `Tool names exceeding 64 characters aren't supported by some MCP clients and inference APIs.`
+		};
+	}
+	if (/[./]/.test(effectiveName)) {
+		return {
+			severity: 'warning',
+			message: TOOL_NAME_SPECIAL_CHAR_WARNING
+		};
+	}
+	return undefined;
+}
+
+type ToolOverrideLike = { name: string; overrideName?: string; enabled?: boolean };
+type ComponentLike = { toolPrefix?: string; toolOverrides?: ToolOverrideLike[] };
+
+// compositeEffectiveToolNames returns every enabled tool's effective name
+// across the composite. Disabled tools are excluded because nanobot does not
+// expose them at runtime.
+export function compositeEffectiveToolNames(components: ComponentLike[] | undefined): string[] {
+	const out: string[] = [];
+	for (const comp of components ?? []) {
+		for (const t of comp.toolOverrides ?? []) {
+			if (t.enabled === false) continue;
+			out.push(effectiveToolName(t.name, t.overrideName, comp.toolPrefix));
+		}
+	}
+	return out;
+}
+
+// duplicateToolNames returns the set of names that appear more than once in
+// the input. Used to highlight final-name collisions across components.
+export function duplicateToolNames(names: string[]): Set<string> {
+	const counts = new Map<string, number>();
+	for (const n of names) {
+		counts.set(n, (counts.get(n) ?? 0) + 1);
+	}
+	const dups = new Set<string>();
+	for (const [n, c] of counts) {
+		if (c > 1) dups.add(n);
+	}
+	return dups;
+}
+
+// conflictIssue returns an error-severity issue when effectiveName appears in
+// the supplied duplicate set, otherwise undefined.
+export function conflictIssue(
+	effectiveName: string,
+	duplicates: Set<string>
+): ToolNameIssue | undefined {
+	if (!duplicates.has(effectiveName)) return undefined;
+	return { severity: 'error', message: 'Tool name is not unique.' };
+}

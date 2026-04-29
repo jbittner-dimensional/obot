@@ -1,7 +1,7 @@
 package validation
 
 import (
-	"errors"
+	"cmp"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -11,12 +11,30 @@ import (
 	"github.com/obot-platform/obot/apiclient/types"
 )
 
-var hostnameRegex = regexp.MustCompile(`^(?:\*\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$`)
+var (
+	// toolNameRegex matches the character set allowed for composite
+	// component tools: ASCII letters, digits, underscore, hyphen, dot,
+	// and forward slash. Note that '.' and '/' produce a soft warning downstream
+	// (some MCP clients reject them) but are permitted here so admins who know
+	// their clients can use them.
+	toolNameRegex = regexp.MustCompile(`^[A-Za-z0-9._/-]*$`)
+	hostnameRegex = regexp.MustCompile(`^(?:\*\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$`)
+)
+
+const (
+	// maxToolNameLength is the max length of an MCP server tool.
+	// It's used to validate effective tool names after tool overrides and prefixes are applied.
+	maxToolNameLength = 128
+
+	// maxToolPrefixLength is the max length of a composite component tool prefix.
+	maxToolPrefixLength = 64
+)
 
 // RuntimeValidator defines the interface for validating runtime-specific configurations
 type RuntimeValidator interface {
 	ValidateConfig(manifest types.MCPServerManifest) error
 	ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error
+	ValidateSystemConfig(manifest types.SystemMCPServerManifest) error
 }
 
 // RuntimeValidators is a map type for storing validators by runtime type
@@ -46,6 +64,26 @@ func (v UVXValidator) ValidateConfig(manifest types.MCPServerManifest) error {
 }
 
 func (v UVXValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+	if manifest.Runtime != types.RuntimeUVX {
+		return types.RuntimeValidationError{
+			Runtime: manifest.Runtime,
+			Field:   "runtime",
+			Message: "expected UVX runtime",
+		}
+	}
+
+	if manifest.UVXConfig == nil {
+		return types.RuntimeValidationError{
+			Runtime: types.RuntimeUVX,
+			Field:   "uvxConfig",
+			Message: "UVX configuration is required",
+		}
+	}
+
+	return v.validateUVXConfig(*manifest.UVXConfig)
+}
+
+func (v UVXValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeUVX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -131,6 +169,26 @@ func (v NPXValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntry
 	return v.validateNPXConfig(*manifest.NPXConfig)
 }
 
+func (v NPXValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+	if manifest.Runtime != types.RuntimeNPX {
+		return types.RuntimeValidationError{
+			Runtime: manifest.Runtime,
+			Field:   "runtime",
+			Message: "expected NPX runtime",
+		}
+	}
+
+	if manifest.NPXConfig == nil {
+		return types.RuntimeValidationError{
+			Runtime: types.RuntimeNPX,
+			Field:   "npxConfig",
+			Message: "NPX configuration is required",
+		}
+	}
+
+	return v.validateNPXConfig(*manifest.NPXConfig)
+}
+
 func (v NPXValidator) validateNPXConfig(config types.NPXRuntimeConfig) error {
 	if strings.TrimSpace(config.Package) == "" {
 		return types.RuntimeValidationError{
@@ -178,6 +236,26 @@ func (v ContainerizedValidator) ValidateConfig(manifest types.MCPServerManifest)
 }
 
 func (v ContainerizedValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+	if manifest.Runtime != types.RuntimeContainerized {
+		return types.RuntimeValidationError{
+			Runtime: manifest.Runtime,
+			Field:   "runtime",
+			Message: "expected containerized runtime",
+		}
+	}
+
+	if manifest.ContainerizedConfig == nil {
+		return types.RuntimeValidationError{
+			Runtime: types.RuntimeContainerized,
+			Field:   "containerizedConfig",
+			Message: "containerized configuration is required",
+		}
+	}
+
+	return v.validateContainerizedConfig(*manifest.ContainerizedConfig)
+}
+
+func (v ContainerizedValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeContainerized {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -277,6 +355,26 @@ func (v RemoteValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEn
 	}
 
 	return v.validateRemoteCatalogConfig(*manifest.RemoteConfig)
+}
+
+func (v RemoteValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+	if manifest.Runtime != types.RuntimeRemote {
+		return types.RuntimeValidationError{
+			Runtime: manifest.Runtime,
+			Field:   "runtime",
+			Message: "expected remote runtime",
+		}
+	}
+
+	if manifest.RemoteConfig == nil {
+		return types.RuntimeValidationError{
+			Runtime: types.RuntimeRemote,
+			Field:   "remoteConfig",
+			Message: "remote configuration is required",
+		}
+	}
+
+	return v.validateRemoteConfig(*manifest.RemoteConfig)
 }
 
 func (v RemoteValidator) validateRemoteConfig(config types.RemoteRuntimeConfig) error {
@@ -437,7 +535,8 @@ func (v CompositeValidator) ValidateConfig(manifest types.MCPServerManifest) err
 		}
 	}
 
-	if len(manifest.CompositeConfig.ComponentServers) < 1 {
+	numComponents := len(manifest.CompositeConfig.ComponentServers)
+	if numComponents < 1 {
 		return types.RuntimeValidationError{
 			Runtime: types.RuntimeComposite,
 			Field:   "compositeConfig.componentServers",
@@ -445,8 +544,11 @@ func (v CompositeValidator) ValidateConfig(manifest types.MCPServerManifest) err
 		}
 	}
 
-	// Check for duplicate component servers
-	componentServerIDs := make(map[string]struct{}, len(manifest.CompositeConfig.ComponentServers))
+	var (
+		componentServerIDs = make(map[string]struct{}, numComponents)
+		toolPrefixes       = make(map[string]struct{}, numComponents)
+		effectiveToolNames = make(map[string]struct{})
+	)
 	for i, component := range manifest.CompositeConfig.ComponentServers {
 		// Ensure exactly one of CatalogEntryID or MCPServerID is set
 		hasCatalogEntry, hasServerID := component.CatalogEntryID != "", component.MCPServerID != ""
@@ -478,15 +580,84 @@ func (v CompositeValidator) ValidateConfig(manifest types.MCPServerManifest) err
 			}
 		}
 
-		// Validate tool overrides
-		if err := validateToolOverrides(component.ToolOverrides); err != nil {
-			return errors.Join(types.RuntimeValidationError{
-				Runtime: types.RuntimeComposite,
-				Field:   fmt.Sprintf("compositeConfig.componentServers[%d]", i),
-				Message: "tool overrides invalid",
-			}, err)
+		// Validate the tool prefix
+		prefix := component.ToolPrefix
+		if prefix != "" {
+			// Prevent duplicates
+			if _, ok := toolPrefixes[prefix]; ok {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolPrefix", i),
+					Message: fmt.Sprintf("duplicate toolPrefix: %s", prefix),
+				}
+			}
+			toolPrefixes[prefix] = struct{}{}
+
+			// Ensure the prefix is valid separately
+			if !toolNameRegex.MatchString(prefix) {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolPrefix", i),
+					Message: "toolPrefix must match " + toolNameRegex.String(),
+				}
+			}
+			if len(prefix) > maxToolPrefixLength {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolPrefix", i),
+					Message: fmt.Sprintf("toolPrefix must be at most %d characters", maxToolPrefixLength),
+				}
+			}
 		}
 
+		// Validate tool overrides
+		for j, override := range component.ToolOverrides {
+			if override.Name == "" {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d].name", i, j),
+					Message: "original tool name is required",
+				}
+			}
+
+			// For disabled tools, we don't care about validating the effective tool names
+			if !override.Enabled {
+				continue
+			}
+
+			// Compute the effective tool name
+			effectiveToolName := prefix + cmp.Or(override.OverrideName, override.Name)
+
+			// Validate length
+			if len(effectiveToolName) > maxToolNameLength {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d]", i, j),
+					Message: fmt.Sprintf("effective tool name must be at most %d characters: %q", maxToolNameLength, effectiveToolName),
+				}
+			}
+
+			// Validate character set
+			if !toolNameRegex.MatchString(effectiveToolName) {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d]", i, j),
+					Message: "effective tool name must match " + toolNameRegex.String(),
+				}
+			}
+
+			// Prevent effective duplicates (across entire composite)
+			if _, ok := effectiveToolNames[effectiveToolName]; ok {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d]", i, j),
+					Message: fmt.Sprintf("duplicate tool name: %s", effectiveToolName),
+				}
+			}
+			effectiveToolNames[effectiveToolName] = struct{}{}
+		}
+
+		// Prevent duplicate component servers
 		componentID := component.ComponentID()
 		if _, ok := componentServerIDs[componentID]; ok {
 			return types.RuntimeValidationError{
@@ -518,7 +689,8 @@ func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalo
 		}
 	}
 
-	if len(manifest.CompositeConfig.ComponentServers) < 1 {
+	numComponents := len(manifest.CompositeConfig.ComponentServers)
+	if numComponents < 1 {
 		return types.RuntimeValidationError{
 			Runtime: types.RuntimeComposite,
 			Field:   "compositeConfig.componentServers",
@@ -526,8 +698,11 @@ func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalo
 		}
 	}
 
-	// Check for duplicate component servers
-	componentServerIDs := make(map[string]struct{}, len(manifest.CompositeConfig.ComponentServers))
+	var (
+		componentServerIDs = make(map[string]struct{}, numComponents)
+		toolPrefixes       = make(map[string]struct{}, numComponents)
+		effectiveToolNames = make(map[string]struct{})
+	)
 	for i, component := range manifest.CompositeConfig.ComponentServers {
 		// Ensure exactly one of CatalogEntryID or MCPServerID is set
 		hasCatalogEntry, hasServerID := component.CatalogEntryID != "", component.MCPServerID != ""
@@ -559,15 +734,84 @@ func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalo
 			}
 		}
 
-		// Validate tool overrides
-		if err := validateToolOverrides(component.ToolOverrides); err != nil {
-			return errors.Join(types.RuntimeValidationError{
-				Runtime: types.RuntimeComposite,
-				Field:   fmt.Sprintf("compositeConfig.componentServers[%d]", i),
-				Message: "tool overrides invalid",
-			}, err)
+		// Validate the tool prefix
+		prefix := component.ToolPrefix
+		if prefix != "" {
+			// Prevent duplicates
+			if _, ok := toolPrefixes[prefix]; ok {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolPrefix", i),
+					Message: fmt.Sprintf("duplicate toolPrefix: %s", prefix),
+				}
+			}
+			toolPrefixes[prefix] = struct{}{}
+
+			// Ensure the prefix is valid separately
+			if !toolNameRegex.MatchString(prefix) {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolPrefix", i),
+					Message: "toolPrefix must match " + toolNameRegex.String(),
+				}
+			}
+			if len(prefix) > maxToolPrefixLength {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolPrefix", i),
+					Message: fmt.Sprintf("toolPrefix must be at most %d characters", maxToolPrefixLength),
+				}
+			}
 		}
 
+		// Validate tool overrides
+		for j, override := range component.ToolOverrides {
+			if override.Name == "" {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d].name", i, j),
+					Message: "original tool name is required",
+				}
+			}
+
+			// For disabled tools, we don't care about validating the effective tool names
+			if !override.Enabled {
+				continue
+			}
+
+			// Compute the effective tool name
+			effectiveToolName := prefix + cmp.Or(override.OverrideName, override.Name)
+
+			// Validate length
+			if len(effectiveToolName) > maxToolNameLength {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d]", i, j),
+					Message: fmt.Sprintf("effective tool name must be at most %d characters: %q", maxToolNameLength, effectiveToolName),
+				}
+			}
+
+			// Validate character set
+			if !toolNameRegex.MatchString(effectiveToolName) {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d]", i, j),
+					Message: "effective tool name must match " + toolNameRegex.String(),
+				}
+			}
+
+			// Prevent effective duplicates (across entire composite)
+			if _, ok := effectiveToolNames[effectiveToolName]; ok {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d]", i, j),
+					Message: fmt.Sprintf("duplicate tool name: %s", effectiveToolName),
+				}
+			}
+			effectiveToolNames[effectiveToolName] = struct{}{}
+		}
+
+		// Prevent duplicate component servers
 		componentID := component.ComponentID()
 		if _, ok := componentServerIDs[componentID]; ok {
 			return types.RuntimeValidationError{
@@ -582,54 +826,20 @@ func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalo
 	return nil
 }
 
-func validateToolOverrides(overrides []types.ToolOverride) error {
-	var (
-		toolNames    = make(map[string]struct{}, len(overrides))
-		exposedNames = make(map[string]struct{}, len(overrides))
-	)
-
-	for i, override := range overrides {
-		if override.Name == "" {
-			return types.RuntimeValidationError{
-				Runtime: types.RuntimeComposite,
-				Field:   fmt.Sprintf("toolOverrides[%d].name", i),
-				Message: "original tool name is required",
-			}
+func (v CompositeValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+	if manifest.Runtime != types.RuntimeComposite {
+		return types.RuntimeValidationError{
+			Runtime: manifest.Runtime,
+			Field:   "runtime",
+			Message: "expected composite runtime",
 		}
-
-		// Check for duplicate original names
-		if _, ok := toolNames[override.Name]; ok {
-			return types.RuntimeValidationError{
-				Runtime: types.RuntimeComposite,
-				Field:   fmt.Sprintf("toolOverrides[%d].name", i),
-				Message: fmt.Sprintf("duplicate tool name: %s", override.Name),
-			}
-		}
-		toolNames[override.Name] = struct{}{}
-
-		// For disabled tools, we don't care about exposed-name conflicts.
-		if !override.Enabled {
-			continue
-		}
-
-		// Compute the effective exposed name: override name if set, otherwise the original name.
-		effectiveName := override.OverrideName
-		if effectiveName == "" {
-			effectiveName = override.Name
-		}
-
-		// Check for duplicate exposed names among enabled tools.
-		if _, ok := exposedNames[effectiveName]; ok {
-			return types.RuntimeValidationError{
-				Runtime: types.RuntimeComposite,
-				Field:   fmt.Sprintf("toolOverrides[%d].overrideName", i),
-				Message: fmt.Sprintf("duplicate override name: %s", effectiveName),
-			}
-		}
-		exposedNames[effectiveName] = struct{}{}
 	}
 
-	return nil
+	return types.RuntimeValidationError{
+		Runtime: types.RuntimeComposite,
+		Field:   "runtime",
+		Message: "composite runtime is not supported for system servers",
+	}
 }
 
 // getRuntimeValidators returns a map of all available runtime validators
@@ -658,6 +868,53 @@ func ValidateServerManifest(manifest types.MCPServerManifest) error {
 func ValidateCatalogEntryManifest(manifest types.MCPServerCatalogEntryManifest) error {
 	if validator, ok := getRuntimeValidators()[manifest.Runtime]; ok {
 		return validator.ValidateCatalogConfig(manifest)
+	}
+
+	return types.RuntimeValidationError{
+		Runtime: manifest.Runtime,
+		Field:   "runtime",
+		Message: "unsupported runtime",
+	}
+}
+
+func ValidateSystemMCPServerCatalogEntryManifest(manifest types.SystemMCPServerCatalogEntryManifest) error {
+	if manifest.SystemMCPServerType == types.SystemMCPServerTypeFilter {
+		if manifest.FilterConfig == nil {
+			return types.RuntimeValidationError{
+				Runtime: manifest.Runtime,
+				Field:   "filterConfig",
+				Message: "filterConfig is required when systemMCPServerType is filter",
+			}
+		}
+		if manifest.FilterConfig.ToolName == "" {
+			return types.RuntimeValidationError{
+				Runtime: manifest.Runtime,
+				Field:   "filterConfig.toolName",
+				Message: "toolName is required in filterConfig when systemMCPServerType is filter",
+			}
+		}
+	}
+
+	return ValidateCatalogEntryManifest(types.MCPServerCatalogEntryManifest{
+		Metadata:            manifest.Metadata,
+		Name:                manifest.Name,
+		ShortDescription:    manifest.ShortDescription,
+		Description:         manifest.Description,
+		Icon:                manifest.Icon,
+		RepoURL:             manifest.RepoURL,
+		ToolPreview:         manifest.ToolPreview,
+		Runtime:             manifest.Runtime,
+		UVXConfig:           manifest.UVXConfig,
+		NPXConfig:           manifest.NPXConfig,
+		ContainerizedConfig: manifest.ContainerizedConfig,
+		RemoteConfig:        manifest.RemoteConfig,
+		Env:                 manifest.Env,
+	})
+}
+
+func ValidateSystemMCPServerManifest(manifest types.SystemMCPServerManifest) error {
+	if validator, ok := getRuntimeValidators()[manifest.Runtime]; ok {
+		return validator.ValidateSystemConfig(manifest)
 	}
 
 	return types.RuntimeValidationError{

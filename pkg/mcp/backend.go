@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultContainerPort          = 8099
-	webhookToolName               = "fire-webhook"
+	defaultWebhookToolName        = "fire-webhook"
 	serviceUnavailableGracePeriod = 10 * time.Second
 )
 
@@ -195,6 +195,7 @@ func constructMCPServerNanobotYAMLForComposite(servers []ComponentServer) ([]byt
 		mcpServers[name] = nanobotConfigMCPServer{
 			BaseURL:       component.URL,
 			ToolOverrides: tools,
+			ToolPrefix:    component.ToolPrefix,
 		}
 
 		names = append(names, name)
@@ -229,8 +230,12 @@ func constructMCPServerNanobotYAML(name, url, command string, args []string, env
 		mcpServers[webhookName] = nanobotConfigMCPServer{
 			BaseURL: webhook.URL,
 		}
+
+		if !webhook.MutateAllowed {
+			webhookName = "!mutate:" + webhookName
+		}
 		for _, def := range webhook.Definitions {
-			webhookDefinitions[def] = append(webhookDefinitions[def], fmt.Sprintf("%s/%s", webhookName, webhookToolName))
+			webhookDefinitions[def] = append(webhookDefinitions[def], fmt.Sprintf("%s/%s", webhookName, webhook.ToolName))
 		}
 	}
 
@@ -289,6 +294,7 @@ type nanobotConfigMCPServer struct {
 	BaseURL string              `json:"url,omitempty"`
 
 	ToolOverrides map[string]toolOverride `json:"toolOverrides,omitempty"`
+	ToolPrefix    string                  `json:"toolPrefix,omitempty"`
 }
 
 type toolOverride struct {

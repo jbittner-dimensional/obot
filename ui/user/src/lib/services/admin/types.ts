@@ -1,6 +1,7 @@
 import {
 	type MCPServerTool,
 	type Project,
+	type RemoteRuntimeConfig,
 	type Runtime,
 	type UVXRuntimeConfig,
 	type NPXRuntimeConfig,
@@ -16,6 +17,7 @@ export interface MCPCatalogManifest {
 	displayName: string;
 	sourceURLs: string[];
 	allowedUserIDs: string[];
+	sourceURLCredentials?: Record<string, string>;
 }
 
 export interface MCPCatalog extends MCPCatalogManifest {
@@ -50,6 +52,7 @@ export interface CatalogComponentServer {
 	mcpServerID?: string;
 	manifest?: MCPCatalogEntryServerManifest;
 	toolOverrides?: ToolOverride[];
+	toolPrefix?: string;
 }
 
 export interface MCPCatalogEntryServerManifest {
@@ -141,6 +144,45 @@ export interface MCPCatalogServerManifest {
 	manifest: Omit<MCPCatalogEntryServerManifest, 'remoteConfig'> & {
 		remoteConfig?: RemoteRuntimeConfigAdmin;
 	};
+}
+
+export interface MCPHeaderManifest {
+	name: string;
+	description: string;
+	key: string;
+	value: string;
+	sensitive: boolean;
+	required: boolean;
+	prefix?: string;
+}
+
+export interface MCPFilterRemoteRuntimeConfig {
+	url: string;
+	isTemplate?: boolean;
+	urlTemplate?: string;
+	hostname?: string;
+	headers?: MCPHeaderManifest[];
+	staticOAuthRequired?: boolean;
+}
+
+export interface MCPEnvManifest extends MCPHeaderManifest {
+	file?: boolean;
+	dynamicFile?: boolean;
+}
+
+export interface MCPFilterServerManifest {
+	metadata?: Record<string, string>;
+	name?: string;
+	shortDescription?: string;
+	description?: string;
+	icon?: string;
+	enabled?: boolean;
+	runtime: Runtime;
+	uvxConfig?: UVXRuntimeConfig;
+	npxConfig?: NPXRuntimeConfig;
+	containerizedConfig?: ContainerizedRuntimeConfig;
+	remoteConfig?: MCPFilterRemoteRuntimeConfig;
+	env?: MCPEnvManifest[];
 }
 
 export interface OrgUser {
@@ -399,21 +441,18 @@ export interface AuditLog {
 	responseStatus: number;
 	processingTimeMs: number;
 	requestHeaders?: Record<string, string | string[]>;
-	requestBody?: {
-		capabilities?: Record<string, unknown>;
-		clientInfo?: Record<string, string>;
-		protocolVersion?: string;
-	};
+	requestMutated: boolean;
+	requestBody?: unknown;
+	mutatedRequestBody?: unknown;
 	responseHeaders?: Record<string, string | string[]>;
-	responseBody?: {
-		tools?: Record<string, unknown>[];
-		prompts?: Record<string, unknown>[];
-		resources?: Record<string, unknown>[];
-	};
+	responseMutated: boolean;
+	responseBody?: unknown;
+	originalResponseBody?: unknown;
 	webhookStatuses?: {
 		type?: string;
 		method?: string;
 		name?: string;
+		tool?: string;
 		url?: string;
 		status?: string;
 		message?: string;
@@ -541,10 +580,14 @@ export interface BaseAgent extends Project {
 export interface MCPFilterManifest {
 	name?: string;
 	resources?: MCPFilterResource[];
-	url: string;
+	url?: string;
+	toolName?: string;
+	mcpServerManifest?: MCPFilterServerManifest;
+	systemMCPServerCatalogEntryID?: string;
 	secret?: string;
 	selectors?: MCPFilterWebhookSelector[];
 	disabled?: boolean;
+	allowedToMutate?: boolean;
 }
 
 export interface MCPFilterResource {
@@ -565,7 +608,11 @@ export interface MCPFilter extends MCPFilterManifest {
 	metadata?: Record<string, string>;
 	type: string;
 	hasSecret: boolean;
+	configured: boolean;
+	missingRequiredEnvVars?: string[];
 }
+
+export type MCPFilterInput = Omit<MCPFilter, 'id'> & { id?: string };
 
 export interface AuditLogExportInput {
 	name: string;
@@ -948,4 +995,125 @@ export interface MessagePolicyViolationStats {
 	byPolicy: MessagePolicyViolationPolicyCount[];
 	byUser: MessagePolicyViolationUserCount[];
 	byDirection: MessagePolicyViolationDirectionCounts;
+}
+
+export interface DeploymentCondition {
+	type: string;
+	status: string;
+	reason?: string;
+	message?: string;
+}
+
+export interface SystemMCPServerManifest {
+	metadata?: Record<string, string>;
+	name: string;
+	shortDescription: string;
+	description: string;
+	icon: string;
+	enabled?: boolean;
+	runtime: Runtime;
+	uvxConfig?: UVXRuntimeConfig;
+	npxConfig?: NPXRuntimeConfig;
+	containerizedConfig?: ContainerizedRuntimeConfig;
+	remoteConfig?: RemoteRuntimeConfig & {
+		urlTemplate?: string;
+		hostname?: string;
+		staticOAuthRequired?: boolean;
+	};
+	env?: MCPEnvManifest[];
+}
+
+export interface SystemMCPServer {
+	id: string;
+	created: string;
+	deleted?: string;
+	links?: Record<string, string>;
+	metadata?: Record<string, string>;
+	type?: string;
+	manifest: SystemMCPServerManifest;
+	configured: boolean;
+	missingRequiredEnvVars?: string[];
+	missingRequiredHeaders?: string[];
+	deploymentStatus?: string;
+	deploymentAvailableReplicas?: number;
+	deploymentReadyReplicas?: number;
+	deploymentReplicas?: number;
+	deploymentConditions?: DeploymentCondition[];
+	k8sSettingsHash?: string;
+}
+
+export interface RestartNanobotAgentDeploymentsFailure {
+	serverID: string;
+	error: string;
+}
+
+export interface RestartNanobotAgentDeploymentsResult {
+	dryRun: boolean;
+	totalNanobotAgentServers: number;
+	targetedServerIDs: string[];
+	restartedCount: number;
+	restartedServerIDs: string[];
+	failedCount: number;
+	failed: RestartNanobotAgentDeploymentsFailure[];
+}
+
+// System MCP catalogs (admin API)
+
+export interface SystemMCPCatalogManifest {
+	displayName: string;
+	sourceURLs: string[];
+	sourceURLCredentials?: Record<string, string>;
+}
+
+export interface SystemMCPCatalog extends SystemMCPCatalogManifest {
+	id: string;
+	created: string;
+	deleted?: string;
+	links?: Record<string, string>;
+	metadata?: Record<string, string>;
+	type?: string;
+	lastSynced?: string;
+	syncErrors?: Record<string, string>;
+	isSyncing?: boolean;
+}
+
+export type SystemMCPServerCatalogEntryServerType = 'filter';
+
+export interface SystemMCPServerCatalogFilterConfig {
+	toolName: string;
+}
+
+export interface SystemMCPServerCatalogEntryManifest {
+	metadata?: Record<string, string>;
+	name: string;
+	shortDescription: string;
+	description: string;
+	icon: string;
+	repoURL?: string;
+	toolPreview?: MCPServerTool[];
+	systemMCPServerType?: SystemMCPServerCatalogEntryServerType;
+	filterConfig?: SystemMCPServerCatalogFilterConfig;
+	runtime: Runtime;
+	uvxConfig?: UVXRuntimeConfig;
+	npxConfig?: NPXRuntimeConfig;
+	containerizedConfig?: ContainerizedRuntimeConfig;
+	remoteConfig?: RemoteCatalogConfigAdmin;
+	env?: MCPEnvManifest[];
+}
+
+export interface SystemMCPServerCatalogEntry {
+	id: string;
+	created: string;
+	deleted?: string;
+	links?: Record<string, string>;
+	metadata?: Record<string, string>;
+	type?: string;
+	manifest: SystemMCPServerCatalogEntryManifest;
+	editable?: boolean;
+	catalogName?: string;
+	sourceURL?: string;
+	lastUpdated?: string;
+	toolPreviewsLastGenerated?: string;
+	needsUpdate?: boolean;
+	oauthCredentialConfigured?: boolean;
 }
