@@ -27,19 +27,17 @@ type GitHubRepoInfo struct {
 	Size int `json:"size"` // Size in KB
 }
 
-const defaultCatalogURL = "https://github.com/obot-platform/mcp-catalog"
-
 // resolveToken returns the provided token if non-empty.
-// If the token is empty and the URL is the default catalog URL, it falls back
-// to the global GITHUB_AUTH_TOKEN so the default catalog can be cloned without
-// requiring an explicit credential. For all other URLs the provided token is
-// returned as-is, preventing the server-level token from leaking to
-// attacker-controlled endpoints.
+// If the token is empty, it falls back to GITHUB_AUTH_TOKEN for any GitHub host
+// (github.com or a GitHub Enterprise Server instance). This lets deployments
+// configure a single env-var credential for their GitHub host — required for
+// GHE catalogs where there is no per-URL token — while still scoping the
+// fallback so the server-level token is not sent to non-GitHub URLs.
 func resolveToken(token, catalogURL string) string {
 	if token != "" {
 		return token
 	}
-	if catalogURL == defaultCatalogURL {
+	if u, err := url.Parse(catalogURL); err == nil && isGitHubHost(u.Host) {
 		return os.Getenv("GITHUB_AUTH_TOKEN")
 	}
 	return ""
