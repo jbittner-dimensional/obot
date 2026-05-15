@@ -3,6 +3,7 @@ module github.com/obot-platform/obot
 go 1.26.2
 
 replace (
+	github.com/obot-platform/nanobot => github.com/jbittner-dimensional/nanobot v0.0.0-20260515003142-74f2ec92a409
 	github.com/obot-platform/obot/apiclient => ./apiclient
 	github.com/obot-platform/obot/logger => ./logger
 )
