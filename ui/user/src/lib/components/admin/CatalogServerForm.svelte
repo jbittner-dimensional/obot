@@ -9,14 +9,17 @@
 	import {
 		convertCategoriesToMetadata,
 		convertServerRuntimeFormDataToManifest,
+		hasSecretBinding,
+		sanitizeEgressDomains,
 		validateRuntimeForm
 	} from '$lib/services/chat/mcp';
 	import type { LaunchServerType, Runtime } from '$lib/services/chat/types';
-	import { profile } from '$lib/stores';
+	import { profile, version } from '$lib/stores';
 	import MarkdownInput from '../MarkdownInput.svelte';
 	import CompositeRuntimeForm from '../mcp/CompositeRuntimeForm.svelte';
 	import ContainerizedRuntimeForm from '../mcp/ContainerizedRuntimeForm.svelte';
 	import CustomConfigurationForm from '../mcp/CustomConfigurationForm.svelte';
+	import MultiUserHeadersForm from '../mcp/MultiUserHeadersForm.svelte';
 	import NpxRuntimeForm from '../mcp/NpxRuntimeForm.svelte';
 	import RemoteRuntimeForm from '../mcp/RemoteRuntimeForm.svelte';
 	import RuntimeSelector from '../mcp/RuntimeSelector.svelte';
@@ -33,7 +36,11 @@
 		type?: LaunchServerType;
 		readonly?: boolean;
 		onCancel?: () => void;
-		onSubmit?: (id: string, type: LaunchServerType, message?: string) => void;
+		onSubmit?: (
+			data: MCPCatalogEntry | MCPCatalogServer,
+			type: LaunchServerType,
+			message?: string
+		) => void;
 		hideTitle?: boolean;
 		readonlyMessage?: Snippet;
 		onConfigureOAuth?: () => void;
@@ -76,6 +83,43 @@
 	let formData = $state<RuntimeFormData>(untrack(() => convertToFormData(entry)));
 
 	const isAtLeastPowerUserPlus = $derived(profile.current?.groups.includes(Group.POWERUSER_PLUS));
+	const showEgressDomains = $derived(!!version.current.mcpNetworkPolicyEnabled);
+	const secretBoundHeaders = $derived(
+		(formData.remoteConfig?.headers ?? []).filter((h) => hasSecretBinding(h))
+	);
+	const defaultDenyAllEgress = $derived(!!version.current.mcpDefaultDenyAllEgress);
+
+	function defaultNpxConfig() {
+		return { package: '', args: [], egressDomains: [], denyAllEgress: undefined };
+	}
+
+	function defaultUvxConfig() {
+		return { package: '', command: '', args: [], egressDomains: [], denyAllEgress: undefined };
+	}
+
+	function defaultContainerizedConfig() {
+		return {
+			image: '',
+			port: 0,
+			path: '',
+			command: '',
+			args: [],
+			egressDomains: [],
+			denyAllEgress: undefined
+		};
+	}
+
+	function normalizeNpxConfig(config?: RuntimeFormData['npxConfig']) {
+		return config ? { ...defaultNpxConfig(), ...config } : defaultNpxConfig();
+	}
+
+	function normalizeUvxConfig(config?: RuntimeFormData['uvxConfig']) {
+		return config ? { ...defaultUvxConfig(), ...config } : defaultUvxConfig();
+	}
+
+	function normalizeContainerizedConfig(config?: RuntimeFormData['containerizedConfig']) {
+		return config ? { ...defaultContainerizedConfig(), ...config } : defaultContainerizedConfig();
+	}
 
 	function convertToFormData(item?: MCPCatalogEntry | MCPCatalogServer): RuntimeFormData {
 		if (!item) {
@@ -87,13 +131,14 @@
 				env: [],
 				icon: '',
 				runtime: 'npx' as Runtime,
-				npxConfig: { package: '', args: [] },
+				npxConfig: defaultNpxConfig(),
 				uvxConfig: undefined,
 				containerizedConfig: undefined,
 				remoteConfig: undefined,
 				remoteServerConfig: undefined,
 				compositeConfig: undefined,
-				compositeServerConfig: undefined
+				compositeServerConfig: undefined,
+				multiUserConfig: type === 'multi' ? { userDefinedHeaders: [] } : undefined
 			};
 		}
 
@@ -115,25 +160,23 @@
 				remoteConfig: undefined,
 				remoteServerConfig: undefined,
 				compositeConfig: undefined,
-				compositeServerConfig: undefined
+				compositeServerConfig: undefined,
+				multiUserConfig: manifest.multiUserConfig ?? { userDefinedHeaders: [] }
 			};
 
 			// Initialize the appropriate runtime config based on the runtime type
 			switch (manifest.runtime) {
 				case 'npx':
-					formData.npxConfig = manifest.npxConfig || { package: '', args: [] };
+					formData.npxConfig = normalizeNpxConfig(manifest.npxConfig);
+					formData.startupTimeoutSeconds = manifest.npxConfig?.startupTimeoutSeconds;
 					break;
 				case 'uvx':
-					formData.uvxConfig = manifest.uvxConfig || { package: '', command: '', args: [] };
+					formData.uvxConfig = normalizeUvxConfig(manifest.uvxConfig);
+					formData.startupTimeoutSeconds = manifest.uvxConfig?.startupTimeoutSeconds;
 					break;
 				case 'containerized':
-					formData.containerizedConfig = manifest.containerizedConfig || {
-						image: '',
-						port: 0,
-						path: '',
-						command: '',
-						args: []
-					};
+					formData.containerizedConfig = normalizeContainerizedConfig(manifest.containerizedConfig);
+					formData.startupTimeoutSeconds = manifest.containerizedConfig?.startupTimeoutSeconds;
 					break;
 				case 'remote':
 					formData.remoteServerConfig = manifest.remoteConfig
@@ -168,19 +211,16 @@
 			// Initialize the appropriate runtime config based on the runtime type
 			switch (manifest.runtime) {
 				case 'npx':
-					formData.npxConfig = manifest.npxConfig || { package: '', args: [] };
+					formData.npxConfig = normalizeNpxConfig(manifest.npxConfig);
+					formData.startupTimeoutSeconds = manifest.npxConfig?.startupTimeoutSeconds;
 					break;
 				case 'uvx':
-					formData.uvxConfig = manifest.uvxConfig || { package: '', command: '', args: [] };
+					formData.uvxConfig = normalizeUvxConfig(manifest.uvxConfig);
+					formData.startupTimeoutSeconds = manifest.uvxConfig?.startupTimeoutSeconds;
 					break;
 				case 'containerized':
-					formData.containerizedConfig = manifest.containerizedConfig || {
-						image: '',
-						port: 0,
-						path: '',
-						command: '',
-						args: []
-					};
+					formData.containerizedConfig = normalizeContainerizedConfig(manifest.containerizedConfig);
+					formData.startupTimeoutSeconds = manifest.containerizedConfig?.startupTimeoutSeconds;
 					break;
 				case 'remote':
 					formData.remoteConfig = manifest.remoteConfig || { fixedURL: '', headers: [] };
@@ -251,19 +291,13 @@
 		// Initialize the appropriate config based on the new runtime
 		switch (newRuntime) {
 			case 'npx':
-				formData.npxConfig = { package: '', args: [] };
+				formData.npxConfig = defaultNpxConfig();
 				break;
 			case 'uvx':
-				formData.uvxConfig = { package: '', command: '', args: [] };
+				formData.uvxConfig = defaultUvxConfig();
 				break;
 			case 'containerized':
-				formData.containerizedConfig = {
-					image: '',
-					port: 0,
-					path: '',
-					command: '',
-					args: []
-				};
+				formData.containerizedConfig = defaultContainerizedConfig();
 				break;
 			case 'remote':
 				// For remote servers (catalog entries), use remoteConfig
@@ -283,6 +317,13 @@
 
 	function convertToEntryManifest(formData: RuntimeFormData): MCPCatalogEntryServerManifest {
 		const { categories, ...baseData } = formData;
+		const startupTimeoutSeconds = baseData.startupTimeoutSeconds;
+		const startupTimeoutConfig =
+			typeof startupTimeoutSeconds === 'number' &&
+			Number.isInteger(startupTimeoutSeconds) &&
+			startupTimeoutSeconds > 0
+				? { startupTimeoutSeconds }
+				: {};
 
 		// Build base manifest structure
 		const manifest: MCPCatalogEntryServerManifest = {
@@ -300,7 +341,10 @@
 				if (baseData.npxConfig) {
 					manifest.npxConfig = {
 						package: baseData.npxConfig.package,
-						args: baseData.npxConfig.args?.filter((arg) => arg.trim()) || []
+						args: baseData.npxConfig.args?.filter((arg) => arg.trim()) || [],
+						egressDomains: sanitizeEgressDomains(baseData.npxConfig.egressDomains),
+						denyAllEgress: baseData.npxConfig.denyAllEgress,
+						...startupTimeoutConfig
 					};
 				}
 				break;
@@ -309,7 +353,10 @@
 					manifest.uvxConfig = {
 						package: baseData.uvxConfig.package,
 						command: baseData.uvxConfig.command || undefined,
-						args: baseData.uvxConfig.args?.filter((arg) => arg.trim()) || []
+						args: baseData.uvxConfig.args?.filter((arg) => arg.trim()) || [],
+						egressDomains: sanitizeEgressDomains(baseData.uvxConfig.egressDomains),
+						denyAllEgress: baseData.uvxConfig.denyAllEgress,
+						...startupTimeoutConfig
 					};
 				}
 				break;
@@ -320,7 +367,10 @@
 						port: baseData.containerizedConfig.port,
 						path: baseData.containerizedConfig.path,
 						command: baseData.containerizedConfig.command || undefined,
-						args: baseData.containerizedConfig.args?.filter((arg) => arg.trim()) || []
+						args: baseData.containerizedConfig.args?.filter((arg) => arg.trim()) || [],
+						egressDomains: sanitizeEgressDomains(baseData.containerizedConfig.egressDomains),
+						denyAllEgress: baseData.containerizedConfig.denyAllEgress,
+						...startupTimeoutConfig
 					};
 				}
 				break;
@@ -345,6 +395,26 @@
 		}
 
 		return manifest;
+	}
+
+	function omitSecretValuesFromServerManifest(
+		serverManifest: ReturnType<typeof convertServerRuntimeFormDataToManifest>
+	): ReturnType<typeof convertServerRuntimeFormDataToManifest> {
+		const manifest = { ...serverManifest.manifest };
+		if (manifest.env) {
+			manifest.env = manifest.env.map(({ value: _value, ...rest }) => {
+				return { value: '', ...rest };
+			});
+		}
+		if (manifest.remoteConfig?.headers) {
+			manifest.remoteConfig = {
+				...manifest.remoteConfig,
+				headers: manifest.remoteConfig.headers.map(({ value: _value, ...rest }) => {
+					return { value: '', ...rest };
+				})
+			};
+		}
+		return { ...serverManifest, manifest };
 	}
 
 	async function handleEntrySubmit(id: string) {
@@ -378,13 +448,17 @@
 				entity === 'workspace'
 					? ChatService.updateWorkspaceMCPCatalogServer
 					: AdminService.updateMCPCatalogServer;
-			response = await updateServerFn(id, entry.id, serverManifest.manifest);
+			response = await updateServerFn(
+				id,
+				entry.id,
+				omitSecretValuesFromServerManifest(serverManifest).manifest
+			);
 		} else {
 			const createServerFn =
 				entity === 'workspace'
 					? ChatService.createWorkspaceMCPCatalogServer
 					: AdminService.createMCPCatalogServer;
-			response = await createServerFn(id, serverManifest);
+			response = await createServerFn(id, omitSecretValuesFromServerManifest(serverManifest));
 		}
 
 		let configValues: Record<string, string> = {};
@@ -448,30 +522,26 @@
 			// Check if OAuth config is needed - redirect to detail page first, then show modal there
 			if (!entry && type === 'remote' && formData.remoteConfig?.staticOAuthRequired) {
 				loading = false;
-				onSubmit?.(entryResponse.id, type, 'requires-oauth-config');
+				onSubmit?.(entryResponse, type, 'requires-oauth-config');
 				return;
 			}
 
-			if (isAtLeastPowerUserPlus) {
-				const existingRules =
-					entity === 'workspace'
-						? await ChatService.listWorkspaceAccessControlRules(id)
-						: await AdminService.listAccessControlRules();
-				const hasEverythingEveryoneRule = existingRules.some(
-					(rule) =>
-						rule.subjects?.some((s) => s.id === '*') && rule.resources?.some((r) => r.id === '*')
-				);
-
-				if (!entry && !hasEverythingEveryoneRule) {
-					await selectRulesDialog?.open();
-					loading = false;
-				} else {
-					loading = false;
-					onSubmit?.(entryResponse.id, type, 'MCP server updated successfully!');
-				}
+			const existingRules = isAtLeastPowerUserPlus
+				? entity === 'workspace'
+					? await ChatService.listWorkspaceAccessControlRules(id)
+					: await AdminService.listAccessControlRules()
+				: [];
+			const hasEverythingEveryoneRule = existingRules.some(
+				(rule) =>
+					rule.subjects?.some((s) => s.id === '*') && rule.resources?.some((r) => r.id === '*')
+			);
+			if (isAtLeastPowerUserPlus && !entry && !hasEverythingEveryoneRule) {
+				await selectRulesDialog?.open();
+				loading = false;
 			} else {
 				loading = false;
-				onSubmit?.(entryResponse.id, type, 'MCP server updated successfully!');
+				formData = convertToFormData(entryResponse);
+				onSubmit?.(entryResponse, type, 'MCP server updated successfully!');
 			}
 		} catch (error) {
 			loading = false;
@@ -553,6 +623,9 @@
 {#if formData.runtime === 'npx' && formData.npxConfig}
 	<NpxRuntimeForm
 		bind:config={formData.npxConfig}
+		{showEgressDomains}
+		{defaultDenyAllEgress}
+		bind:startupTimeoutSeconds={formData.startupTimeoutSeconds}
 		{readonly}
 		{showRequired}
 		onFieldChange={updateRequired}
@@ -560,6 +633,9 @@
 {:else if formData.runtime === 'uvx' && formData.uvxConfig}
 	<UvxRuntimeForm
 		bind:config={formData.uvxConfig}
+		{showEgressDomains}
+		{defaultDenyAllEgress}
+		bind:startupTimeoutSeconds={formData.startupTimeoutSeconds}
 		{readonly}
 		{showRequired}
 		onFieldChange={updateRequired}
@@ -567,6 +643,9 @@
 {:else if formData.runtime === 'containerized' && formData.containerizedConfig}
 	<ContainerizedRuntimeForm
 		bind:config={formData.containerizedConfig}
+		{showEgressDomains}
+		{defaultDenyAllEgress}
+		bind:startupTimeoutSeconds={formData.startupTimeoutSeconds}
 		{readonly}
 		{showRequired}
 		onFieldChange={updateRequired}
@@ -579,7 +658,18 @@
 		onFieldChange={updateRequired}
 		isNewEntry={!entry}
 		{onConfigureOAuth}
-	/>
+	>
+		{#snippet afterHeaders()}
+			{#if secretBoundHeaders.length > 0}
+				<CustomConfigurationForm
+					bind:config={formData.env}
+					{readonly}
+					{type}
+					{secretBoundHeaders}
+				/>
+			{/if}
+		{/snippet}
+	</RemoteRuntimeForm>
 {:else if formData.runtime === 'composite' && formData.compositeConfig}
 	<CompositeRuntimeForm
 		bind:config={formData.compositeConfig}
@@ -589,9 +679,13 @@
 		id={entry?.id}
 	/>
 {/if}
-
+<!-- Environment Variables Section -->
 {#if !['remote', 'composite'].includes(formData.runtime)}
-	<CustomConfigurationForm bind:config={formData.env} {readonly} {type} />
+	<CustomConfigurationForm bind:config={formData.env} {readonly} {type} {secretBoundHeaders} />
+{/if}
+
+{#if type === 'multi' && formData.multiUserConfig}
+	<MultiUserHeadersForm bind:headers={formData.multiUserConfig.userDefinedHeaders} {readonly} />
 {/if}
 
 {#if !readonly}
@@ -625,7 +719,7 @@
 	entry={savedEntry}
 	onSubmit={() => {
 		if (savedEntry) {
-			onSubmit?.(savedEntry.id, type);
+			onSubmit?.(savedEntry, type);
 		}
 	}}
 	{entity}

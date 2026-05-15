@@ -165,6 +165,20 @@ config:
   # config.OBOT_SERVER_MCPCACERT_FILE -- Path to a PEM CA certificate file to mount into MCP containers for custom TLS trust. Only applies to the Docker runtime backend. For the Kubernetes backend, use the top-level `mcpCACertificate` section instead.
   OBOT_SERVER_MCPCACERT_FILE: ""
 
+  # Network policy provider Helm chart configuration.
+  # config.OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_REPO -- Helm repository URL for the network policy provider chart. Used when config.OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_NAME is set.
+  OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_REPO: ""
+  # config.OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_NAME -- Helm chart name for the network policy provider chart. Setting this enables network policy integration.
+  OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_NAME: ""
+  # config.OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_VERSION -- Helm chart version for the network policy provider chart.
+  OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_VERSION: ""
+  # config.OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_PATH -- Local filesystem path to the network policy provider chart. Setting this enables network policy integration.
+  OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_CHART_PATH: ""
+  # config.OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_VALUES -- YAML or JSON values blob merged into the network policy provider chart values.
+  OBOT_SERVER_MCPNETWORK_POLICY_PROVIDER_VALUES: ""
+  # config.OBOT_SERVER_MCPDEFAULT_DENY_ALL_EGRESS -- Default new MCP servers to allow all egress or deny all egress when a network policy provider is configured. Set to false to default to allow all egress, or true to default to deny all egress. Defaults to false.
+  OBOT_SERVER_MCPDEFAULT_DENY_ALL_EGRESS: ""
+
   # config.OBOT_SERVER_MCPAUDIT_LOG_PERSIST_INTERVAL_SECONDS -- The interval in seconds to persist MCP audit logs to the database. Defaults to 5 seconds.
   OBOT_SERVER_MCPAUDIT_LOG_PERSIST_INTERVAL_SECONDS: ""
   # config.OBOT_SERVER_MCPAUDIT_LOGS_PERSIST_BATCH_SIZE -- The batch size to use when persisting MCP audit logs to the database. Defaults to 1000
@@ -176,6 +190,8 @@ config:
   OBOT_SERVER_NANOBOT_INTEGRATION: true
   # config.OBOT_SERVER_DISABLE_LEGACY_CHAT -- Disable legacy chat APIs/UX paths. Defaults to true.
   OBOT_SERVER_DISABLE_LEGACY_CHAT: true
+  # config.OBOT_SERVER_MCPOAUTH_CLIENT_EXPIRATION -- The expiration time for dynamically registered MCP OAuth clients. Must be a valid duration string and may include days, hours, or minutes. Defaults to 30d.
+  OBOT_SERVER_MCPOAUTH_CLIENT_EXPIRATION: ""
 
   # config.OBOT_ARTIFACT_STORAGE_PROVIDER -- Storage provider for published workflows. Can be 's3', 'gcs', 'azure', or 'custom'. If unset, local disk storage is used.
   OBOT_ARTIFACT_STORAGE_PROVIDER: ""

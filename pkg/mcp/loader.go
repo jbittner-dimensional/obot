@@ -25,9 +25,9 @@ import (
 var log = logger.Package()
 
 type Options struct {
-	MCPBaseImage                      string   `usage:"The base image to use for MCP containers" default:"ghcr.io/obot-platform/mcp-images/phat:v0.20.2"`
-	MCPHTTPWebhookBaseImage           string   `usage:"The base image to use for HTTP-based MCP webhook containers" default:"ghcr.io/obot-platform/mcp-images/http-webhook-mcp-converter:v0.20.2"`
-	MCPRemoteShimBaseImage            string   `usage:"The base image to use for MCP remote shim containers" default:"ghcr.io/nanobot-ai/nanobot:v0.0.76"`
+	MCPBaseImage                      string   `usage:"The base image to use for MCP containers" default:"ghcr.io/obot-platform/mcp-images/stdio-wrapper:v0.20.5"`
+	MCPHTTPWebhookBaseImage           string   `usage:"The base image to use for HTTP-based MCP webhook containers" default:"ghcr.io/obot-platform/mcp-images/http-webhook-mcp-converter:v0.20.4"`
+	MCPRemoteShimBaseImage            string   `usage:"The base image to use for MCP remote shim containers" default:"ghcr.io/obot-platform/nanobot:v0.0.80"`
 	MCPNamespace                      string   `usage:"The namespace to use for MCP containers" default:"obot-mcp"`
 	MCPClusterDomain                  string   `usage:"The cluster domain to use for MCP containers" default:"cluster.local"`
 	DisallowLocalhostMCP              bool     `usage:"Allow MCP containers to run on localhost"`
@@ -51,6 +51,9 @@ type Options struct {
 	// Obot service configuration for constructing internal service FQDN
 	ServiceName      string `usage:"The Kubernetes service name for the obot server"`
 	ServiceNamespace string `usage:"The Kubernetes namespace where the obot server runs"`
+
+	// Auto-populated by the Helm chart - used for network policy provider deployment
+	ServiceAccountName string `usage:"The Kubernetes service account name for the obot server"`
 
 	// Audit log configuration
 	MCPAuditLogPersistIntervalSeconds int `usage:"The interval in seconds to persist MCP audit logs to the database" default:"5"`
@@ -107,7 +110,7 @@ func NewSessionManager(ctx context.Context, tokenService TokenService, baseURL s
 		backend = dockerBackend
 	case "kubernetes", "k8s":
 		if localK8sConfig == nil {
-			return nil, fmt.Errorf("use ofKubernetes backend requested but no local K8s config available")
+			return nil, fmt.Errorf("use of Kubernetes backend requested but no local K8s config available")
 		}
 
 		client, err := kclient.NewWithWatch(localK8sConfig, kclient.Options{})
@@ -234,7 +237,7 @@ func (sm *SessionManager) closeClient(server ServerConfig, clientScope string) {
 		return
 	}
 
-	sess, ok := clientSessions.LoadAndDelete(clientID(server) + clientScope)
+	sess, ok := clientSessions.LoadAndDelete(clientID(server, clientScope))
 	if !ok || sess == nil {
 		return
 	}
@@ -306,7 +309,7 @@ func (sm *SessionManager) RestartServerDeployment(ctx context.Context, server Se
 
 func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerConfig, transformRemote bool) (ServerConfig, error) {
 	var webhooks []Webhook
-	if !server.ComponentMCPServer && !server.SystemMCPServer {
+	if (server.Runtime != otypes.RuntimeRemote || transformRemote) && !server.ComponentMCPServer && !server.SystemMCPServer {
 		// Don't get webhooks for servers that are components of composite servers.
 		// The webhooks would be called at the composite level.
 		var err error
@@ -356,12 +359,17 @@ func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerCon
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, server.StartupTimeout)
+	defer cancel()
+
 	return sm.backend.ensureServerDeployment(ctx, server, webhooks)
 }
 
-func clientID(server ServerConfig) string {
-	// The user ID is not part of the client ID.
+func serverID(server ServerConfig) string {
+	// The user ID is not part of the server ID.
 	server.UserID = ""
+	// Neither are the passthrough header values since they are per-user.
+	server.PassthroughHeaderValues = nil
 
 	// File values are dynamic and can be updated in place.
 	// Keep file env keys, but clear file contents before hashing.
@@ -378,6 +386,10 @@ func clientID(server ServerConfig) string {
 	server.Files = files
 
 	return "mcp" + hash.Digest(server)
+}
+
+func clientID(server ServerConfig, clientScope string) string {
+	return serverID(server) + hash.Digest(server.PassthroughHeaderValues) + clientScope
 }
 
 // GenerateToolPreviews creates a temporary MCP server from a catalog entry, lists its tools,

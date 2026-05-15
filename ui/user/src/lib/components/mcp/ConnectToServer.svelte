@@ -14,6 +14,8 @@
 		convertCompositeLaunchFormDataToPayload,
 		convertEnvHeadersToRecord,
 		createProjectMcp,
+		getSecretBindingEngineError,
+		isKubernetesRuntimeBackend,
 		hasEditableConfiguration
 	} from '$lib/services/chat/mcp';
 	import { version } from '$lib/stores';
@@ -52,10 +54,16 @@
 	let instance = $state<MCPServerInstance>();
 	let manifest = $derived(server?.manifest || entry?.manifest);
 	let isConfigured = $derived(Boolean((entry && server) || (server && instance)));
+	let secretBindingEngineError = $derived(
+		isKubernetesRuntimeBackend(version.current.engine)
+			? undefined
+			: getSecretBindingEngineError(manifest)
+	);
 
 	let connectDialog = $state<ReturnType<typeof ResponsiveDialog>>();
 	let configDialog = $state<ReturnType<typeof CatalogConfigureForm>>();
 	let configureForm = $state<LaunchFormData | CompositeLaunchFormData>();
+	let configureFormTitle = $state<string>();
 
 	let chatLoading = $state(false);
 	let chatLoadingProgress = $state(0);
@@ -97,6 +105,19 @@
 		}
 	}
 
+	export async function authenticate(item: MCPCatalogServer, parentEntry?: MCPCatalogEntry) {
+		server = item;
+		entry = parentEntry;
+		instance = undefined;
+		oauthVerifying = false;
+		oauthURL = await getOauthURL();
+		if (oauthURL) {
+			oauthDialog?.showModal();
+		} else {
+			handleConnect();
+		}
+	}
+
 	function getUniqueAlias(serverName: string): string | undefined {
 		const nameLower = serverName.toLowerCase();
 
@@ -117,6 +138,7 @@
 	}
 
 	function initConfigureForm(item: MCPCatalogEntry) {
+		configureFormTitle = undefined;
 		configureForm = {
 			name: '',
 			envs: item.manifest?.env?.map((env) => ({
@@ -134,7 +156,37 @@
 		};
 	}
 
+	async function initMultiUserInstanceForm(
+		item: MCPCatalogServer,
+		currentInstance?: MCPServerInstance
+	) {
+		configureFormTitle = 'User Specific Configuration';
+		let values: Record<string, string> = {};
+		if (currentInstance) {
+			try {
+				values = await ChatService.revealMcpServerInstance(currentInstance.id, {
+					dontLogErrors: true
+				});
+			} catch (_error) {
+				values = {};
+			}
+		}
+		configureForm = {
+			headers: item.manifest?.multiUserConfig?.userDefinedHeaders?.map((header) => ({
+				...header,
+				value: values[header.key] ?? '',
+				isStatic: false
+			}))
+		};
+		configDialog?.open();
+	}
+
+	function hasMultiUserInstanceConfiguration(item?: MCPCatalogServer) {
+		return (item?.manifest?.multiUserConfig?.userDefinedHeaders?.length ?? 0) > 0;
+	}
+
 	function initCompositeForm(item: MCPCatalogEntry) {
+		configureFormTitle = undefined;
 		// For composite: open form first to collect per-component URLs before creating
 		if (item.manifest.runtime === 'composite') {
 			const components = item.manifest?.compositeConfig?.componentServers || [];
@@ -171,7 +223,12 @@
 								value: ''
 							})),
 					headers: isMultiUser
-						? []
+						? (m.multiUserConfig?.userDefinedHeaders ?? []).map((h) => ({
+								...(h as unknown as Record<string, unknown>),
+								key: h.key,
+								value: '',
+								isStatic: false
+							}))
 						: (m.remoteConfig?.headers ?? []).map((h) => ({
 								...(h as unknown as Record<string, unknown>),
 								key: h.key,
@@ -424,16 +481,25 @@
 	async function handleMultiUserServer() {
 		if (!server || server.catalogEntryID) return;
 		try {
+			if (hasMultiUserInstanceConfiguration(server)) {
+				await initMultiUserInstanceForm(server);
+				return;
+			}
+
 			const response = await ChatService.createMcpServerInstance(server.id);
 			instance = response;
-			oauthURL = await getOauthURL();
-			if (oauthURL) {
-				oauthDialog?.showModal();
-			} else {
-				handleConnect();
-			}
+			await finishMultiUserServerConnect();
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'An unknown error occurred';
+		}
+	}
+
+	async function finishMultiUserServerConnect() {
+		oauthURL = await getOauthURL();
+		if (oauthURL) {
+			oauthDialog?.showModal();
+		} else {
+			handleConnect();
 		}
 	}
 
@@ -495,6 +561,27 @@
 
 	async function handleConfigureForm() {
 		if (!configureForm) return;
+		if (server && !entry && hasMultiUserInstanceConfiguration(server)) {
+			try {
+				saving = true;
+				const lf = configureForm as LaunchFormData;
+				if (!instance) {
+					instance = await ChatService.createMcpServerInstance(server.id);
+				}
+				const configuredInstance = await ChatService.configureMcpServerInstance(
+					instance.id,
+					convertEnvHeadersToRecord(undefined, lf.headers)
+				);
+				instance = configuredInstance;
+				configDialog?.close();
+				await finishMultiUserServerConnect();
+			} catch (err) {
+				error = err instanceof Error ? err.message : 'An unknown error occurred';
+			} finally {
+				saving = false;
+			}
+			return;
+		}
 
 		if (launchState === 'relaunching' && server && entry) {
 			configDialog?.close();
@@ -537,6 +624,16 @@
 
 	function initCatalogEntry() {
 		if (!entry) return;
+		error = secretBindingEngineError;
+		if (secretBindingEngineError && entry.manifest?.runtime === 'composite') {
+			initCompositeForm(entry);
+			return;
+		}
+		if (secretBindingEngineError) {
+			initConfigureForm(entry);
+			configDialog?.open();
+			return;
+		}
 		if (hasEditableConfiguration(entry) && entry.manifest?.runtime === 'composite') {
 			initCompositeForm(entry);
 		} else if (hasEditableConfiguration(entry)) {
@@ -550,11 +647,13 @@
 	export function open({
 		server: initServer,
 		entry: initEntry,
-		instance: initInstance
+		instance: initInstance,
+		configureInstance
 	}: {
 		server?: MCPCatalogServer;
 		entry?: MCPCatalogEntry;
 		instance?: MCPServerInstance;
+		configureInstance?: boolean;
 	}) {
 		server = initServer;
 		entry = initEntry;
@@ -562,7 +661,16 @@
 
 		ensureOauthVisibilityListener();
 
-		if ((entry && server) || (server && instance)) {
+		if (server && instance && configureInstance && hasMultiUserInstanceConfiguration(server)) {
+			initMultiUserInstanceForm(server, instance);
+		} else if (
+			server &&
+			instance &&
+			!instance.configured &&
+			hasMultiUserInstanceConfiguration(server)
+		) {
+			initMultiUserInstanceForm(server, instance);
+		} else if ((entry && server) || (server && instance)) {
 			handleConnect();
 		} else {
 			if (initEntry && !initServer) {
@@ -664,7 +772,7 @@
 
 	{#if server}
 		{@const url = instance ? instance.connectURL : server.connectURL}
-		<div class="flex items-center gap-4">
+		<div class="flex items-center gap-4 md:p-0 p-4">
 			<div class="mb-4 flex grow flex-col gap-1">
 				<label for="connectURL" class="font-light">Connection URL</label>
 				<div class="mock-input-btn flex w-full items-center justify-between gap-2 shadow-inner">
@@ -696,11 +804,13 @@
 		</div>
 
 		{#if url}
-			<HowToConnect servers={[{ url, name }]} />
+			<HowToConnect />
 		{/if}
 
 		{#if entry && !hideActions}
-			<p class="text-on-surface1 flex items-center justify-end gap-2 text-sm font-light">
+			<p
+				class="text-on-surface1 flex items-center justify-end gap-2 text-sm font-light md:px-0 px-4"
+			>
 				Need to set up a different instance?
 				<button
 					class="button-small button-primary hover:bg-primary px-3 text-xs"
@@ -739,8 +849,10 @@
 	onSave={handleConfigureForm}
 	submitText={isConfigured ? 'Update' : 'Launch'}
 	loading={saving}
+	disableSave={!!secretBindingEngineError}
 	isNew={!isConfigured}
 	showAlias={isConfigured}
+	configurationTitle={configureFormTitle}
 />
 
 <PageLoading

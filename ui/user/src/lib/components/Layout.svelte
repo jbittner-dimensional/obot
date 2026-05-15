@@ -58,7 +58,10 @@
 		ShieldX,
 		Bot,
 		LayoutDashboard,
-		Notebook
+		Notebook,
+		Laptop,
+		ScanLine,
+		MonitorCheck
 	} from 'lucide-svelte';
 	import { type Component, type Snippet, untrack } from 'svelte';
 	import { fade, slide } from 'svelte/transition';
@@ -260,74 +263,51 @@
 						]
 					},
 					{
-						id: 'agent-management',
-						icon: Bot,
-						label: 'Obot Agent Management',
+						id: 'device-management',
+						icon: Laptop,
+						label: 'Device Management',
 						collapsible: true,
 						items: [
 							{
-								id: 'tokens',
-								href: '/admin/token-usage',
-								icon: Coins,
-								label: 'Token Usage',
+								id: 'device-overview',
+								href: '/admin/device-overview',
+								icon: LayoutDashboard,
+								label: 'Dashboard',
 								disabled: isBootStrapUser,
 								collapsible: false
 							},
 							{
-								id: 'model-providers',
-								href: '/admin/model-providers',
-								icon: Boxes,
-								label: 'Model Providers',
+								id: 'devices',
+								href: '/admin/devices',
+								icon: ScanLine,
+								label: 'Devices',
+								disabled: isBootStrapUser,
 								collapsible: false
 							},
-
 							{
-								id: 'model-access-policies',
-								href: '/admin/model-access-policies',
-								icon: LockKeyhole,
-								label: 'Model Access Policies',
+								id: 'device-skills',
+								href: '/admin/device-skills',
+								icon: PencilRuler,
+								label: 'Device Skills',
+								disabled: isBootStrapUser,
 								collapsible: false
 							},
-							...(version.current.messagePoliciesEnabled
-								? [
-										{
-											id: 'message-policies',
-											href: '/admin/message-policies',
-											icon: ShieldAlert,
-											label: 'Message Policies',
-											collapsible: false
-										},
-										{
-											id: 'policy-violations',
-											href: '/admin/policy-violations',
-											icon: ShieldX,
-											label: 'Message Policy Violations',
-											collapsible: false
-										}
-									]
-								: []),
-							...(version.current.nanobotIntegration
-								? [
-										{
-											id: 'admin-agents',
-											href: '/admin/agents',
-											icon: Bots,
-											label: 'Agents',
-											collapsible: false,
-											disabled: isBootStrapUser || !agentLinkEnabled
-										},
-										{
-											id: 'launch-agent-chat',
-											href: '/agent',
-											icon: BotMessageSquare,
-											label: 'Launch Agent',
-											disabled: isBootStrapUser || !agentLinkEnabled,
-											collapsible: false,
-											noteIcon: !agentLinkEnabled ? LockOpen : undefined,
-											note: !agentLinkEnabled ? renderAgentDisabledNote : undefined
-										}
-									]
-								: [])
+							{
+								id: 'device-mcps',
+								href: '/admin/device-mcp-servers',
+								icon: Server,
+								label: 'Device MCP Servers',
+								disabled: isBootStrapUser,
+								collapsible: false
+							},
+							{
+								id: 'device-clients',
+								href: '/admin/device-clients',
+								icon: MonitorCheck,
+								label: 'Device Clients',
+								disabled: isBootStrapUser,
+								collapsible: false
+							}
 						]
 					},
 					...(version.current.disableLegacyChat !== true
@@ -429,6 +409,78 @@
 								disabled: !version.current.authEnabled,
 								collapsible: false
 							}
+						]
+					},
+
+					{
+						id: 'agent-management',
+						icon: Bot,
+						label: 'Obot Agent Management',
+						collapsible: true,
+						items: [
+							{
+								id: 'tokens',
+								href: '/admin/token-usage',
+								icon: Coins,
+								label: 'Token Usage',
+								disabled: isBootStrapUser,
+								collapsible: false
+							},
+							{
+								id: 'model-providers',
+								href: '/admin/model-providers',
+								icon: Boxes,
+								label: 'Model Providers',
+								collapsible: false
+							},
+
+							{
+								id: 'model-access-policies',
+								href: '/admin/model-access-policies',
+								icon: LockKeyhole,
+								label: 'Model Access Policies',
+								collapsible: false
+							},
+							...(version.current.messagePoliciesEnabled
+								? [
+										{
+											id: 'message-policies',
+											href: '/admin/message-policies',
+											icon: ShieldAlert,
+											label: 'Message Policies',
+											collapsible: false
+										},
+										{
+											id: 'policy-violations',
+											href: '/admin/policy-violations',
+											icon: ShieldX,
+											label: 'Message Policy Violations',
+											collapsible: false
+										}
+									]
+								: []),
+							...(version.current.nanobotIntegration
+								? [
+										{
+											id: 'admin-agents',
+											href: '/admin/agents',
+											icon: Bots,
+											label: 'Agents',
+											collapsible: false,
+											disabled: isBootStrapUser || !agentLinkEnabled
+										},
+										{
+											id: 'launch-agent-chat',
+											href: '/agent',
+											icon: BotMessageSquare,
+											label: 'Launch Agent',
+											disabled: isBootStrapUser || !agentLinkEnabled,
+											collapsible: false,
+											noteIcon: !agentLinkEnabled ? LockOpen : undefined,
+											note: !agentLinkEnabled ? renderAgentDisabledNote : undefined
+										}
+									]
+								: [])
 						]
 					},
 					{
@@ -539,9 +591,12 @@
 	$effect(() => {
 		const isAdminOrBootstrapUser =
 			profile.current.loaded &&
-			(profile.current.groups.includes(Group.ADMIN) || profile.current.isBootstrapUser?.());
+			(profile.current.hasAdminAccess?.() || profile.current.isBootstrapUser?.());
 		if (isAdminOrBootstrapUser && isAdminRoute) {
 			adminConfigStore.initialize();
+			if (collapsed['agent-management'] === undefined) {
+				collapsed['agent-management'] = true;
+			}
 		}
 	});
 
@@ -606,11 +661,8 @@
 									{/if}
 								</div>
 								{#if link.collapsible}
-									<button
-										class="px-2"
-										onclick={() => (collapsed[link.label] = !collapsed[link.label])}
-									>
-										{#if collapsed[link.label]}
+									<button class="px-2" onclick={() => (collapsed[link.id] = !collapsed[link.id])}>
+										{#if collapsed[link.id]}
 											<ChevronUp class="size-5" />
 										{:else}
 											<ChevronDown class="size-5" />
@@ -618,7 +670,7 @@
 									</button>
 								{/if}
 							</div>
-							{#if !collapsed[link.label || '']}
+							{#if !collapsed[link.id]}
 								<div in:slide={{ axis: 'y' }}>
 									{#if onRenderSubContent}
 										{@render onRenderSubContent(link.label)}

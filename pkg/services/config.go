@@ -41,6 +41,7 @@ import (
 	"github.com/obot-platform/obot/pkg/gateway/db"
 	gserver "github.com/obot-platform/obot/pkg/gateway/server"
 	"github.com/obot-platform/obot/pkg/gateway/server/dispatcher"
+	otime "github.com/obot-platform/obot/pkg/gateway/time"
 	"github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/gemini"
 	"github.com/obot-platform/obot/pkg/hash"
@@ -51,13 +52,16 @@ import (
 	"github.com/obot-platform/obot/pkg/messagepolicy"
 	"github.com/obot-platform/obot/pkg/modelaccesspolicy"
 	"github.com/obot-platform/obot/pkg/proxy"
+	"github.com/obot-platform/obot/pkg/serviceaccounts"
 	"github.com/obot-platform/obot/pkg/skillaccessrule"
 	"github.com/obot-platform/obot/pkg/storage"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+	storageauthn "github.com/obot-platform/obot/pkg/storage/authn"
 	"github.com/obot-platform/obot/pkg/storage/blob"
 	"github.com/obot-platform/obot/pkg/storage/scheme"
 	"github.com/obot-platform/obot/pkg/storage/services"
 	"github.com/obot-platform/obot/pkg/system"
+	"gorm.io/gorm"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -65,10 +69,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/authentication/request/union"
 	"k8s.io/apiserver/pkg/server/options/encryptionconfig"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	gocache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/homedir"
+	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	// Setup nah logging
 	_ "github.com/obot-platform/nah/pkg/logrus"
@@ -119,14 +125,21 @@ type Config struct {
 	DisableUpdateCheck          bool     `usage:"Disable Obot server update checks"`
 	EnableAutonomousToolUse     bool     `usage:"Allow all chat sessions to use tools without requesting user approval" default:"false" env:"OBOT_SERVER_ENABLE_AUTONOMOUS_TOOL_USE"`
 	// Sendgrid webhook
-	SendgridWebhookUsername string `usage:"The username for the sendgrid webhook to authenticate with"`
-	SendgridWebhookPassword string `usage:"The password for the sendgrid webhook to authenticate with"`
-	EnableRegistryAuth      bool   `usage:"Enable authentication for the MCP registry API" default:"false" env:"OBOT_SERVER_ENABLE_REGISTRY_AUTH"`
-	DisableLegacyChat       bool   `usage:"Disable legacy chat" default:"true"`
-	NanobotIntegration      bool   `usage:"Enable Nanobot integration" default:"true"`
-	EnableMessagePolicies   bool   `usage:"Enable message policies for LLM proxy content enforcement" default:"false"`
-	MCPServerSearchImage    string `usage:"Container image for the obot MCP server" default:"ghcr.io/obot-platform/obot-mcp-server:v0.1.1"`
-	NanobotAgentImage       string `usage:"Container image for the Nanobot agent MCP server" default:"ghcr.io/nanobot-ai/nanobot-agent:v0.0.76"`
+	SendgridWebhookUsername              string `usage:"The username for the sendgrid webhook to authenticate with"`
+	SendgridWebhookPassword              string `usage:"The password for the sendgrid webhook to authenticate with"`
+	EnableRegistryAuth                   bool   `usage:"Enable authentication for the MCP registry API" default:"false" env:"OBOT_SERVER_ENABLE_REGISTRY_AUTH"`
+	DisableLegacyChat                    bool   `usage:"Disable legacy chat" default:"true"`
+	NanobotIntegration                   bool   `usage:"Enable Nanobot integration" default:"true"`
+	EnableMessagePolicies                bool   `usage:"Enable message policies for LLM proxy content enforcement" default:"false"`
+	MCPOAuthClientExpiration             string `usage:"The expiration time in dynamically registered MCP OAuth clients, must be a valid duration string and may include days, hours, or minutes" default:"30d"`
+	MCPServerSearchImage                 string `usage:"Container image for the obot MCP server" default:"ghcr.io/obot-platform/obot-mcp-server:v0.2.0"`
+	NanobotAgentImage                    string `usage:"Container image for the Nanobot agent MCP server" default:"ghcr.io/obot-platform/nanobot-agent:v0.0.80"`
+	MCPNetworkPolicyProviderChartRepo    string `usage:"Helm repository URL for the network policy provider chart"`
+	MCPNetworkPolicyProviderChartName    string `usage:"Helm chart name for the network policy provider chart"`
+	MCPNetworkPolicyProviderChartVersion string `usage:"Helm chart version for the network policy provider chart"`
+	MCPNetworkPolicyProviderChartPath    string `usage:"Local filesystem path to the network policy provider chart"`
+	MCPNetworkPolicyProviderValues       string `usage:"YAML or JSON values blob merged into the network policy provider chart values"`
+	MCPDefaultDenyAllEgress              bool   `usage:"Default new MCP servers to deny all egress when network policy enforcement is enabled" default:"false"`
 
 	// Published artifact storage
 	ArtifactStorageProvider       string `usage:"Storage provider for published artifacts (s3, gcs, azure, custom)" name:"artifact-storage-provider" env:"OBOT_ARTIFACT_STORAGE_PROVIDER"`
@@ -211,11 +224,26 @@ type Services struct {
 	MCPOAuthTokenStorage mcp.GlobalTokenStore
 
 	// OAuth configuration
-	OAuthServerConfig handlers.OAuthAuthorizationServerConfig
+	OAuthServerConfig              handlers.OAuthAuthorizationServerConfig
+	MCPOAuthClientSecretExpiration time.Duration
 
 	// Local Kubernetes configuration for deployment monitoring
 	LocalK8sConfig     *rest.Config
 	MCPServerNamespace string
+	MCPClusterDomain   string
+	ServiceName        string
+	ServiceNamespace   string
+	ServiceAccountName string
+	StorageListenPort  int
+
+	// LocalK8sClient is a kclient for the local Kubernetes cluster — the
+	// cluster the obot pod runs in, where source Secrets for
+	// secretBindings live. Nil on the docker backend.
+	LocalK8sClient kclient.Client
+
+	// ObotNamespace is the Kubernetes namespace in which the obot server
+	// runs; mcp.MergeBoundCreds reads source Secrets from here.
+	ObotNamespace string
 
 	// Parsed settings from Helm for k8s to pass to controller
 	// PodSchedulingSettingsFromHelm contains affinity, tolerations, resources, runtimeClassName
@@ -234,8 +262,15 @@ type Services struct {
 	AutonomousToolUseEnabled             bool
 	NanobotIntegration                   bool
 	MessagePoliciesEnabled               bool
+	MCPNetworkPolicyEnabled              bool
+	MCPDefaultDenyAllEgress              bool
 	MCPServerSearchImage                 string
 	NanobotAgentImage                    string
+	MCPNetworkPolicyProviderChartRepo    string
+	MCPNetworkPolicyProviderChartName    string
+	MCPNetworkPolicyProviderChartVersion string
+	MCPNetworkPolicyProviderChartPath    string
+	MCPNetworkPolicyProviderValues       string
 	SingleUserIdleServerShutdownInterval time.Duration
 	MultiUserIdleServerShutdownInterval  time.Duration
 	AgentIdleServerShutdownInterval      time.Duration
@@ -295,6 +330,10 @@ func buildLocalK8sConfig() (*rest.Config, error) {
 		kubeconfig = k
 	}
 	return clientcmd.BuildConfigFromFlags("", kubeconfig)
+}
+
+func BuildLocalK8sConfig() (*rest.Config, error) {
+	return buildLocalK8sConfig()
 }
 
 // unmarshalJSONStrict unmarshals JSON with strict validation that rejects unknown fields
@@ -477,11 +516,46 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	if len(config.ToolRegistries) < 1 {
 		config.ToolRegistries = []string{"github.com/obot-platform/tools"}
 	}
+	oauthClientExpiration, err := otime.ParseDuration(config.MCPOAuthClientExpiration)
+	if err != nil {
+		return nil, fmt.Errorf("invalid MCP OAuth client expiration: %w", err)
+	}
+	if oauthClientExpiration < time.Minute {
+		return nil, fmt.Errorf("invalid MCP OAuth client expiration: must be at least 1 minute")
+	}
+
+	runtimeIsK8s := config.MCPRuntimeBackend == "kubernetes" || config.MCPRuntimeBackend == "k8s"
+	if runtimeIsK8s && config.StorageListenPort == 0 {
+		config.StorageListenPort = 8443
+	}
+
+	// Validate network policy provider configuration
+	mcpNetworkPolicyEnabled := config.MCPNetworkPolicyProviderChartPath != "" || config.MCPNetworkPolicyProviderChartName != ""
+	if mcpNetworkPolicyEnabled && !runtimeIsK8s {
+		return nil, fmt.Errorf("network policy provider requires MCP runtime backend to be kubernetes")
+	}
+	if !mcpNetworkPolicyEnabled {
+		config.MCPNetworkPolicyProviderChartRepo = ""
+		config.MCPNetworkPolicyProviderChartName = ""
+		config.MCPNetworkPolicyProviderChartVersion = ""
+		config.MCPNetworkPolicyProviderChartPath = ""
+		config.MCPNetworkPolicyProviderValues = ""
+	} else {
+		if config.MCPNetworkPolicyProviderChartPath != "" &&
+			(config.MCPNetworkPolicyProviderChartRepo != "" ||
+				config.MCPNetworkPolicyProviderChartName != "" ||
+				config.MCPNetworkPolicyProviderChartVersion != "") {
+			return nil, fmt.Errorf("network policy provider chart path cannot be combined with chart repo, name, or version")
+		}
+		if config.MCPNetworkPolicyProviderChartPath == "" && config.MCPNetworkPolicyProviderChartRepo == "" {
+			return nil, fmt.Errorf("network policy provider requires chart repo when using a remote chart")
+		}
+	}
 
 	// Sanitize DSN for logging (remove credentials)
 	sanitizedDSN := logutil.SanitizeDSN(config.DSN)
 	pkgLog.Infof("Connecting to database: dsn=%s", sanitizedDSN)
-	storageClient, restConfig, dbAccess, err := storage.Start(ctx, config.Config)
+	storageClient, restConfig, dbAccess, storageServices, err := storage.Start(ctx, config.Config)
 	if err != nil {
 		pkgLog.Errorf("Failed to connect to database: dsn=%s error=%v", sanitizedDSN, err)
 		return nil, err
@@ -552,6 +626,20 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		config.MCPAuditLogsPersistBatchSize,
 		config.MCPAuditLogRetentionDays,
 	)
+	storageServices.Authn.SetServiceAccountValidator(func(ctx context.Context, token string) (string, error) {
+		apiKey, err := gatewayClient.ValidateStorageServiceAccountToken(ctx, token)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "", storageauthn.ErrInvalidServiceAccountToken
+			}
+			return "", err
+		}
+		account, ok := serviceaccounts.Get(apiKey.ServiceAccountName)
+		if !ok || !serviceaccounts.Enabled(account, config.MCPRuntimeBackend, mcpNetworkPolicyEnabled) {
+			return "", fmt.Errorf("%w: service account %q disabled for backend %q or network policy provider enabled=%t", storageauthn.ErrInvalidServiceAccountToken, apiKey.ServiceAccountName, config.MCPRuntimeBackend, mcpNetworkPolicyEnabled)
+		}
+		return apiKey.ServiceAccountName, nil
+	})
 	mcpOAuthTokenStorage := mcpgateway.NewGlobalTokenStore(gatewayClient)
 
 	// Build local Kubernetes config for deployment monitoring (optional)
@@ -682,6 +770,14 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	mcpSessionManager, err := mcp.NewSessionManager(ctx, persistentTokenServer, config.Hostname, config.HTTPListenPort, mcp.Options(config.MCPConfig), webhookHelper, localK8sConfig, storageClient)
 	if err != nil {
 		return nil, err
+	}
+
+	var apiLocalK8sClient kclient.Client
+	if localK8sConfig != nil {
+		apiLocalK8sClient, err = kclient.New(localK8sConfig, kclient.Options{Scheme: k8sscheme.Scheme})
+		if err != nil {
+			return nil, fmt.Errorf("failed to build local k8s client for API server: %w", err)
+		}
 	}
 
 	gptscriptClient, err := newGPTScript(ctx, config.EnvKeys, credStore, credStoreEnv, mcpSessionManager)
@@ -980,10 +1076,14 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		StorageClient:         storageClient,
 		Router:                r,
 		GPTClient:             gptscriptClient,
+		LocalK8sClient:        apiLocalK8sClient,
+		ObotNamespace:         config.ServiceNamespace,
 		APIServer: server.NewServer(
 			storageClient,
 			gatewayClient,
 			gptscriptClient,
+			apiLocalK8sClient,
+			config.ServiceNamespace,
 			authn.NewAuthenticator(authenticators),
 			authz.NewAuthorizer(r.Backend(), storageClient, config.DevMode, acrHelper, registryNoAuth),
 			proxyManager,
@@ -992,31 +1092,32 @@ func New(ctx context.Context, config Config) (*Services, error) {
 			config.Hostname,
 			registryNoAuth,
 		),
-		PersistentTokenServer:       persistentTokenServer,
-		Invoker:                     invoker,
-		GatewayServer:               gatewayServer,
-		GatewayClient:               gatewayClient,
-		KnowledgeSetIngestionLimit:  config.KnowledgeSetIngestionLimit,
-		EmailServerName:             config.EmailServerName,
-		SupportDocker:               config.Docker,
-		AuthEnabled:                 config.EnableAuthentication,
-		SendgridWebhookUsername:     config.SendgridWebhookUsername,
-		SendgridWebhookPassword:     config.SendgridWebhookPassword,
-		ProxyManager:                proxyManager,
-		ProviderDispatcher:          providerDispatcher,
-		Bootstrapper:                bootstrapper,
-		AgentsDir:                   config.AgentsDir,
-		GeminiClient:                geminiClient,
-		Otel:                        otel,
-		AuditLogger:                 auditLogger,
-		PostgresDSN:                 postgresDSN,
-		RetentionPolicy:             retentionPolicy,
-		DefaultMCPCatalogPath:       config.DefaultMCPCatalogPath,
-		DefaultSystemMCPCatalogPath: config.DefaultSystemMCPCatalogPath,
-		DefaultSkillRepoURL:         config.DefaultSkillRepoURL,
-		DefaultSkillRepoRef:         config.DefaultSkillRepoRef,
-		MCPLoader:                   mcpSessionManager,
-		MCPOAuthTokenStorage:        mcpOAuthTokenStorage,
+		PersistentTokenServer:          persistentTokenServer,
+		Invoker:                        invoker,
+		GatewayServer:                  gatewayServer,
+		GatewayClient:                  gatewayClient,
+		KnowledgeSetIngestionLimit:     config.KnowledgeSetIngestionLimit,
+		EmailServerName:                config.EmailServerName,
+		SupportDocker:                  config.Docker,
+		AuthEnabled:                    config.EnableAuthentication,
+		SendgridWebhookUsername:        config.SendgridWebhookUsername,
+		SendgridWebhookPassword:        config.SendgridWebhookPassword,
+		ProxyManager:                   proxyManager,
+		ProviderDispatcher:             providerDispatcher,
+		Bootstrapper:                   bootstrapper,
+		AgentsDir:                      config.AgentsDir,
+		GeminiClient:                   geminiClient,
+		Otel:                           otel,
+		AuditLogger:                    auditLogger,
+		PostgresDSN:                    postgresDSN,
+		RetentionPolicy:                retentionPolicy,
+		DefaultMCPCatalogPath:          config.DefaultMCPCatalogPath,
+		DefaultSystemMCPCatalogPath:    config.DefaultSystemMCPCatalogPath,
+		DefaultSkillRepoURL:            config.DefaultSkillRepoURL,
+		DefaultSkillRepoRef:            config.DefaultSkillRepoRef,
+		MCPLoader:                      mcpSessionManager,
+		MCPOAuthTokenStorage:           mcpOAuthTokenStorage,
+		MCPOAuthClientSecretExpiration: oauthClientExpiration,
 		OAuthServerConfig: handlers.OAuthAuthorizationServerConfig{
 			Issuer:                            config.Hostname,
 			AuthorizationEndpoint:             fmt.Sprintf("%s/oauth/authorize", config.Hostname),
@@ -1037,6 +1138,11 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		WebhookHelper:                        webhookHelper,
 		LocalK8sConfig:                       localK8sConfig,
 		MCPServerNamespace:                   config.MCPNamespace,
+		MCPClusterDomain:                     config.MCPClusterDomain,
+		ServiceName:                          config.ServiceName,
+		ServiceNamespace:                     config.ServiceNamespace,
+		ServiceAccountName:                   config.ServiceAccountName,
+		StorageListenPort:                    config.StorageListenPort,
 		PodSchedulingSettingsFromHelm:        podSchedulingSettings,
 		PSASettingsFromHelm:                  psaSettings,
 		DisableUpdateCheck:                   config.DisableUpdateCheck,
@@ -1051,8 +1157,15 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		RegistryNoAuth:                       registryNoAuth,
 		NanobotIntegration:                   config.NanobotIntegration,
 		MessagePoliciesEnabled:               config.EnableMessagePolicies,
+		MCPNetworkPolicyEnabled:              mcpNetworkPolicyEnabled,
+		MCPDefaultDenyAllEgress:              config.MCPDefaultDenyAllEgress,
 		MCPServerSearchImage:                 config.MCPServerSearchImage,
 		NanobotAgentImage:                    config.NanobotAgentImage,
+		MCPNetworkPolicyProviderChartRepo:    config.MCPNetworkPolicyProviderChartRepo,
+		MCPNetworkPolicyProviderChartName:    config.MCPNetworkPolicyProviderChartName,
+		MCPNetworkPolicyProviderChartVersion: config.MCPNetworkPolicyProviderChartVersion,
+		MCPNetworkPolicyProviderChartPath:    config.MCPNetworkPolicyProviderChartPath,
+		MCPNetworkPolicyProviderValues:       config.MCPNetworkPolicyProviderValues,
 		ArtifactBlobBucket:                   config.ArtifactStorageBucket,
 	}
 

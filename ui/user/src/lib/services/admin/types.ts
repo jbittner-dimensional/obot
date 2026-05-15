@@ -1,7 +1,9 @@
 import {
 	type MCPServerTool,
+	type MCPSecretBinding,
 	type Project,
 	type RemoteRuntimeConfig,
+	type MultiUserConfig,
 	type Runtime,
 	type UVXRuntimeConfig,
 	type NPXRuntimeConfig,
@@ -73,6 +75,7 @@ export interface MCPCatalogEntryServerManifest {
 	containerizedConfig?: ContainerizedRuntimeConfig;
 	remoteConfig?: RemoteCatalogConfigAdmin;
 	compositeConfig?: CompositeCatalogConfig;
+	multiUserConfig?: MultiUserConfig;
 }
 
 export interface MCPCatalogEntry {
@@ -109,7 +112,9 @@ export interface MCPCatalogEntryFieldManifest {
 	sensitive: boolean;
 	value: string;
 	file?: boolean;
+	dynamicFile?: boolean;
 	prefix?: string;
+	secretBinding?: MCPSecretBinding;
 }
 
 export type MCPCatalogEntryFormData = Omit<MCPCatalogEntryServerManifest, 'metadata'> & {
@@ -137,12 +142,16 @@ export interface RuntimeFormData {
 	remoteServerConfig?: RemoteRuntimeConfigAdmin; // For servers
 	compositeConfig?: CompositeCatalogConfig; // For catalog entries
 	compositeServerConfig?: CompositeRuntimeConfig; // For servers
+	multiUserConfig?: MultiUserConfig; // For servers
+
+	startupTimeoutSeconds?: number;
 }
 
 export interface MCPCatalogServerManifest {
 	catalogEntryID?: string;
 	manifest: Omit<MCPCatalogEntryServerManifest, 'remoteConfig'> & {
 		remoteConfig?: RemoteRuntimeConfigAdmin;
+		multiUserConfig?: MultiUserConfig;
 	};
 }
 
@@ -154,6 +163,7 @@ export interface MCPHeaderManifest {
 	sensitive: boolean;
 	required: boolean;
 	prefix?: string;
+	secretBinding?: MCPSecretBinding;
 }
 
 export interface MCPFilterRemoteRuntimeConfig {
@@ -997,13 +1007,6 @@ export interface MessagePolicyViolationStats {
 	byDirection: MessagePolicyViolationDirectionCounts;
 }
 
-export interface DeploymentCondition {
-	type: string;
-	status: string;
-	reason?: string;
-	message?: string;
-}
-
 export interface SystemMCPServerManifest {
 	metadata?: Record<string, string>;
 	name: string;
@@ -1038,7 +1041,6 @@ export interface SystemMCPServer {
 	deploymentAvailableReplicas?: number;
 	deploymentReadyReplicas?: number;
 	deploymentReplicas?: number;
-	deploymentConditions?: DeploymentCondition[];
 	k8sSettingsHash?: string;
 }
 
@@ -1116,4 +1118,263 @@ export interface SystemMCPServerCatalogEntry {
 	toolPreviewsLastGenerated?: string;
 	needsUpdate?: boolean;
 	oauthCredentialConfigured?: boolean;
+}
+
+// Device scans — payload shape matches apiclient/types/devicescan.go.
+
+export interface DeviceScanFile {
+	path: string;
+	sizeBytes: number;
+	oversized: boolean;
+	content?: string;
+}
+
+export interface DeviceScanMCPServer {
+	id: number;
+	client: string;
+	projectPath?: string;
+	file?: string;
+	configHash?: string;
+	envKeys: string[];
+	headerKeys: string[];
+	name: string;
+	transport: string;
+	command?: string;
+	args?: string[];
+	url?: string;
+}
+
+export interface DeviceScanSkill {
+	id: number;
+	client: string;
+	projectPath?: string;
+	file?: string;
+	name: string;
+	description?: string;
+	files: string[];
+	hasScripts: boolean;
+	gitRemoteURL?: string;
+}
+
+export interface DeviceScanPlugin {
+	id: number;
+	client: string;
+	projectPath?: string;
+	configPath?: string;
+	name: string;
+	pluginType: string;
+	version?: string;
+	description?: string;
+	author?: string;
+	marketplace?: string;
+	files: string[];
+	enabled: boolean;
+	hasMCPServers: boolean;
+	hasSkills: boolean;
+	hasRules: boolean;
+	hasCommands: boolean;
+	hasHooks: boolean;
+}
+
+export interface DeviceScanClient {
+	name: string;
+	version?: string;
+	binaryPath?: string;
+	installPath?: string;
+	configPath?: string;
+	hasMCPServers: boolean;
+	hasSkills: boolean;
+	hasPlugins: boolean;
+}
+
+export interface DeviceScan {
+	id: number;
+	receivedAt: string;
+	submittedBy?: string;
+	scannerVersion: string;
+	scannedAt: string;
+	deviceID: string;
+	hostname: string;
+	os: string;
+	arch: string;
+	username?: string;
+	files: DeviceScanFile[];
+	mcpServers: DeviceScanMCPServer[];
+	skills: DeviceScanSkill[];
+	plugins: DeviceScanPlugin[];
+	clients: DeviceScanClient[];
+}
+
+export interface DeviceScanList {
+	items: DeviceScan[] | null;
+}
+
+export interface DeviceScanResponse extends DeviceScanList {
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+export type DeviceScanListFilters = {
+	limit?: number;
+	offset?: number;
+	submittedBy?: string[];
+	deviceId?: string[];
+	groupByDevice?: boolean;
+};
+
+export interface DeviceMCPServerStat {
+	configHash: string;
+	name: string;
+	transport: string;
+	command?: string;
+	args?: string[];
+	url?: string;
+	deviceCount: number;
+	userCount: number;
+	clientCount: number;
+	observationCount: number;
+}
+
+// DeviceMCPServerDetail extends the rollup row with EnvKeys and
+// HeaderKeys, which are not in the hash and may vary per observation.
+
+export interface DeviceMCPServerDetail extends DeviceMCPServerStat {
+	envKeys: string[] | null;
+	headerKeys: string[] | null;
+}
+
+export interface DeviceMCPServerOccurrence {
+	deviceScanID: number;
+	deviceID: string;
+	client: string;
+	scope: string;
+	scannedAt: string;
+	id: number;
+}
+
+export interface DeviceMCPServerOccurrenceList {
+	items: DeviceMCPServerOccurrence[] | null;
+}
+
+export interface DeviceMCPServerOccurrenceResponse extends DeviceMCPServerOccurrenceList {
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+export interface DeviceClientStat {
+	name: string;
+	deviceCount: number;
+	userCount: number;
+	observationCount: number;
+}
+
+/** One skill row on a device client fleet summary (client match; excludes "multi"). */
+export interface DeviceClientFleetSkill {
+	name: string;
+	description?: string;
+	hasScripts: boolean;
+	/** Number of file paths recorded for that skill observation. */
+	files: number;
+}
+
+/** Rolls up latest-scan-per-device data for one canonical client name. */
+export interface DeviceClientFleetSummary {
+	name: string;
+	users: string[] | null;
+	skills: DeviceClientFleetSkill[] | null;
+	mcpServers: DeviceMCPServerStat[] | null;
+}
+
+export interface DeviceClientFleetSummaryList {
+	items: DeviceClientFleetSummary[] | null;
+}
+
+/** Returned by GET /api/devices/clients */
+export interface DeviceClientFleetSummaryResponse extends DeviceClientFleetSummaryList {
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+export type DeviceClientListFilters = {
+	/** Case-insensitive substring match on client name (server uses ILIKE on PostgreSQL). */
+	name?: string;
+	limit?: number;
+	offset?: number;
+};
+
+export interface DeviceSkillStat {
+	name: string;
+	deviceCount: number;
+	userCount: number;
+	observationCount: number;
+}
+
+export interface DeviceSkillStatList {
+	items: DeviceSkillStat[] | null;
+}
+
+export interface DeviceSkillStatResponse extends DeviceSkillStatList {
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+export type DeviceSkillSortKey = 'name' | 'device_count' | 'user_count' | 'observation_count';
+
+export type DeviceSkillListFilters = {
+	limit?: number;
+	offset?: number;
+	start?: string;
+	end?: string;
+	name?: string;
+	sortBy?: DeviceSkillSortKey;
+	sortOrder?: 'asc' | 'desc';
+};
+
+// DeviceSkillDetail is the per-skill drill-down. Metadata fields come
+// from one canonical observation and are not guaranteed stable across
+// observations sharing the same name.
+
+export interface DeviceSkillDetail extends DeviceSkillStat {
+	description?: string;
+	hasScripts: boolean;
+	gitRemoteURL?: string;
+	files?: string[];
+}
+
+export interface DeviceSkillOccurrence {
+	deviceScanID: number;
+	deviceID: string;
+	client: string;
+	scope: string;
+	projectPath?: string;
+	scannedAt: string;
+	id: number;
+}
+
+export interface DeviceSkillOccurrenceList {
+	items: DeviceSkillOccurrence[] | null;
+}
+
+export interface DeviceSkillOccurrenceResponse extends DeviceSkillOccurrenceList {
+	total: number;
+	limit: number;
+	offset: number;
+}
+
+// Dashboard rollup — single payload, full ranked breakdowns over each
+// device's latest scan in the window. Returned by GET /api/devices/scan-stats.
+
+export interface DeviceScanStats {
+	timeStart: string;
+	timeEnd: string;
+	deviceCount: number;
+	userCount: number;
+	clients: DeviceClientStat[] | null;
+	mcpServers: DeviceMCPServerStat[] | null;
+	skills: DeviceSkillStat[] | null;
+	scanTimestamps: string[] | null;
 }

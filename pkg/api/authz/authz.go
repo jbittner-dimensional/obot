@@ -90,6 +90,14 @@ var (
 		"/api/message-policy-violations",
 		"/api/message-policy-violations/",
 		"GET /api/message-policy-violation-stats",
+		"/api/devices/scans",
+		"/api/devices/scans/",
+		"/api/devices/scan-stats",
+		"/api/devices/mcp-servers/",
+		"/api/devices/skills",
+		"/api/devices/skills/",
+		"/api/devices/clients",
+		"/api/devices/clients/",
 		"/api/available-models",
 		"/api/available-models/",
 		"/api/default-model-aliases",
@@ -177,6 +185,8 @@ var (
 			"GET /api/group-role-assignments",
 			"GET /api/group-role-assignments/",
 			"GET /api/mcp-catalogs/",
+			"GET /api/system-mcp-catalogs",
+			"GET /api/system-mcp-catalogs/",
 			"GET /api/mcp-webhook-validations",
 			"GET /api/mcp-webhook-validations/",
 			"GET /api/mcp-servers/",
@@ -211,6 +221,14 @@ var (
 			"GET /api/message-policy-violations/filter-options/{filter}",
 			"GET /api/message-policy-violations/{id}",
 			"GET /api/message-policy-violation-stats",
+			"GET /api/devices/scans",
+			"GET /api/devices/scans/",
+			"GET /api/devices/scan-stats",
+			"GET /api/devices/mcp-servers/",
+			"GET /api/devices/skills",
+			"GET /api/devices/skills/",
+			"GET /api/devices/clients",
+			"GET /api/devices/clients/",
 			"GET /api/token-usage",
 			"GET /api/total-token-usage",
 			"GET /api/nanobot-agents",
@@ -262,8 +280,6 @@ var (
 			"POST /oauth/token",
 			"GET /oauth/jwks.json",
 
-			"/mcp-connect/",
-
 			// Allow any user to read stored images.
 			// This allows the UI to display custom images to unauthenticated users.
 			"GET /api/image/{image_id}",
@@ -308,15 +324,10 @@ var (
 			"GET /api/mcp-stats",
 			"GET /api/mcp-stats/{mcp_id}",
 
-			// Published artifacts — any authenticated user can publish, search, and download.
-			// Ownership checks for update/delete are enforced in the handler.
-			"POST /api/published-artifacts",
-			"GET /api/published-artifacts",
-			"GET /api/published-artifacts/{id}",
-			"GET /api/published-artifacts/{id}/download",
-			"GET /api/published-artifacts/{id}/{version}/skill",
-			"PUT /api/published-artifacts/{id}",
-			"DELETE /api/published-artifacts/{id}",
+			// Published artifacts — any authenticated user can publish and search.
+			// Artifact-specific access is enforced by resource authorization.
+			"POST   /api/published-artifacts",
+			"GET    /api/published-artifacts",
 
 			// Skill discovery and download are filtered in the handler.
 			"GET /api/skills",
@@ -326,6 +337,11 @@ var (
 			// Allow basic users to create and list ProjectV2 resources
 			"POST /api/projectsv2",
 			"GET /api/projectsv2",
+
+			// Device scans: any authenticated user can submit a scan via
+			// `obot scan`. Reads are admin/owner/auditor-only, gated by
+			// the rules above.
+			"POST /api/devices/scans",
 		},
 
 		types.GroupPowerUserPlus: {
@@ -370,13 +386,8 @@ var (
 			"GET /api/me",
 			"GET /api/users",
 			"GET /api/groups",
-			"/mcp-connect/",
 			"POST /api/published-artifacts",
 			"GET /api/published-artifacts",
-			"GET /api/published-artifacts/{id}",
-			"PUT /api/published-artifacts/{id}",
-			"GET /api/published-artifacts/{id}/download",
-			"GET /api/published-artifacts/{id}/{version}/skill",
 		},
 
 		MetricsGroup: {

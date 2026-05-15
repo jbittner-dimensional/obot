@@ -1,3 +1,4 @@
+{{- include "obot.validateNetworkPolicyProviderChartConfig" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -105,11 +106,16 @@ spec:
               port: http
             failureThreshold: 5
             periodSeconds: 10
-          {{- if or .Values.extraEnv (include "obot.mcpCACertificate.secretName" .) }}
           env:
+            - name: OBOT_SERVER_SERVICE_ACCOUNT_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
+            {{- if .Values.extraEnv }}
             {{- range $key, $value := .Values.extraEnv }}
             - name: {{ $key }}
               value: {{ $value | quote }}
+            {{- end }}
             {{- end }}
             {{- if include "obot.mcpCACertificate.secretName" . }}
             {{- $certPath := printf "/etc/ssl/certs/obot-ca-bundle/%s" .Values.mcpCACertificate.secretKey }}
@@ -120,7 +126,6 @@ spec:
             - name: NODE_EXTRA_CA_CERTS
               value: {{ $certPath | quote }}
             {{- end }}
-          {{- end }}
           envFrom:
             - secretRef:
                 name: {{ if .Values.config.existingSecret }}{{ .Values.config.existingSecret }}{{ else }}{{ include "obot.config.secretName" . }}{{- end }}

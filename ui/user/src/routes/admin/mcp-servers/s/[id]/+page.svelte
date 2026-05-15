@@ -7,7 +7,6 @@
 	import { DEFAULT_MCP_CATALOG_ID, PAGE_TRANSITION_DURATION } from '$lib/constants';
 	import { AdminService } from '$lib/services/index.js';
 	import { profile } from '$lib/stores/index.js';
-	import { goto } from '$lib/url';
 	import type { Component } from 'svelte';
 	import { fly } from 'svelte/transition';
 
@@ -31,6 +30,8 @@
 		<McpServerActions
 			server={mcpServer}
 			{promptInitialLaunch}
+			readonly={profile.current.isAdminReadonly?.()}
+			allowMultiUserServerConfigurationEdit
 			onOAuthConfigured={() => {
 				if (!mcpServer) return;
 				AdminService.getMCPCatalogServer(DEFAULT_MCP_CATALOG_ID, mcpServer.id).then((server) => {
@@ -45,12 +46,6 @@
 			entry={mcpServer}
 			type="multi"
 			id={DEFAULT_MCP_CATALOG_ID}
-			onCancel={() => {
-				goto('/admin/mcp-servers');
-			}}
-			onSubmit={async () => {
-				goto('/admin/mcp-servers');
-			}}
 			readonly={profile.current.isAdminReadonly?.()}
 		/>
 	</div>

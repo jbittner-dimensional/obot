@@ -27,23 +27,25 @@ type GitHubRepoInfo struct {
 	Size int `json:"size"` // Size in KB
 }
 
-// resolveToken returns the provided token if non-empty.
-// If the token is empty, it falls back to GITHUB_AUTH_TOKEN for any GitHub host
-// (github.com or a GitHub Enterprise Server instance). This lets deployments
-// configure a single env-var credential for their GitHub host — required for
-// GHE catalogs where there is no per-URL token — while still scoping the
-// fallback so the server-level token is not sent to non-GitHub URLs.
-func resolveToken(token, catalogURL string) string {
-	if token != "" {
-		return token
-	}
-	if u, err := url.Parse(catalogURL); err == nil && isGitHubHost(u.Host) {
-		return os.Getenv("GITHUB_AUTH_TOKEN")
-	}
-	return ""
+var errRepoTooLarge = errors.New("repository too large")
+
+type gitCloneAuthAttempt struct {
+	name  string
+	token string
 }
 
-var errRepoTooLarge = errors.New("repository too large")
+func gitCloneAuthAttempts(catalogToken, fallbackToken string) []gitCloneAuthAttempt {
+	if catalogToken != "" {
+		return []gitCloneAuthAttempt{{name: "catalog token", token: catalogToken}}
+	}
+	if fallbackToken != "" {
+		return []gitCloneAuthAttempt{
+			{name: "anonymous"},
+			{name: "fallback token", token: fallbackToken},
+		}
+	}
+	return []gitCloneAuthAttempt{{name: "anonymous"}}
+}
 
 // isGitHubHost returns true for github.com or any GitHub Enterprise Server
 // instance. GHE hostnames conventionally include "github" (e.g.
@@ -70,8 +72,7 @@ func isGitRepoURL(catalogURL string) bool {
 
 // checkGitHubRepoSize checks repo size via the GitHub API before cloning.
 // For github.com it uses api.github.com; for GitHub Enterprise Server it uses
-// the host's /api/v3/ endpoint. Falls back to the GITHUB_AUTH_TOKEN env var if
-// no per-URL token is provided.
+// the host's /api/v3/ endpoint.
 func checkGitHubRepoSize(ctx context.Context, host, org, repo string, maxSizeMB int, token string) error {
 	if org == "obot-platform" {
 		return nil
@@ -93,9 +94,8 @@ func checkGitHubRepoSize(ctx context.Context, host, org, repo string, maxSizeMB 
 		return fmt.Errorf("failed to create API request: %w", err)
 	}
 
-	effectiveToken := resolveToken(token, fmt.Sprintf("https://%s/%s/%s", host, org, repo))
-	if effectiveToken != "" {
-		req.Header.Set("Authorization", "Bearer "+effectiveToken)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := client.Do(req)
@@ -122,7 +122,7 @@ func checkGitHubRepoSize(ctx context.Context, host, org, repo string, maxSizeMB 
 	// Check size (GitHub API returns size in KB)
 	sizeMB := repoInfo.Size / 1024
 	if sizeMB > maxSizeMB {
-		return fmt.Errorf("repository %s/%s is too large: %d MB (limit: %d MB)", org, repo, sizeMB, maxSizeMB)
+		return fmt.Errorf("%w: repository %s/%s is %d MB (limit: %d MB)", errRepoTooLarge, org, repo, sizeMB, maxSizeMB)
 	}
 	return nil
 }
@@ -150,9 +150,6 @@ func checkGitLabRepoSize(ctx context.Context, host, projectPath string, maxSizeM
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
-		return nil // token lacks statistics scope; fall back to the clone-time size check
-	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		if len(body) > 0 {
@@ -171,9 +168,45 @@ func checkGitLabRepoSize(ctx context.Context, host, projectPath string, maxSizeM
 	}
 
 	if sizeMB := info.Statistics.RepositorySize / (1024 * 1024); sizeMB > int64(maxSizeMB) {
-		return fmt.Errorf("repository %s is too large: %d MB (limit: %d MB)", projectPath, sizeMB, maxSizeMB)
+		return fmt.Errorf("%w: repository %s is %d MB (limit: %d MB)", errRepoTooLarge, projectPath, sizeMB, maxSizeMB)
 	}
 	return nil
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func cloneGitCatalog(ctx context.Context, parentDir, cloneURL, branch string, maxRepoSizeMB int, attempt gitCloneAuthAttempt) (string, error) {
+	tempDir, err := os.MkdirTemp(parentDir, "clone-*")
+	if err != nil {
+		return "", fmt.Errorf("failed to create temporary directory: %w", err)
+	}
+
+	cloneOptions := &git.CloneOptions{
+		URL:           cloneURL,
+		Depth:         1,
+		ReferenceName: plumbing.ReferenceName(fmt.Sprintf("refs/heads/%s", branch)),
+	}
+
+	if attempt.token != "" {
+		cloneOptions.Auth = &githttp.BasicAuth{
+			Username: "x-access-token", // Accepted as a dummy username by GitHub and GitLab.
+			Password: attempt.token,
+		}
+	}
+
+	limitedFS := &sizeLimitedFS{
+		Filesystem: osfs.New(tempDir),
+		maxBytes:   int64(maxRepoSizeMB) * 1024 * 1024,
+	}
+	storer := gitfs.NewStorage(chroot.New(limitedFS, ".git"), cache.NewObjectLRUDefault())
+
+	if _, err = git.CloneContext(ctx, storer, limitedFS, cloneOptions); err != nil {
+		return "", err
+	}
+
+	return tempDir, nil
 }
 
 // validateBranchName validates that the branch name doesn't contain suspicious characters.
@@ -302,8 +335,7 @@ func readGitCatalogEntries[T any](ctx context.Context, catalogURL string, token 
 		return nil, err
 	}
 
-	// Per-URL token takes precedence over the global GITHUB_AUTH_TOKEN env var.
-	effectiveToken := resolveToken(token, catalogURL)
+	fallbackToken := os.Getenv("GITHUB_AUTH_TOKEN")
 
 	// Platform API pre-clone size checks: faster and more accurate than waiting
 	// for the clone to start. The generic clone-time check below acts as a fallback.
@@ -314,13 +346,23 @@ func readGitCatalogEntries[T any](ctx context.Context, catalogURL string, token 
 	case isGitHubHost(u.Host):
 		parts := strings.SplitN(repoPath, "/", 2)
 		if len(parts) == 2 {
-			if err := checkGitHubRepoSize(ctx, u.Host, parts[0], parts[1], maxRepoSizeMB, effectiveToken); err != nil {
-				return nil, fmt.Errorf("repository size check failed: %w", err)
+			apiToken := token
+			if apiToken == "" {
+				apiToken = fallbackToken
+			}
+			if err := checkGitHubRepoSize(ctx, u.Host, parts[0], parts[1], maxRepoSizeMB, apiToken); err != nil {
+				if errors.Is(err, errRepoTooLarge) || isContextError(err) {
+					return nil, fmt.Errorf("repository size check failed: %w", err)
+				}
+				log.Warnf("GitHub catalog repository size check failed; continuing with clone-time size limit: repo=%s error=%v", repoPath, err)
 			}
 		}
 	case u.Host == "gitlab.com":
-		if err := checkGitLabRepoSize(ctx, u.Host, repoPath, maxRepoSizeMB, effectiveToken); err != nil {
-			return nil, fmt.Errorf("repository size check failed: %w", err)
+		if err := checkGitLabRepoSize(ctx, u.Host, repoPath, maxRepoSizeMB, token); err != nil {
+			if errors.Is(err, errRepoTooLarge) || isContextError(err) {
+				return nil, fmt.Errorf("repository size check failed: %w", err)
+			}
+			log.Warnf("GitLab catalog repository size check failed; continuing with clone-time size limit: repo=%s error=%v", repoPath, err)
 		}
 	}
 
@@ -330,32 +372,21 @@ func readGitCatalogEntries[T any](ctx context.Context, catalogURL string, token 
 	}
 	defer os.RemoveAll(tempDir)
 
-	cloneOptions := &git.CloneOptions{
-		URL:           cloneURL,
-		Depth:         1,
-		ReferenceName: plumbing.ReferenceName(fmt.Sprintf("refs/heads/%s", branch)),
-	}
-
-	if effectiveToken != "" {
-		cloneOptions.Auth = &githttp.BasicAuth{
-			Username: "x-access-token", // Accepted as a dummy username by GitHub and GitLab.
-			Password: effectiveToken,
+	attempts := gitCloneAuthAttempts(token, fallbackToken)
+	attemptErrs := make([]error, len(attempts))
+	for i, attempt := range attempts {
+		cloneDir, err := cloneGitCatalog(ctx, tempDir, cloneURL, branch, maxRepoSizeMB, attempt)
+		if err == nil {
+			return readCatalogDirectory[T](cloneDir)
 		}
-	}
-
-	limitedFS := &sizeLimitedFS{
-		Filesystem: osfs.New(tempDir),
-		maxBytes:   maxRepoSizeMB * 1024 * 1024,
-	}
-	storer := gitfs.NewStorage(chroot.New(limitedFS, ".git"), cache.NewObjectLRUDefault())
-
-	_, err = git.CloneContext(ctx, storer, limitedFS, cloneOptions)
-	if err != nil {
+		attemptErrs[i] = fmt.Errorf("%s: %w", attempt.name, err)
 		if errors.Is(err, errRepoTooLarge) {
 			return nil, fmt.Errorf("repository is too large (limit: %d MB)", maxRepoSizeMB)
 		}
-		return nil, fmt.Errorf("failed to clone repository: %w", err)
+		if isContextError(err) {
+			return nil, fmt.Errorf("failed to clone repository: %w", err)
+		}
 	}
 
-	return readCatalogDirectory[T](tempDir)
+	return nil, fmt.Errorf("failed to clone repository after %d attempt(s): %w", len(attemptErrs), errors.Join(attemptErrs...))
 }
