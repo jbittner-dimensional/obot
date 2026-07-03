@@ -18,6 +18,7 @@ import (
 )
 
 func TestParseGitHubRepository(t *testing.T) {
+	t.Setenv("OBOT_GITHUB_ENTERPRISE_HOSTS", "github.enterprise.com")
 	tests := []struct {
 		name      string
 		url       string
@@ -77,6 +78,11 @@ func TestParseGitHubRepository(t *testing.T) {
 			wantErr: "github.com",
 		},
 		{
+			name:    "github-substring host not in allowlist rejected",
+			url:     "https://notgithub.example.com/owner/repo",
+			wantErr: "github.com",
+		},
+		{
 			name:    "embedded credentials",
 			url:     "https://user:pass@github.com/owner/repo",
 			wantErr: "credentials",
@@ -130,6 +136,7 @@ func TestParseGitHubRepository(t *testing.T) {
 }
 
 func TestValidateRepositoryURL(t *testing.T) {
+	t.Setenv("OBOT_GITHUB_ENTERPRISE_HOSTS", "github.enterprise.com")
 	assert.NoError(t, ValidateRepositoryURL("https://github.com/owner/repo"))
 	assert.NoError(t, ValidateRepositoryURL("https://github.enterprise.com/owner/repo"))
 	assert.Error(t, ValidateRepositoryURL("http://github.com/owner/repo"))

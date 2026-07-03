@@ -47,11 +47,21 @@ func gitCloneAuthAttempts(catalogToken, fallbackToken string) []gitCloneAuthAtte
 	return []gitCloneAuthAttempt{{name: "anonymous"}}
 }
 
-// isGitHubHost returns true for github.com or any GitHub Enterprise Server
-// instance. GHE hostnames conventionally include "github" (e.g.
-// github.enterprise.com), matching the existing GitLab self-hosted convention.
+// isGitHubHost returns true for github.com or a GitHub Enterprise Server host
+// explicitly allowlisted via the OBOT_GITHUB_ENTERPRISE_HOSTS environment
+// variable (a comma-separated list of exact hostnames). Matching against an
+// allowlist avoids treating arbitrary hosts that merely contain "github"
+// (e.g. notgithub.example.com) as GitHub.
 func isGitHubHost(host string) bool {
-	return host == "github.com" || strings.Contains(host, "github")
+	if host == "github.com" {
+		return true
+	}
+	for _, h := range strings.Split(os.Getenv("OBOT_GITHUB_ENTERPRISE_HOSTS"), ",") {
+		if h = strings.TrimSpace(h); h != "" && strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsGitRepoURL returns true if the URL points to a git repository on a known

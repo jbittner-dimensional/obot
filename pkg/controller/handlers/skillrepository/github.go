@@ -53,10 +53,20 @@ type githubRepository struct {
 	Repo  string
 }
 
-// isGitHubHost returns true for github.com or any GitHub Enterprise Server
-// instance, matching the substring rule used by the MCP catalog handler.
+// isGitHubHost returns true for github.com or a GitHub Enterprise Server host
+// explicitly allowlisted via the OBOT_GITHUB_ENTERPRISE_HOSTS environment
+// variable (a comma-separated list of exact hostnames), matching the rule used
+// by the MCP catalog handler.
 func isGitHubHost(host string) bool {
-	return host == "github.com" || strings.Contains(host, "github")
+	if host == "github.com" {
+		return true
+	}
+	for _, h := range strings.Split(os.Getenv("OBOT_GITHUB_ENTERPRISE_HOSTS"), ",") {
+		if h = strings.TrimSpace(h); h != "" && strings.EqualFold(h, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // apiBaseFor returns the GitHub REST API base for the given repository host.
