@@ -3,16 +3,17 @@
 	import Confirm from '$lib/components/Confirm.svelte';
 	import Layout from '$lib/components/Layout.svelte';
 	import ServersLabel from '$lib/components/api-keys/ServersLabel.svelte';
+	import IconButton from '$lib/components/primitives/IconButton.svelte';
 	import Table from '$lib/components/table/Table.svelte';
 	import { PAGE_TRANSITION_DURATION } from '$lib/constants';
 	import { ApiKeysService } from '$lib/services';
-	import type { APIKey } from '$lib/services/api-keys/types';
+	import { getAPIKeyCapabilityLabels, type APIKey } from '$lib/services/api-keys/types';
 	import { formatTimeAgo, formatTimeUntil } from '$lib/time';
 	import { goto, getTableUrlParamsSort, setSortUrlParams } from '$lib/url';
 	import { openUrl } from '$lib/utils';
 	import ApiKeyRevealDialog from './ApiKeyRevealDialog.svelte';
 	import CreateApiKeyForm from './CreateApiKeyForm.svelte';
-	import { Info, KeyRound, Plus, Trash2 } from 'lucide-svelte';
+	import { Info, KeyRound, Plus, Trash2 } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { fly } from 'svelte/transition';
 
@@ -29,7 +30,7 @@
 		apiKeys.map((key) => ({
 			...key,
 			prefix: `ok1-${key.userId}-${key.id}-*****`,
-			skillsAccessDisplay: key.canAccessSkills ? 'Enabled' : 'Disabled',
+			capabilitiesDisplay: getAPIKeyCapabilityLabels(key),
 			createdAtDisplay: formatTimeAgo(key.createdAt).relativeTime,
 			lastUsedAtDisplay: key.lastUsedAt ? formatTimeAgo(key.lastUsedAt).relativeTime : 'Never',
 			expiresAtDisplay: key.expiresAt ? formatTimeUntil(key.expiresAt).relativeTime : 'Never',
@@ -84,9 +85,9 @@
 		<div class="flex flex-col gap-4">
 			{#if apiKeys.length === 0}
 				<div class="mt-26 flex w-lg flex-col items-center gap-4 self-center text-center">
-					<KeyRound class="text-on-surface1 size-24 opacity-50" />
-					<h4 class="text-on-surface1 text-lg font-semibold">No API keys</h4>
-					<p class="text-on-surface1 text-sm font-light">
+					<KeyRound class="text-base-content/80 size-24 opacity-50" />
+					<h4 class="text-muted-content text-lg font-semibold">No API keys</h4>
+					<p class="text-muted-content text-sm font-light">
 						Looks like you don't have any API keys yet! <br />
 						Click the "Create API Key" button above to get started.
 					</p>
@@ -94,7 +95,7 @@
 					<div class="notification-info mt-8">
 						<div class="flex flex-col gap-2">
 							<div class="flex items-center gap-2">
-								<Info class="size-4 flex-shrink-0" />
+								<Info class="size-4 shrink-0" />
 								<p class="text-sm font-semibold">What are these for?</p>
 							</div>
 							<p class="text-left text-sm font-light">
@@ -119,7 +120,7 @@
 						'name',
 						'prefix',
 						'description',
-						'canAccessSkills',
+						'capabilitiesDisplay',
 						'mcpServerIds',
 						'createdAt',
 						'lastUsedAt',
@@ -129,7 +130,7 @@
 						{ title: 'Name', property: 'name' },
 						{ title: 'Key', property: 'prefix' },
 						{ title: 'Description', property: 'description' },
-						{ title: 'Skills', property: 'canAccessSkills' },
+						{ title: 'Capabilities', property: 'capabilitiesDisplay' },
 						{ title: 'Servers', property: 'mcpServerIds' },
 						{ title: 'Created', property: 'createdAt' },
 						{ title: 'Last Used', property: 'lastUsedAt' },
@@ -146,8 +147,16 @@
 					{#snippet onRenderColumn(property, d)}
 						{#if property === 'description'}
 							<span class="text-muted">{d.description || '-'}</span>
-						{:else if property === 'canAccessSkills'}
-							{d.skillsAccessDisplay}
+						{:else if property === 'capabilitiesDisplay'}
+							{#if d.capabilitiesDisplay.length}
+								<div class="flex max-w-48 flex-wrap gap-1 py-1">
+									{#each d.capabilitiesDisplay as capability (capability)}
+										<span class="badge badge-ghost badge-xs whitespace-nowrap">{capability}</span>
+									{/each}
+								</div>
+							{:else}
+								<span class="text-muted">-</span>
+							{/if}
 						{:else if property === 'mcpServerIds'}
 							<ServersLabel mcpServerIds={d.mcpServerIds} />
 						{:else if property === 'createdAt'}
@@ -163,9 +172,9 @@
 						{/if}
 					{/snippet}
 					{#snippet actions(d)}
-						<button class="icon-button" onclick={() => (deletingKey = d)}>
+						<IconButton variant="danger" onclick={() => (deletingKey = d)}>
 							<Trash2 class="size-4" />
-						</button>
+						</IconButton>
 					{/snippet}
 				</Table>
 			{/if}
@@ -174,7 +183,7 @@
 
 	{#snippet rightNavActions()}
 		{#if !showCreateNew}
-			<button class="button-primary flex items-center gap-2 text-sm" onclick={showCreateForm}>
+			<button class="btn btn-primary flex items-center gap-2 text-sm" onclick={showCreateForm}>
 				<Plus class="size-4" />
 				Create API Key
 			</button>

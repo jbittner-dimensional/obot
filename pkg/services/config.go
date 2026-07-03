@@ -8,21 +8,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/adrg/xdg"
-	"github.com/gptscript-ai/go-gptscript"
-	"github.com/gptscript-ai/gptscript/pkg/cache"
-	gptscriptai "github.com/gptscript-ai/gptscript/pkg/gptscript"
-	"github.com/gptscript-ai/gptscript/pkg/runner"
-	"github.com/gptscript-ai/gptscript/pkg/sdkserver"
+	"github.com/glebarez/sqlite"
 	"github.com/obot-platform/nah"
 	"github.com/obot-platform/nah/pkg/apply"
 	"github.com/obot-platform/nah/pkg/leader"
 	"github.com/obot-platform/nah/pkg/router"
-	"github.com/obot-platform/nah/pkg/runtime"
 	apiclienttypes "github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
@@ -34,19 +28,17 @@ import (
 	"github.com/obot-platform/obot/pkg/api/server/audit"
 	"github.com/obot-platform/obot/pkg/api/server/ratelimiter"
 	"github.com/obot-platform/obot/pkg/bootstrap"
-	"github.com/obot-platform/obot/pkg/credstores"
 	"github.com/obot-platform/obot/pkg/encryption"
-	"github.com/obot-platform/obot/pkg/events"
 	"github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/gateway/db"
 	gserver "github.com/obot-platform/obot/pkg/gateway/server"
 	"github.com/obot-platform/obot/pkg/gateway/server/dispatcher"
 	otime "github.com/obot-platform/obot/pkg/gateway/time"
 	"github.com/obot-platform/obot/pkg/gateway/types"
-	"github.com/obot-platform/obot/pkg/gemini"
 	"github.com/obot-platform/obot/pkg/hash"
-	"github.com/obot-platform/obot/pkg/invoke"
+	"github.com/obot-platform/obot/pkg/imagepullsecrets"
 	"github.com/obot-platform/obot/pkg/jwt/persistent"
+	"github.com/obot-platform/obot/pkg/license"
 	"github.com/obot-platform/obot/pkg/logutil"
 	"github.com/obot-platform/obot/pkg/mcp"
 	"github.com/obot-platform/obot/pkg/messagepolicy"
@@ -62,11 +54,12 @@ import (
 	"github.com/obot-platform/obot/pkg/storage/services"
 	"github.com/obot-platform/obot/pkg/system"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apiserver/pkg/authentication/request/union"
 	"k8s.io/apiserver/pkg/server/options/encryptionconfig"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
@@ -74,6 +67,7 @@ import (
 	gocache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/homedir"
+	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	// Setup nah logging
@@ -84,11 +78,11 @@ var pkgLog = logger.Package()
 
 type (
 	GatewayConfig     gserver.Options
-	GeminiConfig      gemini.Config
 	AuditConfig       audit.Options
 	RateLimiterConfig ratelimiter.Options
 	EncryptionConfig  encryption.Options
 	MCPConfig         mcp.Options
+	LicenseConfig     license.Config
 )
 
 type MetricsAuthConfig struct {
@@ -96,44 +90,32 @@ type MetricsAuthConfig struct {
 }
 
 type Config struct {
-	HTTPListenPort              int      `usage:"HTTP port to listen on" default:"8080" name:"http-listen-port"`
-	DevMode                     bool     `usage:"Enable development mode" default:"false" name:"dev-mode" env:"OBOT_DEV_MODE"`
-	DevUIPort                   int      `usage:"The port on localhost running the dev instance of the UI" default:"5174"`
-	UserUIPort                  int      `usage:"The port on localhost running the user production instance of the UI" env:"OBOT_SERVER_USER_UI_PORT"`
-	AllowedOrigin               string   `usage:"Allowed origin for CORS"`
-	ToolRegistries              []string `usage:"The remote tool references to the set of gptscript tool registries to use" default:"github.com/obot-platform/tools"`
-	WorkspaceProviderType       string   `usage:"The type of workspace provider to use for non-knowledge workspaces" default:"directory" env:"OBOT_WORKSPACE_PROVIDER_TYPE"`
-	HelperModel                 string   `usage:"The model used to generate names and descriptions" default:"gpt-5-mini"`
-	EmailServerName             string   `usage:"The name of the email server to display for email receivers"`
-	Docker                      bool     `usage:"Enable Docker support" default:"false" env:"OBOT_DOCKER"`
-	EnvKeys                     []string `usage:"The environment keys to pass through to the GPTScript server" env:"OBOT_ENV_KEYS"`
-	KnowledgeSetIngestionLimit  int      `usage:"The maximum number of files to ingest into a knowledge set" default:"3000" name:"knowledge-set-ingestion-limit"`
-	KnowledgeFileWorkers        int      `usage:"The number of workers to process knowledge files" default:"5"`
-	RunWorkers                  int      `usage:"The number of workers to process runs" default:"1000"`
-	ElectionFile                string   `usage:"Use this file for leader election instead of database leases"`
-	EnableAuthentication        bool     `usage:"Enable authentication" default:"false"`
-	ForceEnableBootstrap        bool     `usage:"Enables the bootstrap user even if other admin users have been created" default:"false"`
-	AuthAdminEmails             []string `usage:"Emails of admin users"`
-	AuthOwnerEmails             []string `usage:"Emails of owner users"`
-	AgentsDir                   string   `usage:"The directory to auto load agents on start (default $XDG_CONFIG_HOME/.obot/agents)"`
-	StaticDir                   string   `usage:"The directory to serve static files from"`
-	RetentionPolicyHours        int      `usage:"The retention policy for the system. Set to 0 to disable retention." default:"2160"` // default 90 days
-	DefaultMCPCatalogPath       string   `usage:"The path to the default MCP catalog (accessible to all users)" default:""`
-	DefaultSystemMCPCatalogPath string   `usage:"The path to the default System MCP catalog" default:""`
-	DefaultSkillRepoURL         string   `usage:"The default skill repository URL (must be HTTPS GitHub URL)" default:"https://github.com/obot-platform/skills" env:"OBOT_DEFAULT_SKILL_REPO_URL"`
-	DefaultSkillRepoRef         string   `usage:"The ref (branch/tag) for the default skill repository" default:"" env:"OBOT_DEFAULT_SKILL_REPO_REF"`
-	DisableUpdateCheck          bool     `usage:"Disable Obot server update checks"`
-	EnableAutonomousToolUse     bool     `usage:"Allow all chat sessions to use tools without requesting user approval" default:"false" env:"OBOT_SERVER_ENABLE_AUTONOMOUS_TOOL_USE"`
-	// Sendgrid webhook
-	SendgridWebhookUsername              string `usage:"The username for the sendgrid webhook to authenticate with"`
-	SendgridWebhookPassword              string `usage:"The password for the sendgrid webhook to authenticate with"`
+	HTTPListenPort       int      `usage:"HTTP port to listen on" default:"8080" name:"http-listen-port"`
+	DevMode              bool     `usage:"Enable development mode" default:"false" name:"dev-mode" env:"OBOT_DEV_MODE"`
+	DevUIPort            int      `usage:"The port on localhost running the dev instance of the UI" default:"5174"`
+	UserUIPort           int      `usage:"The port on localhost running the user production instance of the UI" env:"OBOT_SERVER_USER_UI_PORT"`
+	AllowedOrigin        string   `usage:"Allowed origin for CORS"`
+	ProviderRegistries   []string `usage:"Local filesystem paths to provider registries (directories) to load providers from"`
+	ElectionFile         string   `usage:"Use this file for leader election instead of database leases"`
+	EnableAuthentication bool     `usage:"Enable authentication" default:"false"`
+	ForceEnableBootstrap bool     `usage:"Enables the bootstrap user even if other admin users have been created" default:"false"`
+	AuthAdminEmails      []string `usage:"Emails of admin users"`
+	AuthOwnerEmails      []string `usage:"Emails of owner users"`
+	StaticDir            string   `usage:"The directory to serve static files from"`
+
+	DefaultMCPCatalogPath                string `usage:"The path to the default MCP catalog (accessible to all users)" default:""`
+	DefaultSystemMCPCatalogPath          string `usage:"The path to the default System MCP catalog" default:""`
+	DefaultSkillRepoURL                  string `usage:"The default skill repository URL (must be HTTPS GitHub URL)" default:"https://github.com/obot-platform/skills" env:"OBOT_DEFAULT_SKILL_REPO_URL"`
+	DefaultSkillRepoRef                  string `usage:"The ref (branch/tag) for the default skill repository" default:"" env:"OBOT_DEFAULT_SKILL_REPO_REF"`
+	ModelInfoSourceURL                   string `usage:"Authoritative URL for the model info (pricing) source synced into model costs; changes take effect on restart, empty disables it" default:"https://models.dev/api.json"`
+	DisableUpdateCheck                   bool   `usage:"Disable Obot server update checks"`
+	HideK8sDetails                       bool   `usage:"Hide Kubernetes configuration details such as the Server Scheduling page from the UI" default:"false"`
 	EnableRegistryAuth                   bool   `usage:"Enable authentication for the MCP registry API" default:"false" env:"OBOT_SERVER_ENABLE_REGISTRY_AUTH"`
-	DisableLegacyChat                    bool   `usage:"Disable legacy chat" default:"true"`
-	NanobotIntegration                   bool   `usage:"Enable Nanobot integration" default:"true"`
 	EnableMessagePolicies                bool   `usage:"Enable message policies for LLM proxy content enforcement" default:"false"`
+	EnableAgents                         *bool  `usage:"Enable Obot Agent features. When unset, agents are disabled for new deployments but grandfathered in for deployments that already have agents. Explicitly set to true to force-enable, or false to force-disable, regardless of grandfathering." env:"OBOT_ENABLE_AGENTS"`
 	MCPOAuthClientExpiration             string `usage:"The expiration time in dynamically registered MCP OAuth clients, must be a valid duration string and may include days, hours, or minutes" default:"30d"`
 	MCPServerSearchImage                 string `usage:"Container image for the obot MCP server" default:"ghcr.io/obot-platform/obot-mcp-server:v0.2.0"`
-	NanobotAgentImage                    string `usage:"Container image for the Nanobot agent MCP server" default:"ghcr.io/obot-platform/nanobot-agent:v0.0.80"`
+	NanobotAgentImage                    string `usage:"Container image for the Nanobot agent MCP server" default:"ghcr.io/obot-platform/nanobot-agent:v0.0.87"`
 	MCPNetworkPolicyProviderChartRepo    string `usage:"Helm repository URL for the network policy provider chart"`
 	MCPNetworkPolicyProviderChartName    string `usage:"Helm chart name for the network policy provider chart"`
 	MCPNetworkPolicyProviderChartVersion string `usage:"Helm chart version for the network policy provider chart"`
@@ -154,54 +136,45 @@ type Config struct {
 	ArtifactAzureClientID         string `usage:"Azure client ID for artifact storage" name:"artifact-azure-client-id" env:"OBOT_ARTIFACT_AZURE_CLIENT_ID"`
 	ArtifactAzureClientSecret     string `usage:"Azure client secret for artifact storage" name:"artifact-azure-client-secret" env:"OBOT_ARTIFACT_AZURE_CLIENT_SECRET"`
 
-	GeminiConfig
 	GatewayConfig
 	EncryptionConfig
 	MetricsAuthConfig
 	AuditConfig
 	RateLimiterConfig
 	MCPConfig
+	LicenseConfig
 	services.Config
 }
 
 type Services struct {
-	EncryptionConfig            *encryptionconfig.EncryptionConfiguration
-	ToolRegistryURLs            []string
-	WorkspaceProviderType       string
-	ServerURL                   string
-	InternalServerURL           string
-	EmailServerName             string
-	DevUIPort                   int
-	UserUIPort                  int
-	Events                      *events.Emitter
-	StorageClient               storage.Client
-	Router                      *router.Router
-	GPTClient                   *gptscript.GPTScript
-	Invoker                     *invoke.Invoker
-	PersistentTokenServer       *persistent.TokenService
-	APIServer                   *server.Server
-	Started                     chan struct{}
+	EncryptionConfig      *encryptionconfig.EncryptionConfiguration
+	ProviderRegistryPaths []string
+
+	ServerURL             string
+	InternalServerURL     string
+	DevUIPort             int
+	UserUIPort            int
+	HTTPListenPort        int
+	StorageClient         storage.Client
+	Router                *router.Router
+	PersistentTokenServer *persistent.TokenService
+	APIServer             *server.Server
+
 	GatewayServer               *gserver.Server
 	GatewayClient               *client.Client
 	ProxyManager                *proxy.Manager
 	ProviderDispatcher          *dispatcher.Dispatcher
 	Bootstrapper                *bootstrap.Bootstrap
-	KnowledgeSetIngestionLimit  int
-	SupportDocker               bool
 	AuthEnabled                 bool
 	DefaultMCPCatalogPath       string
 	DefaultSystemMCPCatalogPath string
 	DefaultSkillRepoURL         string
 	DefaultSkillRepoRef         string
-	AgentsDir                   string
-	GeminiClient                *gemini.Client
-	Otel                        *Otel
-	AuditLogger                 audit.Logger
-	PostgresDSN                 string
-	RetentionPolicy             time.Duration
-	// Use basic auth for sendgrid webhook, if being set
-	SendgridWebhookUsername string
-	SendgridWebhookPassword string
+	ModelInfoSourceURL          string
+
+	Otel        *Otel
+	AuditLogger audit.Logger
+	PostgresDSN string
 
 	// Used for indexed lookups of access control rules.
 	AccessControlRuleHelper *accesscontrolrule.Helper
@@ -209,16 +182,12 @@ type Services struct {
 	// Used for indexed lookups of model access policies.
 	ModelAccessPolicyHelper *modelaccesspolicy.Helper
 
-	// Used for indexed lookups of message policies.
-	MessagePolicyHelper *messagepolicy.Helper
-
 	// Used for indexed lookups of skill access rules.
 	SkillAccessRuleHelper *skillaccessrule.Helper
 
 	WebhookHelper *mcp.WebhookHelper
 
-	// Used for loading and running MCP servers with GPTScript.
-	MCPLoader *mcp.SessionManager
+	MCPSessionManager *mcp.SessionManager
 
 	// Global token storage client for MCP OAuth
 	MCPOAuthTokenStorage mcp.GlobalTokenStore
@@ -227,19 +196,21 @@ type Services struct {
 	OAuthServerConfig              handlers.OAuthAuthorizationServerConfig
 	MCPOAuthClientSecretExpiration time.Duration
 
-	// Local Kubernetes configuration for deployment monitoring
-	LocalK8sConfig     *rest.Config
-	MCPServerNamespace string
-	MCPClusterDomain   string
-	ServiceName        string
-	ServiceNamespace   string
-	ServiceAccountName string
-	StorageListenPort  int
-
 	// LocalK8sClient is a kclient for the local Kubernetes cluster — the
 	// cluster the obot pod runs in, where source Secrets for
 	// secretBindings live. Nil on the docker backend.
 	LocalK8sClient kclient.Client
+	// LocalK8sConfig is the Kubernetes config for the MCP runtime cluster.
+	LocalK8sConfig            *rest.Config
+	LocalRouter               *router.Router
+	MCPServerNamespace        string
+	ServiceAccountIssuerURL   string
+	ServiceAccountIssuerError string
+	MCPClusterDomain          string
+	ServiceName               string
+	ServiceNamespace          string
+	ServiceAccountName        string
+	StorageListenPort         int
 
 	// ObotNamespace is the Kubernetes namespace in which the obot server
 	// runs; mcp.MergeBoundCreds reads source Secrets from here.
@@ -254,14 +225,15 @@ type Services struct {
 	PSASettingsFromHelm *v1.PodSecurityAdmissionSettings
 
 	DisableUpdateCheck                   bool
-	DisableLegacyChat                    bool
+	HideK8sDetails                       bool
 	MCPRuntimeBackend                    string
+	MCPSecretBindingAllowedLabel         string
+	MCPImagePullSecrets                  []string
 	MCPRemoteShimBaseImage               string
 	MCPHTTPWebhookBaseImage              string
 	RegistryNoAuth                       bool
-	AutonomousToolUseEnabled             bool
-	NanobotIntegration                   bool
 	MessagePoliciesEnabled               bool
+	EnableAgents                         *bool
 	MCPNetworkPolicyEnabled              bool
 	MCPDefaultDenyAllEgress              bool
 	MCPServerSearchImage                 string
@@ -278,49 +250,13 @@ type Services struct {
 	// Published artifact blob storage
 	ArtifactBlobStore  blob.BlobStore
 	ArtifactBlobBucket string
+
+	// License provider
+	LicenseProvider *license.Provider
 }
 
-const (
-	datasetTool   = "github.com/gptscript-ai/datasets"
-	workspaceTool = "github.com/gptscript-ai/workspace-provider"
-)
-
-var requiredEnvs = []string{
-	// Standard system stuff
-	"PATH", "HOME", "USER", "PWD",
-	// Embedded env vars
-	"OBOT_BIN", "GPTSCRIPT_BIN", "GPTSCRIPT_EMBEDDED",
-	// Encryption,
-	"GPTSCRIPT_ENCRYPTION_CONFIG_FILE",
-	// XDG stuff
-	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-}
-
-func copyKeys(envs []string) []string {
-	seen := make(map[string]struct{})
-	newEnvs := make([]string, len(envs))
-
-	for _, env := range append(envs, requiredEnvs...) {
-		if env == "*" {
-			return os.Environ()
-		}
-		if _, ok := seen[env]; ok {
-			continue
-		}
-		v := os.Getenv(env)
-		if v == "" {
-			continue
-		}
-		seen[env] = struct{}{}
-		newEnvs = append(newEnvs, fmt.Sprintf("%s=%s", env, os.Getenv(env)))
-	}
-
-	sort.Strings(newEnvs)
-	return newEnvs
-}
-
-// buildLocalK8sConfig creates a Kubernetes config for local cluster access
-func buildLocalK8sConfig() (*rest.Config, error) {
+// BuildLocalK8sConfig creates a Kubernetes config for local cluster access
+func BuildLocalK8sConfig() (*rest.Config, error) {
 	cfg, err := rest.InClusterConfig()
 	if err == nil {
 		return cfg, nil
@@ -330,10 +266,6 @@ func buildLocalK8sConfig() (*rest.Config, error) {
 		kubeconfig = k
 	}
 	return clientcmd.BuildConfigFromFlags("", kubeconfig)
-}
-
-func BuildLocalK8sConfig() (*rest.Config, error) {
-	return buildLocalK8sConfig()
 }
 
 // unmarshalJSONStrict unmarshals JSON with strict validation that rejects unknown fields
@@ -385,6 +317,7 @@ func parsePodSchedulingSettingsFromHelm(opts mcp.Options) (*v1.K8sSettingsSpec, 
 	hasPodSettings := (opts.MCPK8sSettingsAffinity != "" && opts.MCPK8sSettingsAffinity != "{}") ||
 		(opts.MCPK8sSettingsTolerations != "" && opts.MCPK8sSettingsTolerations != "[]") ||
 		(opts.MCPK8sSettingsResources != "" && opts.MCPK8sSettingsResources != "{}") ||
+		(opts.MCPK8sSettingsNanobotAgentResources != "" && opts.MCPK8sSettingsNanobotAgentResources != "{}") ||
 		opts.MCPK8sSettingsRuntimeClassName != "" ||
 		opts.MCPK8sSettingsStorageClassName != "" ||
 		opts.MCPK8sSettingsNanobotWorkspaceSize != ""
@@ -419,6 +352,14 @@ func parsePodSchedulingSettingsFromHelm(opts mcp.Options) (*v1.K8sSettingsSpec, 
 		spec.Resources = &resources
 	}
 
+	if opts.MCPK8sSettingsNanobotAgentResources != "" && opts.MCPK8sSettingsNanobotAgentResources != "{}" {
+		var resources corev1.ResourceRequirements
+		if err := unmarshalJSONStrict([]byte(opts.MCPK8sSettingsNanobotAgentResources), &resources); err != nil {
+			return nil, fmt.Errorf("failed to parse nanobot agent resources from Helm: %w", err)
+		}
+		spec.NanobotAgentResources = &resources
+	}
+
 	if opts.MCPK8sSettingsRuntimeClassName != "" {
 		spec.RuntimeClassName = &opts.MCPK8sSettingsRuntimeClassName
 	}
@@ -438,66 +379,6 @@ func parsePodSchedulingSettingsFromHelm(opts mcp.Options) (*v1.K8sSettingsSpec, 
 	return spec, nil
 }
 
-func newGPTScript(ctx context.Context,
-	envPassThrough []string,
-	credStore string,
-	credStoreEnv []string,
-	mcpSessionManager *mcp.SessionManager,
-) (*gptscript.GPTScript, error) {
-	if os.Getenv("GPTSCRIPT_URL") != "" {
-		return gptscript.NewGPTScript(gptscript.GlobalOptions{
-			URL:           os.Getenv("GPTSCRIPT_URL"),
-			WorkspaceTool: workspaceTool,
-			DatasetTool:   datasetTool,
-		})
-	}
-
-	credOverrides := strings.Split(os.Getenv("GPTSCRIPT_CREDENTIAL_OVERRIDE"), ",")
-	if len(credOverrides) == 1 && strings.TrimSpace(credOverrides[0]) == "" {
-		credOverrides = nil
-	}
-	url, err := sdkserver.EmbeddedStart(ctx, sdkserver.Options{
-		Options: gptscriptai.Options{
-			Env: copyKeys(envPassThrough),
-			Cache: cache.Options{
-				CacheDir: os.Getenv("GPTSCRIPT_CACHE_DIR"),
-			},
-			Runner: runner.Options{
-				CredentialOverrides: credOverrides,
-				MCPRunner:           mcpSessionManager,
-			},
-			SystemToolsDir:     os.Getenv("GPTSCRIPT_SYSTEM_TOOLS_DIR"),
-			CredentialStore:    credStore,
-			CredentialToolsEnv: append(copyKeys(envPassThrough), credStoreEnv...),
-		},
-		DatasetTool:   datasetTool,
-		WorkspaceTool: workspaceTool,
-		MCPLoader:     mcpSessionManager,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if mcpSessionManager != nil {
-		if err := os.Setenv("GPTSCRIPT_URL", url); err != nil {
-			return nil, err
-		}
-	}
-
-	if os.Getenv("WORKSPACE_PROVIDER_DATA_HOME") == "" {
-		if err = os.Setenv("WORKSPACE_PROVIDER_DATA_HOME", filepath.Join(xdg.DataHome, "obot", "workspace-provider")); err != nil {
-			return nil, err
-		}
-	}
-
-	return gptscript.NewGPTScript(gptscript.GlobalOptions{
-		Env:           copyKeys(envPassThrough),
-		URL:           url,
-		WorkspaceTool: workspaceTool,
-		DatasetTool:   datasetTool,
-	})
-}
-
 func New(ctx context.Context, config Config) (*Services, error) {
 	// Setup Otel first so other services can use it.
 	otel, err := newOtel(ctx)
@@ -505,17 +386,12 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, fmt.Errorf("failed to bootstrap OTel SDK: %w", err)
 	}
 
-	system.SetBinToSelf()
-
 	devPort, config := configureDevMode(config)
 
 	// Just a common mistake where you put the wrong prefix for the DSN. This seems to be inconsistent across things
 	// that use postgres
 	config.DSN = strings.Replace(config.DSN, "postgresql://", "postgres://", 1)
 
-	if len(config.ToolRegistries) < 1 {
-		config.ToolRegistries = []string{"github.com/obot-platform/tools"}
-	}
 	oauthClientExpiration, err := otime.ParseDuration(config.MCPOAuthClientExpiration)
 	if err != nil {
 		return nil, fmt.Errorf("invalid MCP OAuth client expiration: %w", err)
@@ -524,7 +400,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, fmt.Errorf("invalid MCP OAuth client expiration: must be at least 1 minute")
 	}
 
-	runtimeIsK8s := config.MCPRuntimeBackend == "kubernetes" || config.MCPRuntimeBackend == "k8s"
+	runtimeIsK8s := mcp.IsKubernetesBackend(config.MCPRuntimeBackend)
 	if runtimeIsK8s && config.StorageListenPort == 0 {
 		config.StorageListenPort = 8443
 	}
@@ -576,8 +452,6 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		pkgLog.Errorf("Failed to initialize gateway database: error=%v", err)
 		return nil, err
 	}
-	// Important: the database needs to be auto-migrated before we create the cred store, so that
-	// the gptscript_credentials table is available.
 	pkgLog.Infof("Running database migrations")
 	if err := gatewayDB.AutoMigrate(); err != nil {
 		pkgLog.Errorf("Failed to run database migrations: error=%v", err)
@@ -585,12 +459,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	}
 	pkgLog.Infof("Database migrations completed successfully")
 
-	encryptionConfig, encryptionConfigFile, err := encryption.Init(ctx, encryption.Options(config.EncryptionConfig))
-	if err != nil {
-		return nil, err
-	}
-
-	credStore, credStoreEnv, err := credstores.Init(config.ToolRegistries, config.DSN, encryptionConfigFile)
+	encryptionConfig, err := encryption.Init(ctx, encryption.Options(config.EncryptionConfig))
 	if err != nil {
 		return nil, err
 	}
@@ -626,6 +495,14 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		config.MCPAuditLogsPersistBatchSize,
 		config.MCPAuditLogRetentionDays,
 	)
+
+	if err := migrateGPTScriptCredentials(ctx, gatewayClient, gatewayDB, config.DSN); err != nil {
+		return nil, fmt.Errorf("failed to migrate GPTScript credentials: %w", err)
+	}
+	if err := gatewayClient.MigrateToolReferenceCredentialContexts(ctx); err != nil {
+		return nil, fmt.Errorf("failed to migrate ToolReference credential contexts: %w", err)
+	}
+
 	storageServices.Authn.SetServiceAccountValidator(func(ctx context.Context, token string) (string, error) {
 		apiKey, err := gatewayClient.ValidateStorageServiceAccountToken(ctx, token)
 		if err != nil {
@@ -643,11 +520,20 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	mcpOAuthTokenStorage := mcpgateway.NewGlobalTokenStore(gatewayClient)
 
 	// Build local Kubernetes config for deployment monitoring (optional)
-	var localK8sConfig *rest.Config
-	if config.MCPRuntimeBackend == "kubernetes" {
-		localK8sConfig, err = buildLocalK8sConfig()
+	var (
+		localK8sConfig            *rest.Config
+		serviceAccountIssuerURL   string
+		serviceAccountIssuerError string
+	)
+	if mcp.IsKubernetesBackend(config.MCPRuntimeBackend) {
+		localK8sConfig, err = BuildLocalK8sConfig()
 		if err != nil {
 			return nil, fmt.Errorf("failed to build local Kubernetes config: %w", err)
+		}
+		serviceAccountIssuerURL, err = imagepullsecrets.DiscoverServiceAccountIssuer(ctx, localK8sConfig)
+		if err != nil {
+			serviceAccountIssuerError = err.Error()
+			pkgLog.Warnf("Failed to discover Kubernetes service account issuer URL: %v", err)
 		}
 	}
 
@@ -664,50 +550,28 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, err
 	}
 
-	events := events.NewEmitter(storageClient, gatewayClient)
-
 	var postgresDSN string
 	if strings.HasPrefix(config.DSN, "postgres://") {
 		postgresDSN = config.DSN
 	}
 
-	credOnlyGPTscriptClient, err := newGPTScript(ctx, config.EnvKeys, credStore, credStoreEnv, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	persistentTokenServer, err := persistent.NewTokenService(config.Hostname, gatewayClient, credOnlyGPTscriptClient)
+	persistentTokenServer, err := persistent.NewTokenService(config.Hostname, gatewayClient)
 	if err != nil {
 		return nil, fmt.Errorf("failed to setup persistent token service: %w", err)
 	}
-
-	invoker := invoke.NewInvoker(
-		storageClient,
-		gatewayClient,
-		config.Hostname,
-		config.HTTPListenPort,
-		persistentTokenServer,
-		events,
-		config.EnableAutonomousToolUse,
-	)
-	providerDispatcher := dispatcher.New(invoker, storageClient, credOnlyGPTscriptClient, gatewayClient, postgresDSN)
 
 	r, err := nah.NewRouter("obot-controller", &nah.Options{
 		RESTConfig:     restConfig,
 		Scheme:         scheme.Scheme,
 		ElectionConfig: electionConfig,
 		HealthzPort:    -1,
-		GVKThreadiness: map[schema.GroupVersionKind]int{
-			v1.SchemeGroupVersion.WithKind("KnowledgeFile"): config.KnowledgeFileWorkers,
-			v1.SchemeGroupVersion.WithKind("Run"):           config.RunWorkers,
-		},
-		GVKQueueSplitters: map[schema.GroupVersionKind]runtime.WorkerQueueSplitter{
-			v1.SchemeGroupVersion.WithKind("Run"): (*runQueueSplitter)(nil),
-		},
 	})
 	if err != nil {
 		return nil, err
 	}
+	gatewayClient.SetMCPOAuthTokenTrigger(func(ctx context.Context, mcpID string) error {
+		return r.Backend().Trigger(ctx, v1.SchemeGroupVersion.WithKind("MCPServer"), mcpID, 0)
+	})
 
 	// Set up MCPWebhookValidation indexer
 	mcpWebhookValidationGVK, err := r.Backend().GroupVersionKindFor(&v1.MCPWebhookValidation{})
@@ -765,42 +629,40 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, err
 	}
 
-	webhookHelper := mcp.NewWebhookHelper(mcpWebhookValidationInformer.GetIndexer(), config.Hostname)
-
-	mcpSessionManager, err := mcp.NewSessionManager(ctx, persistentTokenServer, config.Hostname, config.HTTPListenPort, mcp.Options(config.MCPConfig), webhookHelper, localK8sConfig, storageClient)
-	if err != nil {
-		return nil, err
-	}
-
-	var apiLocalK8sClient kclient.Client
+	var (
+		apiLocalK8sClient kclient.WithWatch
+		localCacheClient  kclient.WithWatch
+		localRouter       *router.Router
+	)
 	if localK8sConfig != nil {
-		apiLocalK8sClient, err = kclient.New(localK8sConfig, kclient.Options{Scheme: k8sscheme.Scheme})
+		apiLocalK8sClient, err = kclient.NewWithWatch(localK8sConfig, kclient.Options{Scheme: k8sscheme.Scheme})
 		if err != nil {
 			return nil, fmt.Errorf("failed to build local k8s client for API server: %w", err)
 		}
+
+		// Create a scheme that includes the types we need to watch
+		localRouter, err = nah.NewRouter("obot-local-k8s", &nah.Options{
+			RESTConfig: localK8sConfig,
+			Scheme:     k8sscheme.Scheme,
+			Namespace:  config.MCPNamespace,
+			// The router is scoped to the MCP namespace, but the managed provider token
+			// secret lives in Obot's runtime namespace.
+			ByObject:       localK8sCacheByObject(config.MCPNamespace, config.ServiceNamespace),
+			ElectionConfig: nil, // No leader election for local router
+			HealthzPort:    -1,  // Disable healthz port
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create local Kubernetes router: %w", err)
+		}
+
+		localCacheClient = localRouter.Backend()
 	}
 
-	gptscriptClient, err := newGPTScript(ctx, config.EnvKeys, credStore, credStoreEnv, mcpSessionManager)
+	webhookHelper := mcp.NewWebhookHelper(mcpWebhookValidationInformer.GetIndexer(), config.Hostname)
+
+	mcpSessionManager, err := mcp.NewSessionManager(ctx, config.EnableAuthentication, persistentTokenServer, config.Hostname, config.HTTPListenPort, mcp.Options(config.MCPConfig), webhookHelper, localK8sConfig, apiLocalK8sClient, localCacheClient, storageClient)
 	if err != nil {
 		return nil, err
-	}
-
-	if strings.HasPrefix(config.DSN, "postgres://") {
-		if err := gptscriptClient.CreateCredential(ctx, gptscript.Credential{
-			Context:  system.DefaultNamespace,
-			ToolName: system.KnowledgeCredID,
-			Type:     gptscript.CredentialTypeTool,
-			Env: map[string]string{
-				"KNOW_VECTOR_DSN": strings.Replace(config.DSN, "postgres://", "pgvector://", 1),
-				"KNOW_INDEX_DSN":  config.DSN,
-			},
-		}); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := gptscriptClient.DeleteCredential(ctx, system.DefaultNamespace, system.KnowledgeCredID); err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
-			return nil, err
-		}
 	}
 
 	acrGVK, err := r.Backend().GroupVersionKindFor(&v1.AccessControlRule{})
@@ -942,9 +804,16 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, err
 	}
 
+	licenseProvider, err := license.NewProvider(ctx, gatewayClient, license.Config(config.LicenseConfig))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create license provider: %w", err)
+	}
+
+	providerDispatcher := dispatcher.New(mcpSessionManager, storageClient, gatewayClient, licenseProvider, config.Hostname, fmt.Sprintf("http://localhost:%d", config.HTTPListenPort), postgresDSN)
+
 	var msgPolicyHelper *messagepolicy.Helper
 	if config.EnableMessagePolicies {
-		msgPolicyHelper, err = messagepolicy.NewHelper(ctx, r.Backend(), storageClient, providerDispatcher, credOnlyGPTscriptClient)
+		msgPolicyHelper, err = messagepolicy.NewHelper(ctx, r.Backend(), storageClient, providerDispatcher, gatewayClient)
 		if err != nil {
 			return nil, err
 		}
@@ -954,7 +823,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	apply.AddValidOwnerChange("mcpcatalogentries", "catalog-default")
 
 	var proxyManager *proxy.Manager
-	bootstrapper, err := bootstrap.New(ctx, config.Hostname, gatewayClient, gptscriptClient, config.EnableAuthentication, config.ForceEnableBootstrap)
+	bootstrapper, err := bootstrap.New(ctx, config.Hostname, gatewayClient, providerDispatcher, config.EnableAuthentication, config.ForceEnableBootstrap)
 	if err != nil {
 		return nil, err
 	}
@@ -965,9 +834,9 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, err
 	}
 
-	authenticators := gserver.NewGatewayTokenReviewer(gatewayClient, gptscriptClient, providerDispatcher)
+	authenticators := gserver.NewGatewayTokenReviewer(gatewayClient, providerDispatcher)
 	if config.EnableAuthentication {
-		proxyManager = proxy.NewProxyManager(providerDispatcher, gptscriptClient)
+		proxyManager = proxy.NewProxyManager(providerDispatcher)
 
 		// Token Auth + OAuth auth
 		authenticators = union.NewFailOnError(authenticators, proxyManager)
@@ -1023,30 +892,6 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		authenticators = union.New(authenticators, authn.NewNoAuth(gatewayClient))
 	}
 
-	var geminiClient *gemini.Client
-	if config.GeminiAPIKey != "" {
-		// Enable gemini-powered image generation
-		geminiClient, err = gemini.NewClient(ctx, gemini.Config(config.GeminiConfig))
-		if err != nil {
-			return nil, fmt.Errorf("failed to create gemini client: %w", err)
-		}
-	}
-
-	run, err := gptscriptClient.Run(ctx, fmt.Sprintf("Validate Environment Variables from %s", workspaceTool), gptscript.Options{
-		Input: fmt.Sprintf(`{"provider":"%s"}`, config.WorkspaceProviderType),
-		GlobalOptions: gptscript.GlobalOptions{
-			Env: os.Environ(),
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to validate environment variables: %w", err)
-	}
-
-	_, err = run.Text()
-	if err != nil {
-		return nil, fmt.Errorf("failed to validate environment variables: %w", err)
-	}
-
 	auditLogger, err := audit.New(ctx, audit.Options(config.AuditConfig))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create audit logger: %w", err)
@@ -1057,87 +902,89 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		return nil, fmt.Errorf("failed to create rate limiter: %w", err)
 	}
 
-	retentionPolicy := time.Duration(config.RetentionPolicyHours) * time.Hour
-
 	// Derive registryNoAuth flag from config
 	// When EnableRegistryAuth is false (default), registry is in no-auth mode
 	registryNoAuth := !config.EnableRegistryAuth
+	secretBindingAllowedLabel := strings.TrimSpace(config.MCPSecretBindingAllowedLabel)
+	if errs := kvalidation.IsQualifiedName(secretBindingAllowedLabel); len(errs) > 0 {
+		return nil, fmt.Errorf("invalid MCP secret binding allowed label %q: %s", secretBindingAllowedLabel, strings.Join(errs, "; "))
+	}
+
+	oauthServerConfig := handlers.OAuthAuthorizationServerConfig{
+		Issuer:                            config.Hostname,
+		AuthorizationEndpoint:             fmt.Sprintf("%s/oauth/authorize", config.Hostname),
+		TokenEndpoint:                     fmt.Sprintf("%s/oauth/token", config.Hostname),
+		RegistrationEndpoint:              fmt.Sprintf("%s/oauth/register", config.Hostname),
+		JWKSURI:                           config.Hostname + "/oauth/jwks.json",
+		ScopesSupported:                   []string{"profile"},
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"},
+		CodeChallengeMethodsSupported:     []string{"S256", "plain"},
+		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "private_key_jwt", "none"},
+		TokenEndpointAuthSigningAlgValuesSupported: []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"},
+		UserInfoEndpoint:                  fmt.Sprintf("%s/oauth/userinfo", config.Hostname),
+		ClientIDMetadataDocumentSupported: true,
+	}
 
 	// For now, always auto-migrate the gateway database
 	svcs := &Services{
 		EncryptionConfig:      encryptionConfig,
-		WorkspaceProviderType: config.WorkspaceProviderType,
 		ServerURL:             config.Hostname,
 		InternalServerURL:     fmt.Sprintf("http://localhost:%d", config.HTTPListenPort),
 		DevUIPort:             devPort,
 		UserUIPort:            config.UserUIPort,
-		ToolRegistryURLs:      config.ToolRegistries,
-		Events:                events,
+		HTTPListenPort:        config.HTTPListenPort,
+		ProviderRegistryPaths: config.ProviderRegistries,
 		StorageClient:         storageClient,
 		Router:                r,
-		GPTClient:             gptscriptClient,
-		LocalK8sClient:        apiLocalK8sClient,
 		ObotNamespace:         config.ServiceNamespace,
 		APIServer: server.NewServer(
 			storageClient,
 			gatewayClient,
-			gptscriptClient,
 			apiLocalK8sClient,
 			config.ServiceNamespace,
 			authn.NewAuthenticator(authenticators),
-			authz.NewAuthorizer(r.Backend(), storageClient, config.DevMode, acrHelper, registryNoAuth),
+			authz.NewAuthorizer(gatewayClient, r.Backend(), storageClient, config.DevMode, acrHelper, skillAccessRuleHelper, registryNoAuth),
 			proxyManager,
 			auditLogger,
 			rateLimiter,
 			config.Hostname,
+			oauthServerConfig.ScopesSupported,
 			registryNoAuth,
+			licenseProvider,
 		),
-		PersistentTokenServer:          persistentTokenServer,
-		Invoker:                        invoker,
-		GatewayServer:                  gatewayServer,
-		GatewayClient:                  gatewayClient,
-		KnowledgeSetIngestionLimit:     config.KnowledgeSetIngestionLimit,
-		EmailServerName:                config.EmailServerName,
-		SupportDocker:                  config.Docker,
-		AuthEnabled:                    config.EnableAuthentication,
-		SendgridWebhookUsername:        config.SendgridWebhookUsername,
-		SendgridWebhookPassword:        config.SendgridWebhookPassword,
-		ProxyManager:                   proxyManager,
-		ProviderDispatcher:             providerDispatcher,
-		Bootstrapper:                   bootstrapper,
-		AgentsDir:                      config.AgentsDir,
-		GeminiClient:                   geminiClient,
-		Otel:                           otel,
-		AuditLogger:                    auditLogger,
-		PostgresDSN:                    postgresDSN,
-		RetentionPolicy:                retentionPolicy,
+		PersistentTokenServer: persistentTokenServer,
+		GatewayServer:         gatewayServer,
+		GatewayClient:         gatewayClient,
+		AuthEnabled:           config.EnableAuthentication,
+		ProxyManager:          proxyManager,
+		ProviderDispatcher:    providerDispatcher,
+		Bootstrapper:          bootstrapper,
+
+		Otel:        otel,
+		AuditLogger: auditLogger,
+		PostgresDSN: postgresDSN,
+
 		DefaultMCPCatalogPath:          config.DefaultMCPCatalogPath,
 		DefaultSystemMCPCatalogPath:    config.DefaultSystemMCPCatalogPath,
 		DefaultSkillRepoURL:            config.DefaultSkillRepoURL,
 		DefaultSkillRepoRef:            config.DefaultSkillRepoRef,
-		MCPLoader:                      mcpSessionManager,
+		ModelInfoSourceURL:             config.ModelInfoSourceURL,
+		MCPSessionManager:              mcpSessionManager,
 		MCPOAuthTokenStorage:           mcpOAuthTokenStorage,
 		MCPOAuthClientSecretExpiration: oauthClientExpiration,
-		OAuthServerConfig: handlers.OAuthAuthorizationServerConfig{
-			Issuer:                            config.Hostname,
-			AuthorizationEndpoint:             fmt.Sprintf("%s/oauth/authorize", config.Hostname),
-			TokenEndpoint:                     fmt.Sprintf("%s/oauth/token", config.Hostname),
-			RegistrationEndpoint:              fmt.Sprintf("%s/oauth/register", config.Hostname),
-			JWKSURI:                           config.Hostname + "/oauth/jwks.json",
-			ScopesSupported:                   []string{"profile"},
-			ResponseTypesSupported:            []string{"code"},
-			GrantTypesSupported:               []string{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange"},
-			CodeChallengeMethodsSupported:     []string{"S256", "plain"},
-			TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "none"},
-			UserInfoEndpoint:                  fmt.Sprintf("%s/oauth/userinfo", config.Hostname),
-		},
-		AccessControlRuleHelper:              acrHelper,
-		ModelAccessPolicyHelper:              mapHelper,
-		MessagePolicyHelper:                  msgPolicyHelper,
+		OAuthServerConfig:              oauthServerConfig,
+		AccessControlRuleHelper:        acrHelper,
+		ModelAccessPolicyHelper:        mapHelper,
+
 		SkillAccessRuleHelper:                skillAccessRuleHelper,
 		WebhookHelper:                        webhookHelper,
 		LocalK8sConfig:                       localK8sConfig,
+		LocalK8sClient:                       apiLocalK8sClient,
+		LocalRouter:                          localRouter,
 		MCPServerNamespace:                   config.MCPNamespace,
+		ServiceAccountIssuerURL:              serviceAccountIssuerURL,
+		ServiceAccountIssuerError:            serviceAccountIssuerError,
 		MCPClusterDomain:                     config.MCPClusterDomain,
 		ServiceName:                          config.ServiceName,
 		ServiceNamespace:                     config.ServiceNamespace,
@@ -1146,17 +993,18 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		PodSchedulingSettingsFromHelm:        podSchedulingSettings,
 		PSASettingsFromHelm:                  psaSettings,
 		DisableUpdateCheck:                   config.DisableUpdateCheck,
-		DisableLegacyChat:                    config.DisableLegacyChat,
-		AutonomousToolUseEnabled:             config.EnableAutonomousToolUse,
+		HideK8sDetails:                       config.HideK8sDetails,
 		MCPRuntimeBackend:                    config.MCPRuntimeBackend,
+		MCPSecretBindingAllowedLabel:         secretBindingAllowedLabel,
+		MCPImagePullSecrets:                  config.MCPImagePullSecrets,
 		MCPRemoteShimBaseImage:               config.MCPRemoteShimBaseImage,
 		MCPHTTPWebhookBaseImage:              config.MCPHTTPWebhookBaseImage,
 		SingleUserIdleServerShutdownInterval: time.Duration(config.SingleUserIdleServerShutdownHours) * time.Hour,
 		MultiUserIdleServerShutdownInterval:  time.Duration(config.MultiUserIdleServerShutdownHours) * time.Hour,
 		AgentIdleServerShutdownInterval:      time.Duration(config.IdleAgentShutdownHours) * time.Hour,
 		RegistryNoAuth:                       registryNoAuth,
-		NanobotIntegration:                   config.NanobotIntegration,
 		MessagePoliciesEnabled:               config.EnableMessagePolicies,
+		EnableAgents:                         config.EnableAgents,
 		MCPNetworkPolicyEnabled:              mcpNetworkPolicyEnabled,
 		MCPDefaultDenyAllEgress:              config.MCPDefaultDenyAllEgress,
 		MCPServerSearchImage:                 config.MCPServerSearchImage,
@@ -1167,6 +1015,7 @@ func New(ctx context.Context, config Config) (*Services, error) {
 		MCPNetworkPolicyProviderChartPath:    config.MCPNetworkPolicyProviderChartPath,
 		MCPNetworkPolicyProviderValues:       config.MCPNetworkPolicyProviderValues,
 		ArtifactBlobBucket:                   config.ArtifactStorageBucket,
+		LicenseProvider:                      licenseProvider,
 	}
 
 	if (config.ArtifactStorageProvider == "") != (config.ArtifactStorageBucket == "") {
@@ -1195,6 +1044,48 @@ func New(ctx context.Context, config Config) (*Services, error) {
 	}
 
 	return svcs, nil
+}
+
+func migrateGPTScriptCredentials(ctx context.Context, gatewayClient *client.Client, gatewayDB *db.DB, dsn string) error {
+	if strings.HasPrefix(dsn, "postgres://") {
+		return gatewayClient.MigrateGPTScriptCredentials(ctx, gatewayDB.WithContext(ctx))
+	}
+
+	if !strings.HasPrefix(dsn, "sqlite://") {
+		return nil
+	}
+
+	dbFile, ok := strings.CutPrefix(dsn, "sqlite://file:")
+	if !ok {
+		return fmt.Errorf("invalid sqlite dsn, must start with sqlite://file: %s", dsn)
+	}
+	dbFile, _, _ = strings.Cut(dbFile, "?")
+
+	if !strings.HasSuffix(dbFile, ".db") {
+		return fmt.Errorf("invalid sqlite dsn, file must end in .db: %s", dsn)
+	}
+
+	credentialDBFile := strings.TrimSuffix(dbFile, ".db") + "-credentials.db"
+
+	if _, err := os.Stat(credentialDBFile); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("failed to stat GPTScript credential database %q: %w", credentialDBFile, err)
+	}
+
+	oldDB, err := gorm.Open(sqlite.Open(credentialDBFile), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to open GPTScript credential database %q: %w", credentialDBFile, err)
+	}
+	sqlDB, err := oldDB.DB()
+	if err != nil {
+		return fmt.Errorf("failed to get GPTScript credential database handle: %w", err)
+	}
+	defer sqlDB.Close()
+
+	return gatewayClient.MigrateGPTScriptCredentials(ctx, oldDB)
 }
 
 func buildArtifactStorageConfig(config Config) apiclienttypes.StorageConfig {
@@ -1263,4 +1154,23 @@ func startDevMode(ctx context.Context, storageClient storage.Client) {
 			Namespace: "kube-system",
 		},
 	})
+}
+
+func localK8sCacheByObject(mcpServerNamespace, runtimeNamespace string) map[kclient.Object]crcache.ByObject {
+	secretNamespaces := map[string]crcache.Config{}
+	if mcpServerNamespace != "" {
+		secretNamespaces[mcpServerNamespace] = crcache.Config{}
+	}
+	if runtimeNamespace != "" {
+		secretNamespaces[runtimeNamespace] = crcache.Config{}
+	}
+	if len(secretNamespaces) == 0 {
+		return nil
+	}
+
+	return map[kclient.Object]crcache.ByObject{
+		&corev1.Secret{}: {
+			Namespaces: secretNamespaces,
+		},
+	}
 }

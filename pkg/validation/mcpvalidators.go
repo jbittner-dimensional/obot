@@ -2,6 +2,7 @@ package validation
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/mcp"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 var (
@@ -130,18 +132,24 @@ func isDeniedEgressDomain(hostname string) bool {
 
 // RuntimeValidator defines the interface for validating runtime-specific configurations
 type RuntimeValidator interface {
-	ValidateConfig(manifest types.MCPServerManifest) error
-	ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error
-	ValidateSystemConfig(manifest types.SystemMCPServerManifest) error
+	ValidateConfig(ctx context.Context, manifest types.MCPServerManifest) error
+	ValidateCatalogConfig(ctx context.Context, manifest types.MCPServerCatalogEntryManifest) error
+	ValidateSystemConfig(ctx context.Context, manifest types.SystemMCPServerManifest) error
 }
 
 // RuntimeValidators is a map type for storing validators by runtime type
 type RuntimeValidators map[types.Runtime]RuntimeValidator
 
+// Options configures runtime validation behavior.
+type Options struct {
+	RemoteMCPURLValidationConfig mcp.RemoteMCPURLValidationConfig
+	ResourceMaximums             mcp.ResourceMaximums
+}
+
 // UVXValidator implements RuntimeValidator for UVX runtime
 type UVXValidator struct{}
 
-func (v UVXValidator) ValidateConfig(manifest types.MCPServerManifest) error {
+func (v UVXValidator) ValidateConfig(_ context.Context, manifest types.MCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeUVX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -161,7 +169,7 @@ func (v UVXValidator) ValidateConfig(manifest types.MCPServerManifest) error {
 	return v.validateUVXConfig(*manifest.UVXConfig)
 }
 
-func (v UVXValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+func (v UVXValidator) ValidateCatalogConfig(_ context.Context, manifest types.MCPServerCatalogEntryManifest) error {
 	if manifest.Runtime != types.RuntimeUVX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -181,7 +189,7 @@ func (v UVXValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntry
 	return v.validateUVXConfig(*manifest.UVXConfig)
 }
 
-func (v UVXValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+func (v UVXValidator) ValidateSystemConfig(_ context.Context, manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeUVX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -234,7 +242,7 @@ func (v UVXValidator) validateUVXConfig(config types.UVXRuntimeConfig) error {
 // NPXValidator implements RuntimeValidator for NPX runtime
 type NPXValidator struct{}
 
-func (v NPXValidator) ValidateConfig(manifest types.MCPServerManifest) error {
+func (v NPXValidator) ValidateConfig(_ context.Context, manifest types.MCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeNPX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -254,7 +262,7 @@ func (v NPXValidator) ValidateConfig(manifest types.MCPServerManifest) error {
 	return v.validateNPXConfig(*manifest.NPXConfig)
 }
 
-func (v NPXValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+func (v NPXValidator) ValidateCatalogConfig(_ context.Context, manifest types.MCPServerCatalogEntryManifest) error {
 	if manifest.Runtime != types.RuntimeNPX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -274,7 +282,7 @@ func (v NPXValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntry
 	return v.validateNPXConfig(*manifest.NPXConfig)
 }
 
-func (v NPXValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+func (v NPXValidator) ValidateSystemConfig(_ context.Context, manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeNPX {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -327,7 +335,7 @@ func (v NPXValidator) validateNPXConfig(config types.NPXRuntimeConfig) error {
 // ContainerizedValidator implements RuntimeValidator for containerized runtime
 type ContainerizedValidator struct{}
 
-func (v ContainerizedValidator) ValidateConfig(manifest types.MCPServerManifest) error {
+func (v ContainerizedValidator) ValidateConfig(_ context.Context, manifest types.MCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeContainerized {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -347,7 +355,7 @@ func (v ContainerizedValidator) ValidateConfig(manifest types.MCPServerManifest)
 	return v.validateContainerizedConfig(*manifest.ContainerizedConfig)
 }
 
-func (v ContainerizedValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+func (v ContainerizedValidator) ValidateCatalogConfig(_ context.Context, manifest types.MCPServerCatalogEntryManifest) error {
 	if manifest.Runtime != types.RuntimeContainerized {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -367,7 +375,7 @@ func (v ContainerizedValidator) ValidateCatalogConfig(manifest types.MCPServerCa
 	return v.validateContainerizedConfig(*manifest.ContainerizedConfig)
 }
 
-func (v ContainerizedValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+func (v ContainerizedValidator) ValidateSystemConfig(_ context.Context, manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeContainerized {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -434,9 +442,11 @@ func (v ContainerizedValidator) validateContainerizedConfig(config types.Contain
 }
 
 // RemoteValidator implements RuntimeValidator for remote runtime
-type RemoteValidator struct{}
+type RemoteValidator struct {
+	RemoteMCPURLValidationConfig mcp.RemoteMCPURLValidationConfig
+}
 
-func (v RemoteValidator) ValidateConfig(manifest types.MCPServerManifest) error {
+func (v RemoteValidator) ValidateConfig(ctx context.Context, manifest types.MCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeRemote {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -453,10 +463,10 @@ func (v RemoteValidator) ValidateConfig(manifest types.MCPServerManifest) error 
 		}
 	}
 
-	return v.validateRemoteConfig(*manifest.RemoteConfig)
+	return v.validateRemoteConfig(ctx, *manifest.RemoteConfig)
 }
 
-func (v RemoteValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+func (v RemoteValidator) ValidateCatalogConfig(ctx context.Context, manifest types.MCPServerCatalogEntryManifest) error {
 	if manifest.Runtime != types.RuntimeRemote {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -473,10 +483,10 @@ func (v RemoteValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEn
 		}
 	}
 
-	return v.validateRemoteCatalogConfig(*manifest.RemoteConfig)
+	return v.validateRemoteCatalogConfig(ctx, *manifest.RemoteConfig)
 }
 
-func (v RemoteValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+func (v RemoteValidator) ValidateSystemConfig(ctx context.Context, manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeRemote {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -493,10 +503,10 @@ func (v RemoteValidator) ValidateSystemConfig(manifest types.SystemMCPServerMani
 		}
 	}
 
-	return v.validateRemoteConfig(*manifest.RemoteConfig)
+	return v.validateRemoteConfig(ctx, *manifest.RemoteConfig)
 }
 
-func (v RemoteValidator) validateRemoteConfig(config types.RemoteRuntimeConfig) error {
+func (v RemoteValidator) validateRemoteConfig(ctx context.Context, config types.RemoteRuntimeConfig) error {
 	if strings.TrimSpace(config.URL) == "" {
 		if config.IsTemplate {
 			return nil
@@ -525,6 +535,9 @@ func (v RemoteValidator) validateRemoteConfig(config types.RemoteRuntimeConfig) 
 			Message: "URL scheme must be either https or http",
 		}
 	}
+	if err := v.validateRemoteMCPURL(ctx, "url", config.URL); err != nil {
+		return err
+	}
 
 	// Validate headers
 	for i, header := range config.Headers {
@@ -547,7 +560,7 @@ func (v RemoteValidator) validateRemoteConfig(config types.RemoteRuntimeConfig) 
 	return nil
 }
 
-func (v RemoteValidator) validateRemoteCatalogConfig(config types.RemoteCatalogConfig) error {
+func (v RemoteValidator) validateRemoteCatalogConfig(ctx context.Context, config types.RemoteCatalogConfig) error {
 	// Either FixedURL, Hostname, or URLTemplate must be provided, but only one
 	hasFixedURL := strings.TrimSpace(config.FixedURL) != ""
 	hasHostname := strings.TrimSpace(config.Hostname) != ""
@@ -599,6 +612,9 @@ func (v RemoteValidator) validateRemoteCatalogConfig(config types.RemoteCatalogC
 				Message: "URL scheme must be either https or http",
 			}
 		}
+		if err := v.validateRemoteMCPURL(ctx, "fixedURL", config.FixedURL); err != nil {
+			return err
+		}
 	}
 
 	// Validate hostname format if provided
@@ -634,10 +650,21 @@ func (v RemoteValidator) validateRemoteCatalogConfig(config types.RemoteCatalogC
 	return nil
 }
 
+func (v RemoteValidator) validateRemoteMCPURL(ctx context.Context, field, rawURL string) error {
+	if err := mcp.ValidateRemoteMCPURL(ctx, rawURL, v.RemoteMCPURLValidationConfig); err != nil {
+		return types.RuntimeValidationError{
+			Runtime: types.RuntimeRemote,
+			Field:   field,
+			Message: err.Error(),
+		}
+	}
+	return nil
+}
+
 // CompositeValidator implements RuntimeValidator for composite runtime
 type CompositeValidator struct{}
 
-func (v CompositeValidator) ValidateConfig(manifest types.MCPServerManifest) error {
+func (v CompositeValidator) ValidateConfig(_ context.Context, manifest types.MCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeComposite {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -791,7 +818,7 @@ func (v CompositeValidator) ValidateConfig(manifest types.MCPServerManifest) err
 	return nil
 }
 
-func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalogEntryManifest) error {
+func (v CompositeValidator) ValidateCatalogConfig(_ context.Context, manifest types.MCPServerCatalogEntryManifest) error {
 	if manifest.Runtime != types.RuntimeComposite {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -830,6 +857,14 @@ func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalo
 				Runtime: types.RuntimeComposite,
 				Field:   fmt.Sprintf("compositeConfig.componentServers[%d]", i),
 				Message: "must have one of catalogEntryID or mcpServerID set",
+			}
+		}
+
+		if hasCatalogEntry && component.Manifest.ServerUserType == types.ServerUserTypeMultiUser {
+			return types.RuntimeValidationError{
+				Runtime: types.RuntimeComposite,
+				Field:   fmt.Sprintf("compositeConfig.componentServers[%d]", i),
+				Message: "multi-user catalog entries cannot be included in a composite server; use the multi-user MCP server instead",
 			}
 		}
 
@@ -945,7 +980,7 @@ func (v CompositeValidator) ValidateCatalogConfig(manifest types.MCPServerCatalo
 	return nil
 }
 
-func (v CompositeValidator) ValidateSystemConfig(manifest types.SystemMCPServerManifest) error {
+func (v CompositeValidator) ValidateSystemConfig(_ context.Context, manifest types.SystemMCPServerManifest) error {
 	if manifest.Runtime != types.RuntimeComposite {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -962,17 +997,132 @@ func (v CompositeValidator) ValidateSystemConfig(manifest types.SystemMCPServerM
 }
 
 // getRuntimeValidators returns a map of all available runtime validators
-func getRuntimeValidators() RuntimeValidators {
+func getRuntimeValidators(options Options) RuntimeValidators {
 	return RuntimeValidators{
 		types.RuntimeUVX:           UVXValidator{},
 		types.RuntimeNPX:           NPXValidator{},
 		types.RuntimeContainerized: ContainerizedValidator{},
-		types.RuntimeRemote:        RemoteValidator{},
+		types.RuntimeRemote:        RemoteValidator{RemoteMCPURLValidationConfig: options.RemoteMCPURLValidationConfig},
 		types.RuntimeComposite:     CompositeValidator{},
 	}
 }
 
-func ValidateServerManifest(manifest types.MCPServerManifest, isMultiUser bool) error {
+func validateMCPResourceRequirements(runtime types.Runtime, resources *types.MCPResourceRequirements) error {
+	if resources == nil {
+		return nil
+	}
+
+	parse := func(field, value string) (*resource.Quantity, error) {
+		if value == "" {
+			return nil, nil
+		}
+		quantity, err := resource.ParseQuantity(value)
+		if err != nil {
+			return nil, types.RuntimeValidationError{
+				Runtime: runtime,
+				Field:   field,
+				Message: fmt.Sprintf("invalid quantity %q: %v", value, err),
+			}
+		}
+		if quantity.Sign() < 0 {
+			return nil, types.RuntimeValidationError{
+				Runtime: runtime,
+				Field:   field,
+				Message: fmt.Sprintf("must be non-negative, got %q", value),
+			}
+		}
+		return &quantity, nil
+	}
+
+	requestCPU, err := parse("resources.requests.cpu", resources.Requests.CPU)
+	if err != nil {
+		return err
+	}
+	requestMemory, err := parse("resources.requests.memory", resources.Requests.Memory)
+	if err != nil {
+		return err
+	}
+	limitCPU, err := parse("resources.limits.cpu", resources.Limits.CPU)
+	if err != nil {
+		return err
+	}
+	limitMemory, err := parse("resources.limits.memory", resources.Limits.Memory)
+	if err != nil {
+		return err
+	}
+
+	if requestCPU != nil && limitCPU != nil && limitCPU.Cmp(*requestCPU) < 0 {
+		return types.RuntimeValidationError{
+			Runtime: runtime,
+			Field:   "resources.limits.cpu",
+			Message: "must be greater than or equal to resources.requests.cpu",
+		}
+	}
+	if requestMemory != nil && limitMemory != nil && limitMemory.Cmp(*requestMemory) < 0 {
+		return types.RuntimeValidationError{
+			Runtime: runtime,
+			Field:   "resources.limits.memory",
+			Message: "must be greater than or equal to resources.requests.memory",
+		}
+	}
+
+	return nil
+}
+
+func validateMCPResourceMaximums(resources *types.MCPResourceRequirements, maximums mcp.ResourceMaximums) error {
+	if maximums.Empty() || resources == nil {
+		return nil
+	}
+
+	coreResources, err := mcp.CoreResourceRequirements(resources)
+	if err != nil {
+		return err
+	}
+	if coreResources == nil {
+		return nil
+	}
+
+	return maximums.Validate(*coreResources)
+}
+
+// validateCompositeServerResourceMaximums validates the resource maximums for a composite server.
+// No-op if the server is not a composite server.
+func validateCompositeServerResourceMaximums(manifest types.MCPServerManifest, maximums mcp.ResourceMaximums) error {
+	if maximums.Empty() || manifest.CompositeConfig == nil {
+		return nil
+	}
+
+	for _, component := range manifest.CompositeConfig.ComponentServers {
+		if err := validateMCPResourceMaximums(component.Manifest.Resources, maximums); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateCompositeCatalogEntryResourceMaximums validates the resource maximums for a composite catalog entry.
+// No-op if the catalog entry is not a composite entry.
+func validateCompositeCatalogEntryResourceMaximums(manifest types.MCPServerCatalogEntryManifest, maximums mcp.ResourceMaximums) error {
+	if maximums.Empty() || manifest.CompositeConfig == nil {
+		return nil
+	}
+
+	for _, component := range manifest.CompositeConfig.ComponentServers {
+		if err := validateMCPResourceMaximums(component.Manifest.Resources, maximums); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ValidateServerManifest(ctx context.Context, manifest types.MCPServerManifest, isMultiUser bool, options Options) error {
+	if err := validateMCPResourceRequirements(manifest.Runtime, manifest.Resources); err != nil {
+		return err
+	}
+	if err := validateMCPResourceMaximums(manifest.Resources, options.ResourceMaximums); err != nil {
+		return err
+	}
+
 	if manifest.MultiUserConfig != nil && !isMultiUser {
 		return types.RuntimeValidationError{
 			Runtime: manifest.Runtime,
@@ -984,8 +1134,12 @@ func ValidateServerManifest(manifest types.MCPServerManifest, isMultiUser bool) 
 		return err
 	}
 
-	if validator, ok := getRuntimeValidators()[manifest.Runtime]; ok {
-		return validator.ValidateConfig(manifest)
+	if err := validateCompositeServerResourceMaximums(manifest, options.ResourceMaximums); err != nil {
+		return err
+	}
+
+	if validator, ok := getRuntimeValidators(options)[manifest.Runtime]; ok {
+		return validator.ValidateConfig(ctx, manifest)
 	}
 
 	return types.RuntimeValidationError{
@@ -995,13 +1149,70 @@ func ValidateServerManifest(manifest types.MCPServerManifest, isMultiUser bool) 
 	}
 }
 
-func ValidateCatalogEntryManifest(manifest types.MCPServerCatalogEntryManifest) error {
+// ValidateCatalogEntryForRoute checks that a catalog entry is compatible with the
+// route used to create a server. catalogID and workspaceID come from the URL path.
+func ValidateCatalogEntryForRoute(manifest types.MCPServerCatalogEntryManifest, catalogID, workspaceID string) error {
+	switch manifest.ServerUserType {
+	case types.ServerUserTypeSingleUser, types.ServerUserTypeMultiUser:
+	default:
+		return fmt.Errorf("invalid serverUserType %q: must be %q or %q", manifest.ServerUserType, types.ServerUserTypeSingleUser, types.ServerUserTypeMultiUser)
+	}
+
+	isMultiUserRoute := catalogID != "" || workspaceID != ""
+	isMultiUserEntry := !manifest.ServerUserType.IsSingleUser()
+
+	if isMultiUserRoute && !isMultiUserEntry {
+		return fmt.Errorf("singleUser catalog entries cannot be deployed as multi-user servers")
+	}
+	if !isMultiUserRoute && isMultiUserEntry {
+		return fmt.Errorf("multiUser catalog entries cannot be deployed as single-user servers; use the catalog or workspace route")
+	}
+	return nil
+}
+
+func ValidateCatalogEntryManifest(ctx context.Context, manifest types.MCPServerCatalogEntryManifest, gitManaged bool, options Options) error {
+	switch manifest.ServerUserType {
+	case types.ServerUserTypeSingleUser, types.ServerUserTypeMultiUser:
+	default:
+		return fmt.Errorf("invalid serverUserType %q: must be %q or %q", manifest.ServerUserType, types.ServerUserTypeSingleUser, types.ServerUserTypeMultiUser)
+	}
+
+	if manifest.ServerUserType.IsSingleUser() && manifest.MultiUserConfig != nil {
+		return types.RuntimeValidationError{
+			Runtime: manifest.Runtime,
+			Field:   "multiUserConfig",
+			Message: "multiUserConfig may only be set for multi-user catalog entries",
+		}
+	}
+
+	if !manifest.ServerUserType.IsSingleUser() &&
+		(manifest.Runtime == types.RuntimeComposite || manifest.Runtime == types.RuntimeRemote) {
+		return fmt.Errorf("multiUser catalog entries do not support %s runtime", manifest.Runtime)
+	}
+
+	if err := validateMCPResourceRequirements(manifest.Runtime, manifest.Resources); err != nil {
+		return err
+	}
+	if err := validateMCPResourceMaximums(manifest.Resources, options.ResourceMaximums); err != nil {
+		return err
+	}
+
 	if err := validateRuntimeStartupTimeout(manifest.Runtime, manifest.RuntimeStartupTimeoutSeconds()); err != nil {
 		return err
 	}
 
-	if validator, ok := getRuntimeValidators()[manifest.Runtime]; ok {
-		return validator.ValidateCatalogConfig(manifest)
+	if err := validateCompositeCatalogEntryResourceMaximums(manifest, options.ResourceMaximums); err != nil {
+		return err
+	}
+
+	if gitManaged {
+		if err := validateGitManagedCatalogEntryManifest(manifest); err != nil {
+			return err
+		}
+	}
+
+	if validator, ok := getRuntimeValidators(options)[manifest.Runtime]; ok {
+		return validator.ValidateCatalogConfig(ctx, manifest)
 	}
 
 	return types.RuntimeValidationError{
@@ -1011,7 +1222,27 @@ func ValidateCatalogEntryManifest(manifest types.MCPServerCatalogEntryManifest) 
 	}
 }
 
-func ValidateSystemMCPServerCatalogEntryManifest(manifest types.SystemMCPServerCatalogEntryManifest) error {
+func validateGitManagedCatalogEntryManifest(manifest types.MCPServerCatalogEntryManifest) error {
+	if manifest.Runtime != types.RuntimeComposite || manifest.CompositeConfig == nil {
+		return nil
+	}
+
+	for i, component := range manifest.CompositeConfig.ComponentServers {
+		for j, override := range component.ToolOverrides {
+			if override.Description != "" {
+				return types.RuntimeValidationError{
+					Runtime: types.RuntimeComposite,
+					Field:   fmt.Sprintf("compositeConfig.componentServers[%d].toolOverrides[%d].description", i, j),
+					Message: "cannot be set in Git-managed catalogs; use overrideDescription instead",
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func ValidateSystemMCPServerCatalogEntryManifest(ctx context.Context, manifest types.SystemMCPServerCatalogEntryManifest, options Options) error {
 	if manifest.SystemMCPServerType == types.SystemMCPServerTypeFilter {
 		if manifest.FilterConfig == nil {
 			return types.RuntimeValidationError{
@@ -1029,7 +1260,7 @@ func ValidateSystemMCPServerCatalogEntryManifest(manifest types.SystemMCPServerC
 		}
 	}
 
-	return ValidateCatalogEntryManifest(types.MCPServerCatalogEntryManifest{
+	return ValidateCatalogEntryManifest(ctx, types.MCPServerCatalogEntryManifest{
 		Metadata:            manifest.Metadata,
 		Name:                manifest.Name,
 		ShortDescription:    manifest.ShortDescription,
@@ -1042,17 +1273,23 @@ func ValidateSystemMCPServerCatalogEntryManifest(manifest types.SystemMCPServerC
 		NPXConfig:           manifest.NPXConfig,
 		ContainerizedConfig: manifest.ContainerizedConfig,
 		RemoteConfig:        manifest.RemoteConfig,
+		ServerUserType:      manifest.ServerUserType,
 		Env:                 manifest.Env,
-	})
+		Resources:           manifest.Resources,
+	}, false, options)
 }
 
-func ValidateSystemMCPServerManifest(manifest types.SystemMCPServerManifest) error {
+func ValidateSystemMCPServerManifest(ctx context.Context, manifest types.SystemMCPServerManifest, options Options) error {
+	if err := validateMCPResourceRequirements(manifest.Runtime, manifest.Resources); err != nil {
+		return err
+	}
+
 	if err := validateRuntimeStartupTimeout(manifest.Runtime, manifest.RuntimeStartupTimeoutSeconds()); err != nil {
 		return err
 	}
 
-	if validator, ok := getRuntimeValidators()[manifest.Runtime]; ok {
-		if err := validator.ValidateSystemConfig(manifest); err != nil {
+	if validator, ok := getRuntimeValidators(options)[manifest.Runtime]; ok {
+		if err := validator.ValidateSystemConfig(ctx, manifest); err != nil {
 			return err
 		}
 
@@ -1113,21 +1350,21 @@ func validateStartupTimeout(runtime types.Runtime, field string, startupTimeoutS
 }
 
 // ValidateSecretBindings enforces the rules for secretBinding references on
-// env vars and headers. Bindings are GitOps-only: they may only appear on
-// catalog entries synced from git (gitManaged=true). They also require the
-// kubernetes MCP runtime backend, are mutually exclusive with a static value,
-// require non-empty name/key, and are rejected in unsupported combinations
-// (env bindings under remote runtime).
-func ValidateSecretBindings(manifest types.MCPServerManifest, gitManaged bool, mcpBackend string) error {
+// env vars and headers. Bindings may appear on git-managed catalog entries,
+// multi-user catalog entries, or admin-managed multi-user servers. They require the kubernetes MCP runtime
+// backend, are mutually exclusive with a static value, require non-empty
+// name/key, and are rejected in unsupported combinations (env bindings under
+// remote runtime).
+func ValidateSecretBindings(manifest types.MCPServerManifest, gitManaged, adminManaged bool, mcpBackend string) error {
 	check := func(kind, key string, h types.MCPHeader) error {
 		if h.SecretBinding == nil {
 			return nil
 		}
-		if mcpBackend != "kubernetes" && mcpBackend != "k8s" {
+		if !mcp.IsKubernetesBackend(mcpBackend) {
 			return fmt.Errorf("%s %q: secretBinding requires the kubernetes MCP runtime backend", kind, key)
 		}
-		if !gitManaged {
-			return fmt.Errorf("%s %q: secretBinding is only allowed on git-synced catalog entries", kind, key)
+		if !gitManaged && !adminManaged {
+			return fmt.Errorf("%s %q: secretBinding is only allowed on git-synced catalog entries, multi-user catalog entries, or admin-managed multi-user servers", kind, key)
 		}
 		if h.Value != "" {
 			return fmt.Errorf("%s %q: secretBinding and value are mutually exclusive", kind, key)
@@ -1155,6 +1392,13 @@ func ValidateSecretBindings(manifest types.MCPServerManifest, gitManaged bool, m
 			}
 		}
 	}
+	if manifest.MultiUserConfig != nil {
+		for _, h := range manifest.MultiUserConfig.UserDefinedHeaders {
+			if h.SecretBinding != nil {
+				return fmt.Errorf("multi-user header %q: secretBinding is not supported for user-defined headers", h.Key)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1163,7 +1407,11 @@ func ValidateSecretBindings(manifest types.MCPServerManifest, gitManaged bool, m
 // carry the runtime/env shape of MCPServerManifest directly) by extracting
 // the fields that matter for binding validation. The catalog-entry manifest
 // uses the same MCPEnv/MCPHeader types, so we reuse the core logic.
-func ValidateSecretBindingsCatalogEntry(manifest types.MCPServerCatalogEntryManifest, gitManaged bool, mcpBackend string) error {
+func ValidateSecretBindingsCatalogEntry(manifest types.MCPServerCatalogEntryManifest, gitManaged, userIsAdmin bool, mcpBackend string) error {
+	if err := validateNoAdminAddedCatalogBindings(manifest); err != nil {
+		return err
+	}
+
 	// Reject URL templates that reference secret-bound env vars. Remote
 	// secretBinding support is limited to headers; URL templates are not a
 	// supported binding target.
@@ -1183,11 +1431,35 @@ func ValidateSecretBindingsCatalogEntry(manifest types.MCPServerCatalogEntryMani
 
 	// Synthesize a minimal MCPServerManifest so we can reuse the core check.
 	synthetic := types.MCPServerManifest{
-		Runtime:      manifest.Runtime,
-		Env:          manifest.Env,
-		RemoteConfig: remoteCatalogToRuntime(manifest.RemoteConfig),
+		Runtime:         manifest.Runtime,
+		Env:             manifest.Env,
+		RemoteConfig:    remoteCatalogToRuntime(manifest.RemoteConfig),
+		MultiUserConfig: manifest.MultiUserConfig,
 	}
-	return ValidateSecretBindings(synthetic, gitManaged, mcpBackend)
+	return ValidateSecretBindings(synthetic, gitManaged, userIsAdmin && manifest.ServerUserType == types.ServerUserTypeMultiUser, mcpBackend)
+}
+
+func validateNoAdminAddedCatalogBindings(manifest types.MCPServerCatalogEntryManifest) error {
+	for _, env := range manifest.Env {
+		if env.SecretBinding != nil && env.SecretBinding.AdminAdded {
+			return fmt.Errorf("env %q: secretBinding.adminAdded is not valid for catalog entry", env.Key)
+		}
+	}
+	if manifest.RemoteConfig != nil {
+		for _, h := range manifest.RemoteConfig.Headers {
+			if h.SecretBinding != nil && h.SecretBinding.AdminAdded {
+				return fmt.Errorf("header %q: secretBinding.adminAdded is not valid for catalog entry", h.Key)
+			}
+		}
+	}
+	if manifest.CompositeConfig != nil {
+		for _, component := range manifest.CompositeConfig.ComponentServers {
+			if err := validateNoAdminAddedCatalogBindings(component.Manifest); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func remoteCatalogToRuntime(c *types.RemoteCatalogConfig) *types.RemoteRuntimeConfig {

@@ -7,15 +7,16 @@
 	import Table from '$lib/components/table/Table.svelte';
 	import { PAGE_TRANSITION_DURATION } from '$lib/constants';
 	import { AdminService, type DeviceSkillStat, type DeviceSkillStatResponse } from '$lib/services';
-	import { replaceState } from '$lib/url';
-	import { openUrl } from '$lib/utils';
+	import { getTableUrlParamsSort, replaceState, setSortUrlParams } from '$lib/url';
+	import { getSortParams, openUrl } from '$lib/utils';
+	import { PAGE_SIZE as DEFAULT_PAGE_SIZE, defaultSort, sortFields } from './constants';
+	import { PencilRuler } from '@lucide/svelte';
 	import { debounce } from 'es-toolkit';
-	import { PencilRuler } from 'lucide-svelte';
 	import { untrack } from 'svelte';
 	import { fly } from 'svelte/transition';
 
 	let { data } = $props();
-	const PAGE_SIZE = untrack(() => data?.pageSize ?? 50);
+	const PAGE_SIZE = untrack(() => data?.pageSize ?? DEFAULT_PAGE_SIZE);
 
 	let skillsResp = $state<DeviceSkillStatResponse>(
 		untrack(() => data?.skills ?? { items: [], total: 0, limit: PAGE_SIZE, offset: 0 })
@@ -25,6 +26,15 @@
 	let nameFilter = $state(untrack(() => page.url.searchParams.get('name') ?? ''));
 
 	type Row = DeviceSkillStat & { id: string };
+
+	function isSortProperty(property: string | undefined): property is keyof typeof sortFields {
+		return property != null && Object.hasOwn(sortFields, property);
+	}
+
+	let initSort = $derived.by(() => {
+		const sort = getTableUrlParamsSort(defaultSort);
+		return isSortProperty(sort?.property) ? sort : defaultSort;
+	});
 
 	let rows = $derived<Row[]>(
 		(skillsResp.items ?? []).map((s) => ({
@@ -45,13 +55,14 @@
 		replaceState(next, {});
 	}
 
-	async function reload() {
+	async function reload(sort = initSort) {
 		loading = true;
 		try {
 			skillsResp = await AdminService.listDeviceSkills({
 				limit: PAGE_SIZE,
 				offset: pageIndex * PAGE_SIZE,
-				name: nameFilter || undefined
+				name: nameFilter || undefined,
+				...getSortParams(sort, sortFields, defaultSort)
 			});
 		} finally {
 			loading = false;
@@ -70,6 +81,12 @@
 		reload();
 	}
 
+	function handleSort(property: string, order: 'asc' | 'desc') {
+		setSortUrlParams(property, order);
+		pageIndex = 0;
+		reload({ property, order });
+	}
+
 	const duration = PAGE_TRANSITION_DURATION;
 </script>
 
@@ -85,16 +102,16 @@
 	>
 		<Search
 			value={nameFilter}
-			class="dark:bg-surface1 dark:border-surface3 bg-background border border-transparent shadow-sm"
+			class="dark:bg-base-200 dark:border-base-400 bg-base-100 border border-transparent shadow-sm"
 			onChange={updateName}
 			placeholder="Search by skill name..."
 		/>
 
 		{#if total === 0 && !loading}
 			<div class="mx-auto mt-12 flex w-md flex-col items-center gap-4 text-center">
-				<PencilRuler class="text-on-surface1 size-24 opacity-50" />
-				<h4 class="text-on-surface1 text-lg font-semibold">No skills observed yet</h4>
-				<p class="text-on-surface1 text-sm font-light">
+				<PencilRuler class="text-muted-content size-24 opacity-50" />
+				<h4 class="text-muted-content text-lg font-semibold">No skills observed yet</h4>
+				<p class="text-muted-content text-sm font-light">
 					Run <code class="font-mono">obot scan</code> from a managed device with SKILL.md files to populate
 					this view.
 				</p>
@@ -109,16 +126,15 @@
 					{ title: 'Users', property: 'userCount' },
 					{ title: 'Observations', property: 'observationCount' }
 				]}
+				sortable={['name', 'deviceCount', 'userCount', 'observationCount']}
+				{initSort}
+				onSort={handleSort}
 				onClickRow={(d, isCtrlClick) => {
 					openUrl(resolve(`/admin/device-skills/${encodeURIComponent(d.name)}`), isCtrlClick);
 				}}
 			>
 				{#snippet onRenderColumn(property, d: Row)}
-					{#if property === 'name'}
-						<span class="font-medium">{d.name}</span>
-					{:else}
-						{d[property as keyof Row]}
-					{/if}
+					{d[property as keyof Row] ?? '—'}
 				{/snippet}
 			</Table>
 

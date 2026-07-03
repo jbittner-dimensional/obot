@@ -2,16 +2,13 @@ package authz
 
 import (
 	"net/http"
-	"slices"
 
 	"github.com/obot-platform/nah/pkg/router"
-	"github.com/obot-platform/obot/apiclient/types"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
-	"k8s.io/apiserver/pkg/authentication/user"
 )
 
-func (a *Authorizer) checkNanobotAgent(req *http.Request, resources *Resources, u user.Info) (bool, error) {
+func (a *Authorizer) checkNanobotAgent(req *http.Request, resources *Resources, u User) (bool, error) {
 	if resources.NanobotAgentID == "" {
 		return true, nil
 	}
@@ -28,14 +25,13 @@ func (a *Authorizer) checkNanobotAgent(req *http.Request, resources *Resources, 
 	}
 
 	// If the workflow belongs to a project and the user owns that project, authorization is granted.
-	if resources.Authorizated.ProjectV2 != nil && resources.Authorizated.ProjectV2.Spec.UserID == u.GetUID() && agent.Spec.ProjectV2ID == resources.Authorizated.ProjectV2.Name {
+	if resources.Authorizated.Project != nil && resources.Authorizated.Project.Spec.UserID == u.GetUID() && agent.Spec.ProjectID == resources.Authorizated.Project.Name {
 		resources.Authorizated.NanobotAgent = &agent
 		return true, nil
 	}
 
 	// If the user has impersonation + admin privileges, allow access to any agent.
-	groups := u.GetGroups()
-	if slices.Contains(groups, types.GroupUserImpersonation) && slices.Contains(groups, types.GroupAdmin) {
+	if u.CanImpersonate && u.IsAdmin {
 		resources.Authorizated.NanobotAgent = &agent
 		return true, nil
 	}

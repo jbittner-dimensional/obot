@@ -16,7 +16,7 @@ Obot is designed to enable organizations to consume MCP servers in an enterprise
 
 - **MCP Registry**: An index of MCP servers with metadata about how to run them and where to find them.
 
-- **MCP Gateway**: A reverse-proxy that authenticates users, ensures servers are deployed, and forwards requests. See [MCP Gateway](/concepts/mcp-gateway/) for details.
+- **MCP Gateway**: A reverse-proxy that authenticates users, ensures servers are deployed, and forwards requests. See [MCP Gateway](../concepts/mcp-gateway.md) for details.
 
 - **MCP Server Shim**: A protocol-aware sidecar that runs alongside each MCP server, handling authorization, audit logging, webhook filters, and token exchange.
 
@@ -38,13 +38,13 @@ Key security properties:
 ## Data Persistence
 
 - **Database**: Postgres for storing configuration and metadata. In production, this should be hosted independently of the Obot deployment.
-- **Object Storage**: S3-compatible storage for workspace data (PDFs, text files, etc.) - only required if you enable the legacy Obot Chat.
+- **Published Workflow Storage**: Optional S3, GCS, Azure Blob Storage, or S3-compatible storage for published workflows. If unset, Obot stores published workflows on local disk.
 - **Agent State**: Used to store files and other data for Obot Agent. Can be configured to use external volumes for persistence.
 
 ## Encryption
 
-Obot uses cloud KMS systems to encrypt data at rest. See [Encryption Providers](/configuration/encryption-providers/overview/) for configuration options.
+Obot uses cloud KMS systems to encrypt data at rest. See [Encryption Providers](../configuration/encryption-providers/overview.md) for configuration options.
 
 ## LLMs
 
-Obot operates with a bring-your-own-model philosophy. Multiple providers can be configured to meet organizational requirements. See [Model Providers](/configuration/model-providers/) for details.
+Obot operates with a bring-your-own-model philosophy. Multiple providers can be configured to meet organizational requirements. See [Model Providers](../configuration/model-providers.md) for details.

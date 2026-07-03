@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { AdminService } from '$lib/services';
+	import { UserService } from '$lib/services';
 	import { profile } from '$lib/stores';
-	import { HatGlasses } from 'lucide-svelte';
+	import { HatGlasses } from '@lucide/svelte';
 
 	let { agent } = $props();
 
@@ -14,7 +14,7 @@
 	let ownerEmail = $state('');
 	$effect(() => {
 		if (impersonating && agent.userID) {
-			AdminService.getUser(agent.userID)
+			UserService.getUser(agent.userID)
 				.then((owner) => {
 					ownerEmail = owner.email || owner.username || agent.userID;
 				})
@@ -33,7 +33,7 @@
 			<HatGlasses class="inline-block size-5" /> <span class="font-semibold">CAUTION!</span> You are
 			currently impersonating <span class="font-semibold">{ownerEmail}.</span> <br />
 		</p>
-		<a href={resolve('/admin/agents')} class="button text-on-background text-xs font-normal"
+		<a href={resolve('/admin/agents')} class="btn btn-sm text-base-content font-normal"
 			>Stop Impersonating</a
 		>
 	</div>

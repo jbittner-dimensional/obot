@@ -38,18 +38,9 @@ func ConvertMCPServerToRegistry(
 
 	registryName := FormatRegistryServerName(reverseDNS, slug)
 
-	// Create ServerDetail
-	// Use ShortDescription if available, otherwise fall back to Description
-	description := convertedServer.MCPServerManifest.ShortDescription
-	if description == "" {
-		description = convertedServer.MCPServerManifest.Description
-		if description == "" {
-			description = "(no description)"
-		}
-	}
 	serverDetail := obottypes.RegistryServerDetail{
 		Name:        registryName,
-		Description: description,
+		Description: convertedServer.MCPServerManifest.ShortDescription,
 		Title:       displayName,
 		Version:     "latest",
 		Schema:      "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
@@ -82,8 +73,8 @@ func ConvertMCPServerToRegistry(
 	}
 
 	// Determine if server should show connection URL
-	isPersonalServer := convertedServer.UserID == userID && convertedServer.MCPCatalogID == "" && convertedServer.PowerUserWorkspaceID == ""
-	isMultiUserServer := convertedServer.MCPCatalogID != "" || convertedServer.PowerUserWorkspaceID != ""
+	isPersonalServer := convertedServer.UserID == userID && convertedServer.IsSingleUser()
+	isMultiUserServer := !convertedServer.IsSingleUser()
 
 	// For configured servers, add remote with mcp-connect URL
 	// All Obot servers are exposed as streamable-http remotes regardless of underlying runtime
@@ -138,18 +129,9 @@ func ConvertMCPServerCatalogEntryToRegistry(
 	}
 	registryName := FormatRegistryServerName(reverseDNS, entry.Name)
 
-	// Create ServerDetail
-	// Use ShortDescription if available, otherwise fall back to Description
-	description := manifest.ShortDescription
-	if description == "" {
-		description = manifest.Description
-		if description == "" {
-			description = "(no description)"
-		}
-	}
 	serverDetail := obottypes.RegistryServerDetail{
 		Name:        registryName,
-		Description: description,
+		Description: manifest.ShortDescription,
 		Title:       displayName,
 		Version:     "latest",
 		Schema:      "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
@@ -183,29 +165,7 @@ func ConvertMCPServerCatalogEntryToRegistry(
 		}
 	}
 
-	// Check if the catalog entry requires configuration.
-	// Composite servers always require configuration in the UI before they can be used.
-	requiresConfiguration := manifest.Runtime == obottypes.RuntimeComposite
-
-	// Check for required environment variables
-	if !requiresConfiguration {
-		for _, env := range manifest.Env {
-			if env.Required {
-				requiresConfiguration = true
-				break
-			}
-		}
-	}
-
-	// Check for required headers (for remote runtime)
-	if !requiresConfiguration && manifest.Runtime == obottypes.RuntimeRemote && manifest.RemoteConfig != nil {
-		for _, header := range manifest.RemoteConfig.Headers {
-			if header.Required {
-				requiresConfiguration = true
-				break
-			}
-		}
-	}
+	requiresConfiguration := catalogEntryRequiresConfiguration(entry)
 
 	// Create metadata
 	meta := obottypes.RegistryMeta{
@@ -242,6 +202,41 @@ func ConvertMCPServerCatalogEntryToRegistry(
 }
 
 // Helper functions
+
+func catalogEntryRequiresConfiguration(entry v1.MCPServerCatalogEntry) bool {
+	manifest := entry.Spec.Manifest
+
+	// Composite servers always require configuration in the UI before they can be used.
+	if manifest.Runtime == obottypes.RuntimeComposite {
+		return true
+	}
+
+	for _, env := range manifest.Env {
+		// Required env values without a secret binding must be configured
+		if env.Required && env.SecretBinding == nil {
+			return true
+		}
+	}
+
+	if manifest.Runtime == obottypes.RuntimeRemote && manifest.RemoteConfig != nil {
+		if manifest.RemoteConfig.StaticOAuthRequired && !entry.Status.OAuthCredentialConfigured {
+			return true
+		}
+
+		// Without a fixed URL, the user must supply a connection URL.
+		if manifest.RemoteConfig.FixedURL == "" {
+			return true
+		}
+
+		for _, header := range manifest.RemoteConfig.Headers {
+			if header.Required && header.Value == "" && header.SecretBinding == nil {
+				return true
+			}
+		}
+	}
+
+	return false
+}
 
 func guessRepoSource(repoURL string) string {
 	lower := strings.ToLower(repoURL)

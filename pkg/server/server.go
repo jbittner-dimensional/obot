@@ -102,9 +102,10 @@ func Run(ctx context.Context, c services.Config) error {
 
 		log.Infof("Shutting down MCP servers")
 		// Shutdown all MCP servers
-		svcs.MCPLoader.Close()
+		svcs.MCPSessionManager.Close()
 
 		svcs.GatewayClient.Close()
+		svcs.ProviderDispatcher.Close()
 	})
 
 	if err = s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

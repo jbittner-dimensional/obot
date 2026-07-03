@@ -3,11 +3,9 @@ package oauth
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/gptscript-ai/go-gptscript"
 	nmcp "github.com/obot-platform/nanobot/pkg/mcp"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
@@ -17,27 +15,26 @@ import (
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	"golang.org/x/oauth2"
-	"k8s.io/apimachinery/pkg/fields"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type MCPOAuthHandlerFactory struct {
-	baseURL           string
-	mcpSessionManager *mcp.SessionManager
-	client            kclient.Client
-	gptscript         *gptscript.GPTScript
-	stateMgr          *stateManager
-	tokenStore        mcp.GlobalTokenStore
+	baseURL                   string
+	mcpSessionManager         *mcp.SessionManager
+	client                    kclient.Client
+	stateMgr                  *stateManager
+	tokenStore                mcp.GlobalTokenStore
+	secretBindingAllowedLabel string
 }
 
-func NewMCPOAuthHandlerFactory(baseURL string, sessionManager *mcp.SessionManager, client kclient.Client, gptClient *gptscript.GPTScript, gatewayClient *client.Client, globalTokenStore mcp.GlobalTokenStore) *MCPOAuthHandlerFactory {
+func NewMCPOAuthHandlerFactory(baseURL string, sessionManager *mcp.SessionManager, client kclient.Client, gatewayClient *client.Client, globalTokenStore mcp.GlobalTokenStore, secretBindingAllowedLabel string) *MCPOAuthHandlerFactory {
 	return &MCPOAuthHandlerFactory{
-		baseURL:           baseURL,
-		mcpSessionManager: sessionManager,
-		client:            client,
-		gptscript:         gptClient,
-		stateMgr:          newStateManager(gatewayClient),
-		tokenStore:        globalTokenStore,
+		baseURL:                   baseURL,
+		mcpSessionManager:         sessionManager,
+		client:                    client,
+		stateMgr:                  newStateManager(gatewayClient),
+		tokenStore:                globalTokenStore,
+		secretBindingAllowedLabel: secretBindingAllowedLabel,
 	}
 }
 
@@ -69,7 +66,7 @@ func (f *MCPOAuthHandlerFactory) CheckForMCPAuth(req api.Context, mcpServer v1.M
 				continue
 			}
 
-			_, componentConfig, err := handlers.ServerForAction(req, componentServer.Name)
+			_, componentConfig, err := handlers.ServerForAction(req, componentServer.Name, f.secretBindingAllowedLabel)
 			if err != nil {
 				continue
 			}
@@ -100,21 +97,35 @@ func (f *MCPOAuthHandlerFactory) CheckForMCPAuth(req api.Context, mcpServer v1.M
 		return "", nil
 	}
 
+	if err := mcp.ValidateRemoteMCPURL(req.Context(), mcpServerConfig.URL, f.mcpSessionManager.RemoteMCPURLValidationConfig()); err != nil {
+		return "", err
+	}
+
 	// Remote server, check for OAuth directly
-	oauthHandler := f.newMCPOAuthHandler(userID, mcpID, mcpServerConfig.URL, oauthAppAuthRequestID)
+	oauthHandler := f.newMCPOAuthHandler(req.GatewayClient, userID, mcpID, mcpServerConfig.URL, oauthAppAuthRequestID)
 	errChan := make(chan error, 1)
 
 	go func() {
 		defer close(errChan)
+
+		blockingConfig := f.mcpSessionManager.RemoteMCPURLValidationConfig()
+		httpClientOptions := nmcp.HTTPClientOptions{
+			OAuthRedirectURL: system.MCPOAuthCallbackURL(f.baseURL),
+			OAuthClientName:  "Obot MCP Gateway",
+			CallbackHandler:  oauthHandler,
+			ClientCredLookup: oauthHandler,
+			TokenStorage:     f.tokenStore.ForUserAndMCP(oauthHandler.userID, oauthHandler.mcpID),
+			BlockLoopback:    !blockingConfig.AllowLocalhostMCP,
+			BlockPrivateIP:   !blockingConfig.AllowPrivateIPMCP,
+			BlockLinkLocal:   !blockingConfig.AllowLinkLocalMCP,
+		}
+		if strings.HasPrefix(f.baseURL, "https://") {
+			httpClientOptions.OAuthClientIDMetadataDocument = system.OAuthClientIDMetadataURL(f.baseURL)
+		}
+
 		_, err := f.mcpSessionManager.ClientForMCPServerForOAuthCheck(req.Context(), "Obot OAuth Check", mcpServerConfig, nmcp.ClientOption{
-			ClientName: "Obot MCP OAuth",
-			HTTPClientOptions: nmcp.HTTPClientOptions{
-				OAuthRedirectURL: fmt.Sprintf("%s/oauth/mcp/callback", f.baseURL),
-				OAuthClientName:  "Obot MCP Gateway",
-				CallbackHandler:  oauthHandler,
-				ClientCredLookup: oauthHandler,
-				TokenStorage:     f.tokenStore.ForUserAndMCP(oauthHandler.userID, oauthHandler.mcpID),
-			},
+			ClientName:        "Obot MCP OAuth",
+			HTTPClientOptions: httpClientOptions,
 		})
 		if err != nil {
 			errChan <- fmt.Errorf("failed to get client for server %s: %v", mcpServer.Name, err)
@@ -138,7 +149,7 @@ func (f *MCPOAuthHandlerFactory) CheckForMCPAuth(req api.Context, mcpServer v1.M
 
 type mcpOAuthHandler struct {
 	client             kclient.Client
-	gptscript          *gptscript.GPTScript
+	gatewayClient      *client.Client
 	stateMgr           *stateManager
 	mcpID              string
 	mcpURL             string
@@ -147,10 +158,10 @@ type mcpOAuthHandler struct {
 	urlChan            chan string
 }
 
-func (f *MCPOAuthHandlerFactory) newMCPOAuthHandler(userID, mcpID, mcpURL, oauthAuthRequestID string) *mcpOAuthHandler {
+func (f *MCPOAuthHandlerFactory) newMCPOAuthHandler(gatewayClient *client.Client, userID, mcpID, mcpURL, oauthAuthRequestID string) *mcpOAuthHandler {
 	return &mcpOAuthHandler{
 		client:             f.client,
-		gptscript:          f.gptscript,
+		gatewayClient:      gatewayClient,
 		stateMgr:           f.stateMgr,
 		userID:             userID,
 		mcpID:              mcpID,
@@ -186,58 +197,24 @@ func (m *mcpOAuthHandler) NewState(ctx context.Context, conf *oauth2.Config, ver
 	return state, ch, m.stateMgr.store(ctx, m.userID, m.mcpID, m.mcpURL, m.oauthAuthRequestID, state, verifier, conf)
 }
 
-func (m *mcpOAuthHandler) Lookup(ctx context.Context, authServerURL string) (string, string, error) {
-	// First, try to look up credentials associated with the MCP server's catalog entry
+func (m *mcpOAuthHandler) Lookup(ctx context.Context, _ string) (string, string, error) {
 	if m.mcpID != "" {
 		var server v1.MCPServer
 		if err := m.client.Get(ctx, kclient.ObjectKey{Namespace: system.DefaultNamespace, Name: m.mcpID}, &server); err == nil {
 			// If the server was created from a catalog entry, look up OAuth credentials by catalog entry name
 			if server.Spec.MCPServerCatalogEntryName != "" {
 				credName := system.MCPOAuthCredentialName(server.Spec.MCPServerCatalogEntryName)
-				cred, err := m.gptscript.RevealCredential(ctx, []string{credName}, "oauth")
+				cred, err := m.gatewayClient.RevealCredential(ctx, []string{credName}, "oauth")
 				if err == nil {
-					clientID := cred.Env["CLIENT_ID"]
-					clientSecret := cred.Env["CLIENT_SECRET"]
+					clientID := cred.Secrets["CLIENT_ID"]
+					clientSecret := cred.Secrets["CLIENT_SECRET"]
 					if clientID != "" && clientSecret != "" {
 						return clientID, clientSecret, nil
 					}
 				}
 			}
 		}
-		// If not found, continue to OAuthApp fallback
 	}
 
-	// Fallback: Look up OAuthApp by authorization server URL (backwards compatibility)
-	var oauthApps v1.OAuthAppList
-	if err := m.client.List(ctx, &oauthApps, &kclient.ListOptions{
-		FieldSelector: fields.SelectorFromSet(map[string]string{
-			"spec.manifest.authorizationServerURL": authServerURL,
-		}),
-		Namespace: system.DefaultNamespace,
-	}); err != nil {
-		return "", "", err
-	}
-
-	if len(oauthApps.Items) != 1 {
-		return "", "", fmt.Errorf("expected exactly one oauth app for authorization server %s, found %d", authServerURL, len(oauthApps.Items))
-	}
-
-	app := oauthApps.Items[0]
-
-	var clientSecret string
-	cred, err := m.gptscript.RevealCredential(ctx, []string{app.Name}, app.Spec.Manifest.Alias)
-	if err != nil {
-		var errNotFound gptscript.ErrNotFound
-		if errors.As(err, &errNotFound) {
-			if app.Spec.Manifest.ClientSecret != "" {
-				clientSecret = app.Spec.Manifest.ClientSecret
-			}
-		} else {
-			return "", "", err
-		}
-	} else {
-		clientSecret = cred.Env["CLIENT_SECRET"]
-	}
-
-	return app.Spec.Manifest.ClientID, clientSecret, nil
+	return "", "", fmt.Errorf("no credentials found for MCP server %s", m.mcpID)
 }

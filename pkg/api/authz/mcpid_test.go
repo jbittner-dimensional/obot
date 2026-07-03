@@ -21,7 +21,7 @@ func TestCheckMCPIDAllowsAnonymousMCPConnect(t *testing.T) {
 	authorizer := &Authorizer{}
 	req := httptest.NewRequest("GET", "/mcp-connect/ms1test", nil)
 
-	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "ms1test"}, &user.DefaultInfo{Name: "anonymous"})
+	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "ms1test"}, newUser(&user.DefaultInfo{Name: "anonymous"}))
 	if err != nil {
 		t.Fatalf("checkMCPID() error = %v", err)
 	}
@@ -35,7 +35,7 @@ func TestCheckMCPIDDoesNotBypassNonMCPConnectForAnonymous(t *testing.T) {
 	authorizer := &Authorizer{cache: storage, uncached: storage}
 	req := httptest.NewRequest("GET", "/oauth/authorize/ms1test", nil)
 
-	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "ms1test"}, &user.DefaultInfo{Name: "anonymous"})
+	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "ms1test"}, newUser(&user.DefaultInfo{Name: "anonymous"}))
 	if err == nil {
 		t.Fatal("checkMCPID() error = nil, want error")
 	}
@@ -57,10 +57,10 @@ func TestCheckMCPIDChecksMCPServerInstanceOwner(t *testing.T) {
 	authorizer := &Authorizer{cache: storage, uncached: storage}
 	req := httptest.NewRequest("GET", "/mcp-connect/msi1test", nil)
 
-	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "msi1test"}, &user.DefaultInfo{
+	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "msi1test"}, newUser(&user.DefaultInfo{
 		Name: "user",
 		UID:  "user-uid",
-	})
+	}))
 	if err != nil {
 		t.Fatalf("checkMCPID() error = %v", err)
 	}
@@ -108,10 +108,10 @@ func TestCheckMCPIDChecksSystemMCPServerEnabled(t *testing.T) {
 			authorizer := &Authorizer{cache: storage, uncached: storage}
 			req := httptest.NewRequest(http.MethodGet, "/mcp-connect/sms1test", nil)
 
-			ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "sms1test"}, &user.DefaultInfo{
+			ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "sms1test"}, newUser(&user.DefaultInfo{
 				Name: "user",
 				UID:  "user-uid",
-			})
+			}))
 			if err != nil {
 				t.Fatalf("checkMCPID() error = %v", err)
 			}
@@ -148,7 +148,7 @@ func TestCheckMCPIDChecksMCPServerCatalogAccess(t *testing.T) {
 	})
 	req := httptest.NewRequest(http.MethodGet, "/mcp-connect/ms1catalog", nil)
 
-	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "ms1catalog"}, &user.DefaultInfo{Name: "user", UID: "user-uid"})
+	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "ms1catalog"}, newUser(&user.DefaultInfo{Name: "user", UID: "user-uid"}))
 	if err != nil {
 		t.Fatalf("checkMCPID() error = %v", err)
 	}
@@ -156,7 +156,7 @@ func TestCheckMCPIDChecksMCPServerCatalogAccess(t *testing.T) {
 		t.Fatal("checkMCPID() = false, want true")
 	}
 
-	ok, err = authorizer.checkMCPID(req, &Resources{MCPID: "ms1catalog"}, &user.DefaultInfo{Name: "other", UID: "other-uid"})
+	ok, err = authorizer.checkMCPID(req, &Resources{MCPID: "ms1catalog"}, newUser(&user.DefaultInfo{Name: "other", UID: "other-uid"}))
 	if err != nil {
 		t.Fatalf("checkMCPID() error = %v", err)
 	}
@@ -190,7 +190,7 @@ func TestCheckMCPIDChecksCatalogEntryAccess(t *testing.T) {
 	})
 	req := httptest.NewRequest(http.MethodGet, "/mcp-connect/entry-test", nil)
 
-	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "entry-test"}, &user.DefaultInfo{Name: "user", UID: "user-uid"})
+	ok, err := authorizer.checkMCPID(req, &Resources{MCPID: "entry-test"}, newUser(&user.DefaultInfo{Name: "user", UID: "user-uid"}))
 	if err != nil {
 		t.Fatalf("checkMCPID() error = %v", err)
 	}
@@ -198,7 +198,7 @@ func TestCheckMCPIDChecksCatalogEntryAccess(t *testing.T) {
 		t.Fatal("checkMCPID() = false, want true")
 	}
 
-	ok, err = authorizer.checkMCPID(req, &Resources{MCPID: "entry-test"}, &user.DefaultInfo{Name: "other", UID: "other-uid"})
+	ok, err = authorizer.checkMCPID(req, &Resources{MCPID: "entry-test"}, newUser(&user.DefaultInfo{Name: "other", UID: "other-uid"}))
 	if err != nil {
 		t.Fatalf("checkMCPID() error = %v", err)
 	}
@@ -270,7 +270,7 @@ func TestCheckMCPIDChecksWorkspaceAccess(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/mcp-connect/"+tt.mcpID, nil)
 
-			ok, err := authorizer.checkMCPID(req, &Resources{MCPID: tt.mcpID}, &user.DefaultInfo{Name: "user", UID: tt.userID})
+			ok, err := authorizer.checkMCPID(req, &Resources{MCPID: tt.mcpID}, newUser(&user.DefaultInfo{Name: "user", UID: tt.userID}))
 			if err != nil {
 				t.Fatalf("checkMCPID() error = %v", err)
 			}
@@ -320,7 +320,7 @@ func TestMCPConnectSubtreeAuthorization(t *testing.T) {
 			},
 		},
 	).Build()
-	authorizer := NewAuthorizer(storage, storage, false, nil, false)
+	authorizer := NewAuthorizer(nil, storage, storage, false, nil, nil, false)
 
 	tests := []struct {
 		name    string
@@ -330,68 +330,68 @@ func TestMCPConnectSubtreeAuthorization(t *testing.T) {
 		allowed bool
 	}{
 		{
-			name:   "basic user can access exact connect path",
+			name:   "MCP-scoped user can access exact connect path",
 			method: http.MethodGet,
 			path:   "/mcp-connect/msi1test",
 			user: &user.DefaultInfo{
 				Name:   "user",
 				UID:    "user-uid",
-				Groups: []string{types.GroupBasic, types.GroupAuthenticated},
+				Groups: []string{types.GroupMCP, types.GroupAuthenticated},
 			},
 			allowed: true,
 		},
 		{
-			name:   "basic user can access exact server connect path",
+			name:   "MCP-scoped user can access exact server connect path",
 			method: http.MethodGet,
 			path:   "/mcp-connect/ms1test",
 			user: &user.DefaultInfo{
 				Name:   "user",
 				UID:    "user-uid",
-				Groups: []string{types.GroupBasic, types.GroupAuthenticated},
+				Groups: []string{types.GroupMCP, types.GroupAuthenticated},
 			},
 			allowed: true,
 		},
 		{
-			name:   "basic user can access trailing slash",
+			name:   "MCP-scoped user can access trailing slash",
 			method: http.MethodPost,
 			path:   "/mcp-connect/msi1test/",
 			user: &user.DefaultInfo{
 				Name:   "user",
 				UID:    "user-uid",
-				Groups: []string{types.GroupBasic, types.GroupAuthenticated},
+				Groups: []string{types.GroupMCP, types.GroupAuthenticated},
 			},
 			allowed: true,
 		},
 		{
-			name:   "basic user can access server trailing slash",
+			name:   "MCP-scoped user can access server trailing slash",
 			method: http.MethodPost,
 			path:   "/mcp-connect/ms1test/",
 			user: &user.DefaultInfo{
 				Name:   "user",
 				UID:    "user-uid",
-				Groups: []string{types.GroupBasic, types.GroupAuthenticated},
+				Groups: []string{types.GroupMCP, types.GroupAuthenticated},
 			},
 			allowed: true,
 		},
 		{
-			name:   "basic user can access subpath",
+			name:   "MCP-scoped user can access subpath",
 			method: http.MethodDelete,
 			path:   "/mcp-connect/msi1test/messages/123",
 			user: &user.DefaultInfo{
 				Name:   "user",
 				UID:    "user-uid",
-				Groups: []string{types.GroupBasic, types.GroupAuthenticated},
+				Groups: []string{types.GroupMCP, types.GroupAuthenticated},
 			},
 			allowed: true,
 		},
 		{
-			name:   "basic user can access server subpath",
+			name:   "MCP-scoped user can access server subpath",
 			method: http.MethodDelete,
 			path:   "/mcp-connect/ms1test/messages/123",
 			user: &user.DefaultInfo{
 				Name:   "user",
 				UID:    "user-uid",
-				Groups: []string{types.GroupBasic, types.GroupAuthenticated},
+				Groups: []string{types.GroupMCP, types.GroupAuthenticated},
 			},
 			allowed: true,
 		},
@@ -402,7 +402,7 @@ func TestMCPConnectSubtreeAuthorization(t *testing.T) {
 			user: &user.DefaultInfo{
 				Name:   "key-user",
 				UID:    "key-user-uid",
-				Groups: []string{types.GroupAPIKey},
+				Groups: []string{types.GroupMCP},
 			},
 			allowed: false,
 		},
@@ -413,7 +413,7 @@ func TestMCPConnectSubtreeAuthorization(t *testing.T) {
 			user: &user.DefaultInfo{
 				Name:   "key-user",
 				UID:    "key-user-uid",
-				Groups: []string{types.GroupAPIKey},
+				Groups: []string{types.GroupMCP},
 			},
 			allowed: false,
 		},
@@ -424,7 +424,7 @@ func TestMCPConnectSubtreeAuthorization(t *testing.T) {
 			user: &user.DefaultInfo{
 				Name:   "key-user",
 				UID:    "key-user-uid",
-				Groups: []string{types.GroupAPIKey},
+				Groups: []string{types.GroupMCP},
 			},
 			allowed: true,
 		},
@@ -435,7 +435,7 @@ func TestMCPConnectSubtreeAuthorization(t *testing.T) {
 			user: &user.DefaultInfo{
 				Name:   "key-user",
 				UID:    "key-user-uid",
-				Groups: []string{types.GroupAPIKey},
+				Groups: []string{types.GroupMCP},
 			},
 			allowed: true,
 		},

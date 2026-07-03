@@ -1,31 +1,42 @@
 <script lang="ts">
-	import { AdminService, ChatService, type MCPCatalogServer } from '$lib/services';
+	import { HttpError } from '$lib/errors';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
+		AdminService,
+		UserService,
+		type MCPCatalogServer,
+		type LaunchServerType,
 		type MCPCatalogEntry,
+		type MCPResourceRequirements,
+		type MCPAllowedSecretBindingTarget,
 		type RuntimeFormData,
 		type MCPCatalogEntryServerManifest,
+		type Runtime,
 		Group
-	} from '$lib/services/admin/types';
+	} from '$lib/services';
 	import {
 		convertCategoriesToMetadata,
 		convertServerRuntimeFormDataToManifest,
 		hasSecretBinding,
+		isKubernetesRuntimeBackend,
 		sanitizeEgressDomains,
+		sanitizeResourceRuntimeConfig,
 		validateRuntimeForm
-	} from '$lib/services/chat/mcp';
-	import type { LaunchServerType, Runtime } from '$lib/services/chat/types';
-	import { profile, version } from '$lib/stores';
+	} from '$lib/services/user/mcp';
+	import { errors, profile, version } from '$lib/stores';
 	import MarkdownInput from '../MarkdownInput.svelte';
+	import Select from '../Select.svelte';
 	import CompositeRuntimeForm from '../mcp/CompositeRuntimeForm.svelte';
 	import ContainerizedRuntimeForm from '../mcp/ContainerizedRuntimeForm.svelte';
 	import CustomConfigurationForm from '../mcp/CustomConfigurationForm.svelte';
 	import MultiUserHeadersForm from '../mcp/MultiUserHeadersForm.svelte';
 	import NpxRuntimeForm from '../mcp/NpxRuntimeForm.svelte';
 	import RemoteRuntimeForm from '../mcp/RemoteRuntimeForm.svelte';
+	import ResourceRuntimeForm from '../mcp/ResourceRuntimeForm.svelte';
 	import RuntimeSelector from '../mcp/RuntimeSelector.svelte';
 	import UvxRuntimeForm from '../mcp/UvxRuntimeForm.svelte';
 	import SelectMcpAccessControlRules from './SelectMcpAccessControlRules.svelte';
-	import { Info, LoaderCircle } from 'lucide-svelte';
+	import { Info } from '@lucide/svelte';
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -36,11 +47,7 @@
 		type?: LaunchServerType;
 		readonly?: boolean;
 		onCancel?: () => void;
-		onSubmit?: (
-			data: MCPCatalogEntry | MCPCatalogServer,
-			type: LaunchServerType,
-			message?: string
-		) => void;
+		onSubmit?: (data: MCPCatalogEntry | MCPCatalogServer, message?: string) => void;
 		hideTitle?: boolean;
 		readonlyMessage?: Snippet;
 		onConfigureOAuth?: () => void;
@@ -57,7 +64,7 @@
 				? 'composite'
 				: catalogEntry.manifest.runtime === 'remote'
 					? 'remote'
-					: 'single';
+					: 'hosted';
 		}
 	}
 
@@ -66,7 +73,7 @@
 		entity = 'catalog',
 		entry,
 		readonly,
-		type: newType = 'single',
+		type: newType = 'hosted',
 		onCancel,
 		onSubmit,
 		readonlyMessage,
@@ -79,13 +86,29 @@
 	let showRequired = $state<Record<string, boolean>>({});
 	let loading = $state(false);
 	let compositeHasToolNameErrors = $state(false);
+	let mcpResourceDefaults = $state<MCPResourceRequirements>();
+	let secretBindingTargets = $state<MCPAllowedSecretBindingTarget[]>();
 
 	let formData = $state<RuntimeFormData>(untrack(() => convertToFormData(entry)));
 
 	const isAtLeastPowerUserPlus = $derived(profile.current?.groups.includes(Group.POWERUSER_PLUS));
 	const showEgressDomains = $derived(!!version.current.mcpNetworkPolicyEnabled);
 	const secretBoundHeaders = $derived(
-		(formData.remoteConfig?.headers ?? []).filter((h) => hasSecretBinding(h))
+		(type === 'multi'
+			? (formData.remoteServerConfig?.headers ?? [])
+			: (formData.remoteConfig?.headers ?? [])
+		).filter((h) => hasSecretBinding(h))
+	);
+	const secretBindingsSupported = $derived(isKubernetesRuntimeBackend(version.current.engine));
+	const canEditSecretBindings = $derived(
+		secretBindingsSupported &&
+			entity === 'catalog' &&
+			profile.current?.isAdmin?.() &&
+			!readonly &&
+			(type === 'multi' || (type === 'hosted' && formData.serverUserType === 'multiUser'))
+	);
+	const editableSecretBindingTargets = $derived(
+		canEditSecretBindings ? secretBindingTargets : undefined
 	);
 	const defaultDenyAllEgress = $derived(!!version.current.mcpDefaultDenyAllEgress);
 
@@ -97,11 +120,19 @@
 		return { package: '', command: '', args: [], egressDomains: [], denyAllEgress: undefined };
 	}
 
+	function defaultResourceRuntimeConfig() {
+		return {
+			requests: { cpu: '', memory: '' },
+			limits: { cpu: '', memory: '' }
+		};
+	}
+
 	function defaultContainerizedConfig() {
 		return {
 			image: '',
 			port: 0,
 			path: '',
+			healthzPath: '',
 			command: '',
 			args: [],
 			egressDomains: [],
@@ -121,16 +152,26 @@
 		return config ? { ...defaultContainerizedConfig(), ...config } : defaultContainerizedConfig();
 	}
 
+	function normalizeResourceRuntimeConfig(config?: RuntimeFormData['resources']) {
+		return config
+			? { ...defaultResourceRuntimeConfig(), ...config }
+			: defaultResourceRuntimeConfig();
+	}
+
 	function convertToFormData(item?: MCPCatalogEntry | MCPCatalogServer): RuntimeFormData {
 		if (!item) {
 			// Default initialization for new servers
+			const isHostedType = type === 'hosted';
 			return {
 				categories: [''],
 				name: '',
 				description: '',
 				env: [],
 				icon: '',
+				serverUserType: isHostedType ? 'multiUser' : 'singleUser',
 				runtime: 'npx' as Runtime,
+				resources:
+					type !== 'remote' && type !== 'composite' ? defaultResourceRuntimeConfig() : undefined,
 				npxConfig: defaultNpxConfig(),
 				uvxConfig: undefined,
 				containerizedConfig: undefined,
@@ -138,7 +179,7 @@
 				remoteServerConfig: undefined,
 				compositeConfig: undefined,
 				compositeServerConfig: undefined,
-				multiUserConfig: type === 'multi' ? { userDefinedHeaders: [] } : undefined
+				multiUserConfig: isHostedType ? { userDefinedHeaders: [] } : undefined
 			};
 		}
 
@@ -152,8 +193,10 @@
 				icon: manifest.icon ?? '',
 				name: manifest.name ?? '',
 				description: manifest.description ?? '',
+				serverUserType: 'multiUser',
 				env: manifest.env?.map((env) => ({ ...env, value: '' })) ?? [],
 				runtime: manifest.runtime,
+				resources: normalizeResourceRuntimeConfig(manifest.resources),
 				npxConfig: undefined,
 				uvxConfig: undefined,
 				containerizedConfig: undefined,
@@ -190,7 +233,7 @@
 
 			return formData;
 		} else {
-			// Handle MCPCatalogEntry (single-user servers)
+			// Handle MCPCatalogEntry (catalog entries)
 			const entry = item as MCPCatalogEntry;
 			const manifest = entry.manifest;
 
@@ -198,14 +241,23 @@
 				categories: manifest.metadata?.categories?.split(',').filter((c) => c.trim()) ?? [''],
 				name: manifest.name ?? '',
 				icon: manifest.icon ?? '',
-				env: manifest.env?.map((env) => ({ ...env, value: '' })) ?? [],
+				env: manifest.env?.map((env) => ({ ...env, value: env.value ?? '' })) ?? [],
 				description: manifest.description ?? '',
+				serverUserType: manifest.serverUserType,
 				runtime: manifest.runtime,
+				resources:
+					manifest.runtime !== 'composite'
+						? normalizeResourceRuntimeConfig(manifest.resources)
+						: undefined,
 				npxConfig: undefined,
 				uvxConfig: undefined,
 				containerizedConfig: undefined,
 				remoteConfig: undefined,
-				remoteServerConfig: undefined
+				remoteServerConfig: undefined,
+				multiUserConfig:
+					manifest.serverUserType === 'multiUser'
+						? (manifest.multiUserConfig ?? { userDefinedHeaders: [] })
+						: undefined
 			};
 
 			// Initialize the appropriate runtime config based on the runtime type
@@ -238,7 +290,7 @@
 		try {
 			const revealFn =
 				entity === 'workspace'
-					? ChatService.revealWorkspaceMCPCatalogServer
+					? UserService.revealWorkspaceMCPCatalogServer
 					: AdminService.revealMcpCatalogServer;
 			const response = await revealFn(id, entryId);
 
@@ -268,7 +320,7 @@
 				}
 			}
 		} catch (error) {
-			if (error instanceof Error && error.message.includes('404')) {
+			if (error instanceof HttpError && error.statusCode === 404) {
 				// ignore, 404 means no credentials were set
 				return;
 			}
@@ -288,6 +340,12 @@
 		formData.remoteConfig = undefined;
 		formData.remoteServerConfig = undefined;
 
+		if (newRuntime === 'remote' || newRuntime === 'composite') {
+			formData.resources = undefined;
+		} else if (!formData.resources) {
+			formData.resources = defaultResourceRuntimeConfig();
+		}
+
 		// Initialize the appropriate config based on the new runtime
 		switch (newRuntime) {
 			case 'npx':
@@ -300,8 +358,11 @@
 				formData.containerizedConfig = defaultContainerizedConfig();
 				break;
 			case 'remote':
-				// For remote servers (catalog entries), use remoteConfig
-				formData.remoteConfig = { fixedURL: '', headers: [] };
+				if (type === 'multi') {
+					formData.remoteServerConfig = { url: '', headers: [] };
+				} else {
+					formData.remoteConfig = { fixedURL: '', headers: [] };
+				}
 				break;
 			case 'composite':
 				formData.compositeConfig = { componentServers: [] };
@@ -309,9 +370,40 @@
 		}
 	}
 
+	function loadSecretBindingTargets() {
+		AdminService.listMCPSecretBindingTargets({ dontLogErrors: true })
+			.then((targets) => {
+				secretBindingTargets = targets;
+			})
+			.catch((err) => {
+				secretBindingTargets = [];
+				errors.append(`Failed to load Kubernetes Secrets for binding: ${err}`);
+			});
+	}
+
+	function stripSecretBindingSource<T extends object>(field: T) {
+		const rest = { ...field } as T & {
+			secretBindingSource?: string;
+		};
+		delete rest.secretBindingSource;
+		return rest;
+	}
+
 	onMount(() => {
 		if ((type === 'multi' || type === 'remote') && entry && id) {
 			revealCatalogServer(id, entry.id, entity);
+		}
+		if (version.current.engine === 'kubernetes') {
+			UserService.getK8sResourceDefaults()
+				.then((defaults) => {
+					mcpResourceDefaults = defaults;
+				})
+				.catch((err) => {
+					console.error('Failed to load Kubernetes resource defaults:', err);
+				});
+		}
+		if (canEditSecretBindings) {
+			loadSecretBindingTargets();
 		}
 	});
 
@@ -325,13 +417,22 @@
 				? { startupTimeoutSeconds }
 				: {};
 
+		const resources =
+			baseData.runtime !== 'remote' && baseData.runtime !== 'composite'
+				? sanitizeResourceRuntimeConfig(baseData.resources)
+				: undefined;
+
 		// Build base manifest structure
 		const manifest: MCPCatalogEntryServerManifest = {
 			name: baseData.name,
 			description: baseData.description,
 			icon: baseData.icon,
-			env: baseData.env,
+			env: baseData.env?.map(stripSecretBindingSource),
 			runtime: baseData.runtime,
+			serverUserType: baseData.serverUserType,
+			multiUserConfig:
+				baseData.serverUserType === 'multiUser' ? baseData.multiUserConfig : undefined,
+			...(resources ? { resources } : {}),
 			...convertCategoriesToMetadata(categories)
 		};
 
@@ -366,6 +467,7 @@
 						image: baseData.containerizedConfig.image,
 						port: baseData.containerizedConfig.port,
 						path: baseData.containerizedConfig.path,
+						healthzPath: baseData.containerizedConfig.healthzPath?.trim() || undefined,
 						command: baseData.containerizedConfig.command || undefined,
 						args: baseData.containerizedConfig.args?.filter((arg) => arg.trim()) || [],
 						egressDomains: sanitizeEgressDomains(baseData.containerizedConfig.egressDomains),
@@ -380,7 +482,7 @@
 						fixedURL: baseData.remoteConfig.fixedURL?.trim() || undefined,
 						hostname: baseData.remoteConfig.hostname?.trim() || undefined,
 						urlTemplate: baseData.remoteConfig.urlTemplate?.trim() || undefined,
-						headers: baseData.remoteConfig.headers || [],
+						headers: baseData.remoteConfig.headers?.map(stripSecretBindingSource) || [],
 						staticOAuthRequired: baseData.remoteConfig.staticOAuthRequired
 					};
 				}
@@ -424,13 +526,13 @@
 		if (entry) {
 			const updateEntryFn =
 				entity === 'workspace'
-					? ChatService.updateWorkspaceMCPCatalogEntry
+					? UserService.updateWorkspaceMCPCatalogEntry
 					: AdminService.updateMCPCatalogEntry;
 			response = await updateEntryFn(id, entry.id, manifest);
 		} else {
 			const createEntryFn =
 				entity === 'workspace'
-					? ChatService.createWorkspaceMCPCatalogEntry
+					? UserService.createWorkspaceMCPCatalogEntry
 					: AdminService.createMCPCatalogEntry;
 			response = await createEntryFn(id, manifest);
 		}
@@ -446,7 +548,7 @@
 		if (entry) {
 			const updateServerFn =
 				entity === 'workspace'
-					? ChatService.updateWorkspaceMCPCatalogServer
+					? UserService.updateWorkspaceMCPCatalogServer
 					: AdminService.updateMCPCatalogServer;
 			response = await updateServerFn(
 				id,
@@ -456,7 +558,7 @@
 		} else {
 			const createServerFn =
 				entity === 'workspace'
-					? ChatService.createWorkspaceMCPCatalogServer
+					? UserService.createWorkspaceMCPCatalogServer
 					: AdminService.createMCPCatalogServer;
 			response = await createServerFn(id, omitSecretValuesFromServerManifest(serverManifest));
 		}
@@ -490,7 +592,7 @@
 		if (Object.keys(configValues).length > 0) {
 			const configureFn =
 				entity === 'workspace'
-					? ChatService.configureWorkspaceMCPCatalogServer
+					? UserService.configureWorkspaceMCPCatalogServer
 					: AdminService.configureMCPCatalogServer;
 			await configureFn(id, response.id, configValues);
 		}
@@ -511,7 +613,7 @@
 		loading = true;
 		try {
 			const handleFns = {
-				single: handleEntrySubmit,
+				hosted: handleEntrySubmit,
 				multi: handleServerSubmit,
 				remote: handleEntrySubmit,
 				composite: handleEntrySubmit
@@ -522,13 +624,13 @@
 			// Check if OAuth config is needed - redirect to detail page first, then show modal there
 			if (!entry && type === 'remote' && formData.remoteConfig?.staticOAuthRequired) {
 				loading = false;
-				onSubmit?.(entryResponse, type, 'requires-oauth-config');
+				onSubmit?.(entryResponse, 'requires-oauth-config');
 				return;
 			}
 
 			const existingRules = isAtLeastPowerUserPlus
 				? entity === 'workspace'
-					? await ChatService.listWorkspaceAccessControlRules(id)
+					? await UserService.listWorkspaceAccessControlRules(id)
 					: await AdminService.listAccessControlRules()
 				: [];
 			const hasEverythingEveryoneRule = existingRules.some(
@@ -541,7 +643,7 @@
 			} else {
 				loading = false;
 				formData = convertToFormData(entryResponse);
-				onSubmit?.(entryResponse, type, 'MCP server updated successfully!');
+				onSubmit?.(entryResponse, 'Catalog entry updated successfully!');
 			}
 		} catch (error) {
 			loading = false;
@@ -555,7 +657,7 @@
 </script>
 
 <div
-	class="dark:bg-surface1 dark:border-surface3 bg-background flex flex-col gap-8 rounded-lg border border-transparent p-4 shadow-sm"
+	class="dark:bg-base-200 dark:border-base-400 bg-base-100 flex flex-col gap-8 rounded-lg border border-transparent p-4 shadow-sm"
 >
 	<div class="flex flex-col gap-8">
 		{#if readonly && readonlyMessage}
@@ -578,7 +680,7 @@
 				type="text"
 				id="name"
 				bind:value={formData.name}
-				class={twMerge('text-input-filled dark:bg-background', showRequired.name && 'error')}
+				class={twMerge('text-input-filled dark:bg-base-100', showRequired.name && 'error')}
 				disabled={readonly}
 				oninput={() => {
 					updateRequired('name');
@@ -588,13 +690,13 @@
 
 		<div class="flex flex-col gap-1">
 			<label for="name" class="text-sm font-light capitalize"
-				>Description <span class="text-on-surface1 text-xs">(Markdown syntax supported)</span
+				>Description <span class="text-muted-content text-xs">(Markdown syntax supported)</span
 				></label
 			>
 			<MarkdownInput
 				bind:value={formData.description}
 				disabled={readonly}
-				placeholder="Provide details about the MCP server."
+				placeholder="Provide details about the MCP catalog entry."
 			/>
 		</div>
 
@@ -604,12 +706,66 @@
 				type="text"
 				id="icon"
 				bind:value={formData.icon}
-				class="text-input-filled dark:bg-background"
+				class="text-input-filled dark:bg-base-100"
 				disabled={readonly}
 			/>
 		</div>
 	</div>
 </div>
+
+{#if type === 'hosted'}
+	<div class="paper p-4">
+		<h4 class="text-sm font-semibold">Server Tenancy</h4>
+
+		<div class="notification-info">
+			<div class="flex items-center gap-2">
+				<Info class="size-4" />
+				<div>
+					<p class="text-xs font-light">
+						Once the server tenancy has been set, it cannot be changed. In order to change the
+						configuration, you must delete the server and create a new one.
+					</p>
+				</div>
+			</div>
+		</div>
+
+		<div class="flex items-center gap-4">
+			<label for="server-configuration-selector" class="text-sm font-light">Type</label>
+			<div class="w-full">
+				<Select
+					id="server-configuration-selector"
+					class="bg-base-200 dark:bg-base-100 dark:border-base-400 flex-1 border border-transparent shadow-none"
+					options={[
+						{ id: 'multiUser', label: 'Multi-tenant' },
+						{ id: 'singleUser', label: 'Single-tenant' }
+					]}
+					selected={formData.serverUserType}
+					onSelect={(option) => {
+						formData.serverUserType = option.id as 'singleUser' | 'multiUser';
+						formData.multiUserConfig =
+							option.id === 'multiUser' ? { userDefinedHeaders: [] } : undefined;
+						if (
+							secretBindingsSupported &&
+							entity === 'catalog' &&
+							profile.current?.isAdmin?.() &&
+							option.id === 'multiUser' &&
+							secretBindingTargets === undefined
+						) {
+							loadSecretBindingTargets();
+						}
+					}}
+					disabled={readonly || !!entry?.id}
+				/>
+			</div>
+		</div>
+
+		<p class="text-muted-content text-xs">
+			Set tenancy to <i>Single-tenant</i> if each user should connect to their own private instance
+			of the server. <br />
+			<i>Multi-tenancy</i> has all users connect to the same server instance.
+		</p>
+	</div>
+{/if}
 
 <!-- Runtime Selection -->
 <RuntimeSelector
@@ -650,6 +806,28 @@
 		{showRequired}
 		onFieldChange={updateRequired}
 	/>
+{:else if formData.runtime === 'remote' && type === 'multi' && formData.remoteServerConfig}
+	<RemoteRuntimeForm
+		bind:config={formData.remoteServerConfig}
+		variant="server"
+		{readonly}
+		{showRequired}
+		onFieldChange={updateRequired}
+		isNewEntry={!entry}
+		{onConfigureOAuth}
+		secretBindingTargets={editableSecretBindingTargets}
+	>
+		{#snippet afterHeaders()}
+			{#if secretBoundHeaders.length > 0}
+				<CustomConfigurationForm
+					bind:config={formData.env}
+					{readonly}
+					serverUserType={formData.serverUserType}
+					{secretBoundHeaders}
+				/>
+			{/if}
+		{/snippet}
+	</RemoteRuntimeForm>
 {:else if formData.runtime === 'remote' && formData.remoteConfig}
 	<RemoteRuntimeForm
 		bind:config={formData.remoteConfig}
@@ -664,7 +842,7 @@
 				<CustomConfigurationForm
 					bind:config={formData.env}
 					{readonly}
-					{type}
+					serverUserType={formData.serverUserType}
 					{secretBoundHeaders}
 				/>
 			{/if}
@@ -679,25 +857,42 @@
 		id={entry?.id}
 	/>
 {/if}
-<!-- Environment Variables Section -->
-{#if !['remote', 'composite'].includes(formData.runtime)}
-	<CustomConfigurationForm bind:config={formData.env} {readonly} {type} {secretBoundHeaders} />
+
+{#if version.current.engine === 'kubernetes' && !['remote', 'composite'].includes(formData.runtime) && formData.resources}
+	<ResourceRuntimeForm
+		bind:config={formData.resources}
+		{readonly}
+		defaultResources={mcpResourceDefaults}
+	/>
 {/if}
 
-{#if type === 'multi' && formData.multiUserConfig}
+<!-- Environment Variables Section -->
+{#if !['remote', 'composite'].includes(formData.runtime)}
+	<CustomConfigurationForm
+		bind:config={formData.env}
+		{readonly}
+		serverUserType={formData.serverUserType}
+		{secretBoundHeaders}
+		secretBindingTargets={editableSecretBindingTargets}
+	/>
+{/if}
+
+{#if formData.serverUserType === 'multiUser' && formData.multiUserConfig}
 	<MultiUserHeadersForm bind:headers={formData.multiUserConfig.userDefinedHeaders} {readonly} />
 {/if}
 
 {#if !readonly}
 	<div
-		class="bg-surface1 dark:bg-background sticky bottom-0 left-0 flex w-[calc(100%+2em)] -translate-x-4 items-center justify-end gap-4 p-4 md:w-[calc(100%+4em)] md:-translate-x-8 md:px-8"
+		class="bg-base-200 dark:bg-base-100 sticky bottom-0 left-0 flex w-[calc(100%+2em)] -translate-x-4 items-center justify-end gap-4 p-4 md:w-[calc(100%+4em)] md:-translate-x-8 md:px-8"
 	>
 		{#if Object.keys(showRequired).length > 0}
-			<span class="text-sm font-medium text-red-500">Fill out all required fields</span>
+			<span class="text-sm font-medium text-error">Fill out all required fields</span>
 		{/if}
-		<button class="button flex items-center gap-1" onclick={() => onCancel?.()}> Cancel </button>
+		<button class="btn btn-secondary flex items-center gap-1" onclick={() => onCancel?.()}>
+			Cancel
+		</button>
 		<button
-			class="button-primary flex items-center gap-1"
+			class="btn btn-primary flex items-center gap-1"
 			onclick={handleSubmit}
 			disabled={loading ||
 				(formData.runtime === 'composite' &&
@@ -706,7 +901,7 @@
 						compositeHasToolNameErrors))}
 		>
 			{#if loading}
-				<LoaderCircle class="size-4 animate-spin" />
+				<Loading class="size-4" />
 			{:else}
 				{entry ? 'Update' : 'Save'}
 			{/if}

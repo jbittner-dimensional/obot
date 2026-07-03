@@ -4,19 +4,21 @@
 	import ListModels from '$lib/components/admin/ListModels.svelte';
 	import ProviderCard from '$lib/components/admin/ProviderCard.svelte';
 	import ProviderConfigure from '$lib/components/admin/ProviderConfigure.svelte';
-	import {
-		CommonModelProviderIds,
-		PAGE_TRANSITION_DURATION,
-		RecommendedModelProviders
-	} from '$lib/constants';
+	import LicenseProviderDialog from '$lib/components/admin/license/LicenseProviderDialog.svelte';
+	import { CommonModelProviderIds, PAGE_TRANSITION_DURATION } from '$lib/constants';
 	import { getAdminModels, initModels } from '$lib/context/admin/models.svelte.js';
+	import { HttpError } from '$lib/errors.js';
 	import { AdminService, type ModelProvider as ModelProviderType } from '$lib/services';
 	import { sortModelProviders } from '$lib/sort.js';
-	import { version, defaultModelAliases as defaultModelAliasesStore } from '$lib/stores';
+	import {
+		accessibleModels,
+		defaultModelAliases as defaultModelAliasesStore,
+		license
+	} from '$lib/stores';
 	import { adminConfigStore } from '$lib/stores/adminConfig.svelte.js';
 	import { profile } from '$lib/stores/index.js';
 	import { delay } from '$lib/utils';
-	import { AlertTriangle } from 'lucide-svelte';
+	import { TriangleAlert } from '@lucide/svelte';
 	import { onMount, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 
@@ -38,12 +40,13 @@
 	let configuringModelProviderValues = $state<Record<string, string>>();
 	let configureError = $state<string>();
 	let loading = $state(false);
+	let licenseRequiredProvider = $state<ModelProviderType>();
+
 	let atLeastOneConfigured = $derived(modelProviders.some((provider) => provider.configured));
 	let hasAnthropicAwsBedrockConfigured = $derived(
 		!!modelProviders.find((provider) => provider.id === CommonModelProviderIds.ANTHROPIC_BEDROCK)
 			?.configured
 	);
-	let isLegacyDisabled = $derived(version.current.disableLegacyChat);
 	let availableModelProviders = $derived(
 		hasAnthropicAwsBedrockConfigured
 			? modelProviders
@@ -52,9 +55,7 @@
 				)
 	);
 	let modelProvidersToShow = $derived(
-		isLegacyDisabled
-			? availableModelProviders.filter((provider) => nanobotIntegratedModels.includes(provider.id))
-			: availableModelProviders
+		availableModelProviders.filter((provider) => nanobotIntegratedModels.includes(provider.id))
 	);
 	let isAdminReadonly = $derived(profile.current.isAdminReadonly?.());
 	const defaultModelAliases = $derived(defaultModelAliasesStore.current);
@@ -76,7 +77,7 @@
 		);
 	}
 
-	let sortedModelProviders = $derived(sortModelProviders(modelProvidersToShow, isLegacyDisabled));
+	let sortedModelProviders = $derived(sortModelProviders(modelProvidersToShow));
 
 	// waitForProviderReady blocks until the models of the model provider with the given providerID
 	// are back populated.
@@ -123,6 +124,8 @@
 				adminConfigStore.updateModelProviders(modelProviders);
 				adminModels.items = await AdminService.listModels({ all: true });
 
+				await accessibleModels.refresh();
+
 				providerConfigure?.close();
 				if (!isAlreadyConfigured) {
 					// if first time configuring, open the default models dialog
@@ -148,12 +151,12 @@
 </script>
 
 <Layout title="Model Providers">
-	<div class="mb-4" in:fade={{ duration }} out:fade={{ duration }}>
+	<div class="mb-4 @container" in:fade={{ duration }} out:fade={{ duration }}>
 		<div class="flex flex-col gap-8">
 			{#if !atLeastOneConfigured}
 				<div class="notification-alert mb-4 flex flex-col gap-2">
 					<div class="flex items-center gap-2">
-						<AlertTriangle class="size-6 flex-shrink-0 self-start text-yellow-500" />
+						<TriangleAlert class="size-6 shrink-0 self-start text-warning" />
 						<p class="my-0.5 flex flex-col text-sm font-semibold">No Model Providers Configured!</p>
 					</div>
 					<span class="text-sm font-light break-all">
@@ -163,14 +166,18 @@
 				</div>
 			{/if}
 		</div>
-		<div class="grid grid-cols-1 gap-4 px-8 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+		<div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
 			{#each sortedModelProviders as modelProvider (modelProvider.id)}
 				<ProviderCard
 					experimental={modelProvider.id === CommonModelProviderIds.GENERIC_RESPONSES}
 					provider={modelProvider}
 					deprecated={modelProvider.id === CommonModelProviderIds.ANTHROPIC_BEDROCK}
-					recommended={!isLegacyDisabled && RecommendedModelProviders.includes(modelProvider.id)}
 					onConfigure={async () => {
+						if (modelProvider.missingEntitlements && modelProvider.missingEntitlements.length > 0) {
+							licenseRequiredProvider = modelProvider;
+							return;
+						}
+
 						configuringModelProvider = modelProvider;
 						try {
 							configuringModelProviderValues = await AdminService.revealModelProvider(
@@ -178,7 +185,7 @@
 							);
 						} catch (err) {
 							// if 404, ignore, it means no credentials are set
-							if (err instanceof Error && !err.message.includes('404')) {
+							if (!(err instanceof HttpError) || err.statusCode !== 404) {
 								console.error('An error occurred while revealing model provider credentials', err);
 							}
 						}
@@ -188,11 +195,13 @@
 						await AdminService.deconfigureModelProvider(modelProvider.id);
 						modelProviders = await AdminService.listModelProviders();
 						adminConfigStore.updateModelProviders(modelProviders);
+						accessibleModels.refresh();
 					}}
 					readonly={isAdminReadonly}
+					licenseKey={license.current.licenseKey}
 				>
 					{#snippet configuredActions(provider)}
-						<ListModels {provider} readonly={isAdminReadonly} />
+						<ListModels provider={provider as ModelProviderType} readonly={isAdminReadonly} />
 					{/snippet}
 				</ProviderCard>
 			{/each}
@@ -219,12 +228,17 @@
 >
 	{#snippet note()}
 		{#if configuringModelProvider && isAnthropic(configuringModelProvider)}
-			<p class="text-on-surface1 py-4 font-light">
+			<p class="text-muted-content py-4 font-light">
 				Note: Anthropic does not have an embeddings model.
 			</p>
 		{/if}
 	{/snippet}
 </ProviderConfigure>
+
+<LicenseProviderDialog
+	bind:provider={licenseRequiredProvider}
+	licenseKey={license.current.licenseKey}
+/>
 
 <svelte:head>
 	<title>Obot | Model Providers</title>

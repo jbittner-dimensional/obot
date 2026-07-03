@@ -8,28 +8,28 @@
 	import McpMultiDeleteBlockedDialog from '$lib/components/mcp/McpMultiDeleteBlockedDialog.svelte';
 	import Table, { type InitSort, type InitSortFn } from '$lib/components/table/Table.svelte';
 	import { ADMIN_SESSION_STORAGE } from '$lib/constants';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
 		AdminService,
-		ChatService,
+		UserService,
 		type MCPCatalogEntry,
 		type MCPCatalogServer,
 		type OrgUser,
 		MCPCompositeDeletionDependencyError
 	} from '$lib/services';
 	import {
+		getMCPDisplayName,
 		getMcpServerDeploymentStatus,
 		getServerTypeLabel,
 		getServerUrl,
-		hasEditableConfiguration,
-		requiresUserUpdate
-	} from '$lib/services/chat/mcp';
+		hasMissingSecretBindingConfig,
+		isMultiUserServer
+	} from '$lib/services/user/mcp';
 	import { profile, mcpServersAndEntries, version } from '$lib/stores';
 	import { formatTimeAgo } from '$lib/time';
 	import { getUserDisplayName, openUrl } from '$lib/utils';
 	import CapacityBanner from './CapacityBanner.svelte';
-	import ConnectToServer from './ConnectToServer.svelte';
 	import EditExistingDeployment from './EditExistingDeployment.svelte';
-	import { delay } from 'es-toolkit';
 	import {
 		Captions,
 		CircleAlert,
@@ -37,17 +37,15 @@
 		Ellipsis,
 		ExternalLink,
 		GitCompare,
-		LoaderCircle,
-		MessageCircle,
-		PencilLine,
 		Power,
-		SatelliteDish,
 		Server,
 		ServerCog,
-		Trash2
-	} from 'lucide-svelte';
+		Trash2,
+		TriangleAlert,
+		UsersIcon
+	} from '@lucide/svelte';
+	import { delay } from 'es-toolkit';
 	import { onDestroy, onMount, type Snippet } from 'svelte';
-	import { twMerge } from 'tailwind-merge';
 
 	interface Props {
 		usersMap?: Map<string, OrgUser>;
@@ -62,9 +60,12 @@
 		onFilter?: (property: string, values: string[]) => void;
 		onClearAllFilters?: () => void;
 		onSort?: InitSortFn;
+		onReload?: () => void;
 		initSort?: InitSort;
 		noDataContent?: Snippet;
 		onlyMyServers?: boolean;
+		servers?: MCPCatalogServer[];
+		skipLoadOnMount?: boolean;
 	}
 
 	let {
@@ -78,9 +79,12 @@
 		onFilter,
 		onClearAllFilters,
 		onSort,
+		onReload,
 		initSort = { property: 'created', order: 'desc' },
 		noDataContent,
-		onlyMyServers
+		onlyMyServers,
+		servers: initialServers,
+		skipLoadOnMount
 	}: Props = $props();
 
 	const doesSupportK8sUpdates = $derived(version.current.engine === 'kubernetes');
@@ -94,9 +98,7 @@
 	let updatedServer = $state<MCPCatalogServer | MCPCatalogEntry>();
 
 	let showUpgradeConfirm = $state<
-		| { type: 'multi'; onConfirm?: () => void }
-		| { type: 'single'; server: MCPCatalogServer; onConfirm?: () => void }
-		| undefined
+		{ type: 'multi' } | { type: 'single'; server: MCPCatalogServer } | undefined
 	>();
 	let showK8sUpgradeConfirm = $state<
 		{ type: 'multi' } | { type: 'single'; server: MCPCatalogServer } | undefined
@@ -116,15 +118,22 @@
 
 	let deployedCatalogEntryServers = $state<MCPCatalogServer[]>([]);
 	let deployedWorkspaceCatalogEntryServers = $state<MCPCatalogServer[]>([]);
-	let serversData = $derived(
-		entity === 'workspace'
-			? mcpServersAndEntries.current.userConfiguredServers.filter((server) => !server.deleted)
-			: [
-					...deployedCatalogEntryServers.filter((server) => !server.deleted),
-					...deployedWorkspaceCatalogEntryServers.filter((server) => !server.deleted),
-					...mcpServersAndEntries.current.servers.filter((server) => !server.deleted)
-				]
-	);
+	let serversData = $derived.by(() => {
+		if (initialServers) return initialServers;
+		if (entity === 'workspace') {
+			return mcpServersAndEntries.current.userConfiguredServers.filter((server) => !server.deleted);
+		}
+		const seen: Record<string, boolean> = {};
+		return [
+			...deployedCatalogEntryServers,
+			...deployedWorkspaceCatalogEntryServers,
+			...mcpServersAndEntries.current.servers
+		].filter((server) => {
+			if (server.deleted || seen[server.id]) return false;
+			seen[server.id] = true;
+			return true;
+		});
+	});
 
 	let instancesMap = $derived(
 		new Map(
@@ -172,9 +181,7 @@
 
 				const compositeParent =
 					deployment.compositeName && compositeMapping[deployment.compositeName];
-				const compositeParentName = compositeParent
-					? compositeParent.alias || compositeParent.manifest.name
-					: '';
+				const compositeParentName = compositeParent ? getMCPDisplayName(compositeParent) : '';
 
 				const instance = instancesMap.get(deployment.id);
 				const { updateStatus, updatesAvailable, updateStatusTooltip } =
@@ -188,7 +195,7 @@
 
 				return {
 					...deployment,
-					displayName: deployment.alias || deployment.manifest.name || '',
+					displayName: getMCPDisplayName(deployment),
 					userName: getUserDisplayName(usersMap, deployment.userID),
 					registry: powerUserID ? getUserDisplayName(usersMap, powerUserID) : 'Global Registry',
 					type: getServerTypeLabel(deployment),
@@ -205,7 +212,12 @@
 						(powerUserID === profile.current.id && powerUserWorkspaceID === id),
 					updateStatus,
 					updatesAvailable,
-					updateStatusTooltip
+					updateStatusTooltip,
+					missingKubernetesSecret: hasMissingSecretBindingConfig(
+						deployment.manifest,
+						deployment.missingRequiredEnvVars,
+						deployment.missingRequiredHeader
+					)
 				};
 			})
 			.filter((d) => !d.disabled && (onlyMyServers ? d.isMyServer : true));
@@ -215,7 +227,6 @@
 			: transformedData;
 	});
 
-	let connectToServerDialog = $state<ReturnType<typeof ConnectToServer>>();
 	let editExistingDialog = $state<ReturnType<typeof EditExistingDeployment>>();
 	let capacityBanner = $state<ReturnType<typeof CapacityBanner>>();
 
@@ -231,7 +242,9 @@
 	}
 
 	onMount(async () => {
-		await reload(true);
+		if (!skipLoadOnMount) {
+			await reload(true);
+		}
 		// Start checking for progressing servers
 		pollingInterval = setInterval(() => checkAndPoll(), POLL_INTERVAL_MS);
 	});
@@ -248,19 +261,23 @@
 			loading = true;
 		}
 
-		if (entity === 'catalog' && profile.current.hasAdminAccess?.() && id) {
-			deployedCatalogEntryServers =
-				await AdminService.listAllCatalogDeployedSingleRemoteServers(id);
-			deployedWorkspaceCatalogEntryServers =
-				await AdminService.listAllWorkspaceDeployedSingleRemoteServers();
-			// Refresh multi-user servers too
-			await mcpServersAndEntries.refreshAll();
-			// Refresh capacity banner when server list changes
-			if (!isInitialLoad) {
-				capacityBanner?.refresh();
+		if (onReload) {
+			await onReload();
+		} else {
+			if (entity === 'catalog' && profile.current.hasAdminAccess?.() && id) {
+				deployedCatalogEntryServers =
+					await AdminService.listAllCatalogDeployedSingleRemoteServers(id);
+				deployedWorkspaceCatalogEntryServers =
+					await AdminService.listAllWorkspaceDeployedSingleRemoteServers();
+				// Refresh multi-user servers too
+				await mcpServersAndEntries.refreshAll();
+				// Refresh capacity banner when server list changes
+				if (!isInitialLoad) {
+					capacityBanner?.refresh();
+				}
+			} else if (!isInitialLoad && entity === 'workspace') {
+				await mcpServersAndEntries.refreshAll();
 			}
-		} else if (!isInitialLoad && entity === 'workspace') {
-			await mcpServersAndEntries.refreshAll();
 		}
 
 		if (isInitialLoad) {
@@ -268,33 +285,29 @@
 		}
 	}
 
-	function hasInstanceConfiguration(server: MCPCatalogServer) {
-		return (server.manifest.multiUserConfig?.userDefinedHeaders?.length ?? 0) > 0;
+	function canTriggerUpdate(server: MCPCatalogServer) {
+		if (server.compositeName) return false;
+		if (!isMultiUserServer(server)) return true;
+		return !!server.catalogEntryID && (!!server.powerUserWorkspaceID || !!id);
 	}
 
 	async function handleBulkUpdate() {
-		for (const id of Object.keys(selected)) {
+		for (const serverId of Object.keys(selected)) {
+			const server = selected[serverId];
 			// if doesn't need update or is child server of composite mcp
-			if (!selected[id].needsUpdate || (selected[id].needsUpdate && selected[id].compositeName)) {
+			if (!server.needsUpdate || !canTriggerUpdate(server)) {
 				continue;
 			}
-			updating[id] = { inProgress: true, error: '' };
-			try {
-				await ChatService.triggerMcpServerUpdate(id);
-				updating[id] = { inProgress: false, error: '' };
-			} catch (error) {
-				updating[id] = {
-					inProgress: false,
-					error: error instanceof Error ? error.message : 'An unknown error occurred'
-				};
-			} finally {
-				delete updating[id];
+			const prompted = await updateServer(server);
+			if (prompted) {
+				selected = {};
+				tableRef?.clearSelectAll();
+				return;
 			}
 		}
 
 		selected = {};
 		tableRef?.clearSelectAll();
-		await reload();
 	}
 
 	async function handleK8sBulkUpdate(selections: typeof selected) {
@@ -313,12 +326,12 @@
 					continue;
 				}
 				if (selected[id].powerUserWorkspaceID) {
-					await ChatService.restartWorkspaceK8sServerDeployment(
+					await UserService.restartWorkspaceK8sServerDeployment(
 						selected[id].powerUserWorkspaceID,
 						id
 					);
 				} else {
-					await AdminService.restartK8sDeployment(id);
+					await UserService.restartK8sDeployment(id);
 				}
 			}
 		} catch (err) {
@@ -330,12 +343,50 @@
 		}
 	}
 
+	async function updateCatalogServerAndPromptForConfiguration(server: MCPCatalogServer) {
+		if (!isMultiUserServer(server) || !server.catalogEntryID) return false;
+
+		const entry = entriesMap[server.catalogEntryID];
+		if (!entry) {
+			// Without the entry manifest loaded, fall back to the plain update path.
+			if (server.powerUserWorkspaceID) {
+				await UserService.triggerWorkspaceMcpServerUpdate(
+					server.powerUserWorkspaceID,
+					server.catalogEntryID,
+					server.id
+				);
+			} else if (id) {
+				await AdminService.triggerMcpCatalogServerUpdate(id, server.id);
+			}
+			return false;
+		}
+
+		return (
+			(await editExistingDialog?.updateFromCatalogEntry({
+				server,
+				entry
+			})) ?? false
+		);
+	}
+
 	async function updateServer(server?: MCPCatalogServer) {
-		if (!server) return;
+		if (!server || !canTriggerUpdate(server)) return false;
+
 		updating[server.id] = { inProgress: true, error: '' };
+		let prompted = false;
 		try {
-			await ChatService.triggerMcpServerUpdate(server.id);
-			await reload();
+			if (isMultiUserServer(server)) {
+				if (server.catalogEntryID) {
+					// Catalog-backed multi-user servers may need shared config after the manifest update.
+					prompted = await updateCatalogServerAndPromptForConfiguration(server);
+				} else if (server.powerUserWorkspaceID) {
+					prompted = false;
+				} else if (id) {
+					await AdminService.triggerMcpCatalogServerUpdate(id, server.id);
+				}
+			} else {
+				await UserService.triggerMcpServerUpdate(server.id);
+			}
 		} catch (err) {
 			updating[server.id] = {
 				inProgress: false,
@@ -344,6 +395,7 @@
 		}
 
 		delete updating[server.id];
+		return prompted;
 	}
 	async function updateK8sSettings(server?: MCPCatalogServer) {
 		if (!server) return;
@@ -354,17 +406,17 @@
 		// Use powerUserWorkspaceID if available, otherwise use the component's workspace id
 		const workspaceId = server.powerUserWorkspaceID || (entity === 'workspace' ? id : undefined);
 
-		let result: unknown | undefined = undefined;
+		let result: unknown;
 
 		try {
 			result = await (workspaceId
 				? catalogEntryId
-					? ChatService.redeployWorkspaceCatalogEntryServerWithK8sSettings(
+					? UserService.redeployWorkspaceCatalogEntryServerWithK8sSettings(
 							workspaceId,
 							catalogEntryId,
 							mcpServerId
 						)
-					: ChatService.redeployWorkspaceK8sServerWithK8sSettings(workspaceId, mcpServerId)
+					: UserService.redeployWorkspaceK8sServerWithK8sSettings(workspaceId, mcpServerId)
 				: catalogEntryId
 					? AdminService.redeployMCPCatalogServerWithK8sSettings(catalogEntryId, mcpServerId)
 					: AdminService.redeployWithK8sSettings(mcpServerId, server.mcpCatalogID));
@@ -385,8 +437,8 @@
 		if (server.compositeName) {
 			return;
 		}
-		if (server.catalogEntryID) {
-			await ChatService.deleteSingleOrRemoteMcpServer(server.id);
+		if (!isMultiUserServer(server) && server.catalogEntryID) {
+			await UserService.deleteSingleOrRemoteMcpServer(server.id);
 			// Decrement the count of servers in the catalog
 			const entry = mcpServersAndEntries.current.entries.find(
 				(entry) => entry.id === server.catalogEntryID
@@ -396,7 +448,7 @@
 			// multi-user
 			try {
 				if (server.powerUserWorkspaceID) {
-					await ChatService.deleteWorkspaceMCPCatalogServer(server.powerUserWorkspaceID, server.id);
+					await UserService.deleteWorkspaceMCPCatalogServer(server.powerUserWorkspaceID, server.id);
 				} else if (profile.current.hasAdminAccess?.() && id) {
 					await AdminService.deleteMCPCatalogServer(id, server.id);
 				}
@@ -404,6 +456,8 @@
 				mcpServersAndEntries.current.servers = mcpServersAndEntries.current.servers.filter(
 					(s) => s.id !== server.id
 				);
+				mcpServersAndEntries.current.userConfiguredServers =
+					mcpServersAndEntries.current.userConfiguredServers.filter((s) => s.id !== server.id);
 			} catch (error) {
 				if (error instanceof MCPCompositeDeletionDependencyError) {
 					deleteConflictError = error;
@@ -474,41 +528,37 @@
 			}
 		}
 
+		// The menu label is "View Catalog Entry" whenever the deployment has a
+		// catalogEntryID, so link to the catalog entry in that case. This includes
+		// multi-user servers deployed from a catalog entry, which carry both a
+		// catalogEntryID and a multiUser server type. Servers without a catalog
+		// entry link to the server itself ("View Server").
+
 		// Workspace-specific server (power user workspace)
 		if (d.powerUserWorkspaceID) {
 			// Workspace catalog entry deployment
 			if (d.catalogEntryID) {
-				return resolve('/admin/mcp-servers/w/[wid]/c/[id]', {
-					id: d.catalogEntryID,
-					wid: d.powerUserWorkspaceID
-				});
+				return `/admin/mcp-catalog/w/${d.powerUserWorkspaceID}/c/${d.catalogEntryID}`;
 			}
 
 			// Workspace multi-user server
-			return resolve('/admin/mcp-servers/w/[wid]/s/[id]', {
-				id: d.id,
-				wid: d.powerUserWorkspaceID
-			});
+			return `/admin/mcp-catalog/w/${d.powerUserWorkspaceID}/s/${d.id}`;
 		}
 
 		// Global catalog entry deployment
 		if (d.catalogEntryID) {
-			return resolve('/admin/mcp-servers/c/[id]', {
-				id: d.catalogEntryID
-			});
+			return `/admin/mcp-catalog/c/${d.catalogEntryID}`;
 		}
 
 		// Global multi-user server
-		return resolve('/admin/mcp-servers/s/[id]', {
-			id: d.id
-		});
+		return `/admin/mcp-catalog/s/${d.id}`;
 	}
 </script>
 
 <div class="flex flex-col gap-0.5">
 	{#if loading}
-		<div class="my-2 flex items-center justify-center">
-			<LoaderCircle class="size-6 animate-spin" />
+		<div class="my-2 flex items-center justify-center h-72">
+			<Loading class="size-6" />
 		</div>
 	{:else}
 		{#if entity === 'catalog' && profile.current.hasAdminAccess?.()}
@@ -566,9 +616,6 @@
 					root: 'rounded-none rounded-b-md shadow-none',
 					thead: classes?.tableHeader
 				}}
-				sectionedBy="isMyServer"
-				sectionPrimaryTitle="My Deployments"
-				sectionSecondaryTitle="All Deployments"
 				setRowClasses={(d) => {
 					if (d.needsUpdate && d.needsK8sUpdate) {
 						return 'bg-orange-500/5 hover:bg-orange-500/10 border-orange-500/20';
@@ -579,7 +626,7 @@
 					}
 
 					if (d.needsK8sUpdate) {
-						return 'bg-yellow-500/5 hover:bg-yellow-500/10 border-yellow-500/20';
+						return 'bg-warning/5 hover:bg-warning/10 border-warning/20';
 					}
 
 					return '';
@@ -587,7 +634,7 @@
 			>
 				{#snippet onRenderColumn(property, d)}
 					{#if property === 'displayName'}
-						<div class="flex flex-shrink-0 items-center gap-2">
+						<div class="flex shrink-0 items-center gap-2">
 							<div class="icon">
 								{#if d.manifest.icon}
 									<img src={d.manifest.icon} alt={d.manifest.name} class="size-6" />
@@ -598,11 +645,31 @@
 							<p class="flex flex-col">
 								{d.displayName}
 								{#if d.compositeParentName}
-									<span class="text-on-surface1 text-xs">
+									<span class="text-muted-content text-xs">
 										({d.compositeParentName})
 									</span>
 								{/if}
 							</p>
+							{#if 'missingKubernetesSecret' in d && d.missingKubernetesSecret}
+								<div
+									class="text-warning"
+									use:tooltip={{
+										text: 'Missing Kubernetes Secret.',
+										classes: ['break-words', 'w-58']
+									}}
+								>
+									<TriangleAlert class="size-4" />
+								</div>
+							{:else if d.needsUpdate}
+								<div
+									use:tooltip={{
+										text: 'This deployment needs an update. View Diff to see the changes.',
+										classes: ['wrap-break-word', 'w-58']
+									}}
+								>
+									<CircleFadingArrowUp class="text-primary size-4" />
+								</div>
+							{/if}
 						</div>
 					{:else if property === 'created'}
 						{formatTimeAgo(d.created).relativeTime}
@@ -614,6 +681,13 @@
 						</div>
 					{:else if property === 'deploymentStatus'}
 						{d.deploymentStatus || '--'}
+					{:else if property === 'type'}
+						{d.type}
+						{#if d.serverUserType === 'multiUser'}
+							<div class="p-2" use:tooltip={{ text: 'Multi-tenant' }}>
+								<UsersIcon class="size-3 text-muted-content" />
+							</div>
+						{/if}
 					{:else}
 						{d[property as keyof typeof d]}
 					{/if}
@@ -622,63 +696,12 @@
 				{#snippet actions(d)}
 					{@const isComposite = !!d.compositeName}
 					{@const auditLogsUrl = getAuditLogsUrl(d)}
-					{@const instance = instancesMap.get(d.id)}
-					{@const hasMyConnection = d.isMyServer || !!instance}
-
-					<DotDotDot class="icon-button hover:dark:bg-background/50" classes={{ menu: 'p-0' }}>
+					<DotDotDot class="hover:dark:bg-base-100/50" classes={{ menu: 'p-0 gap-0' }}>
 						{#snippet icon()}
 							<Ellipsis class="size-4" />
 						{/snippet}
 
 						{#snippet children({ toggle })}
-							{#if !isComposite && hasMyConnection}
-								<div
-									class="bg-background dark:bg-surface2 rounded-t-xl p-2 pl-4 text-[11px] font-semibold uppercase"
-								>
-									My Connection
-								</div>
-								<div
-									class={twMerge('flex flex-col gap-1 p-2', d.isMyServer ? 'bg-surface1' : 'pb-0')}
-								>
-									<button
-										class="menu-button"
-										onclick={async (e) => {
-											e.stopPropagation();
-											const entry = d.catalogEntryID ? entriesMap[d.catalogEntryID] : undefined;
-											connectToServerDialog?.open({
-												entry,
-												server: d,
-												instance
-											});
-											toggle(false);
-										}}
-									>
-										<SatelliteDish class="size-4" /> Connect To Server
-									</button>
-									{#if version.current.disableLegacyChat !== true}
-										<button
-											class="menu-button"
-											onclick={async (e) => {
-												e.stopPropagation();
-												if (d) {
-													connectToServerDialog?.handleSetupChat(d, instance);
-												}
-												toggle(false);
-											}}
-										>
-											<MessageCircle class="size-4" /> Chat
-										</button>
-									{/if}
-
-									{#if d.isMyServer || (hasAdminAccess && !readonly)}
-										{@render editConfigAction(d)}
-										{#if d.catalogEntryID}
-											{@render renameAction(d)}
-										{/if}
-									{/if}
-								</div>
-							{/if}
-
 							<div class="flex flex-col gap-1 p-2">
 								<a
 									class="menu-button"
@@ -700,15 +723,14 @@
 										{/if}
 									</span>
 								</a>
-								{#if instance && hasInstanceConfiguration(d)}
+								{#if d.isMyServer || (hasAdminAccess && !readonly)}
 									<button
 										class="menu-button"
 										onclick={(e) => {
 											e.stopPropagation();
-											connectToServerDialog?.open({
+											editExistingDialog?.edit({
 												server: d,
-												instance,
-												configureInstance: true
+												entry: d.catalogEntryID ? entriesMap[d.catalogEntryID] : undefined
 											});
 											toggle(false);
 										}}
@@ -716,7 +738,7 @@
 										<ServerCog class="size-4" /> Edit Configuration
 									</button>
 								{/if}
-								{#if d.needsUpdate && (d.isMyServer || (hasAdminAccess && !readonly))}
+								{#if d.needsUpdate && canTriggerUpdate(d) && (d.isMyServer || (hasAdminAccess && !readonly))}
 									<button
 										class="menu-button-primary"
 										disabled={updating[d.id]?.inProgress || readonly || !!d.compositeName}
@@ -725,10 +747,7 @@
 											if (!d) return;
 											showUpgradeConfirm = {
 												type: 'single',
-												server: d,
-												onConfirm: async () => {
-													reload();
-												}
+												server: d
 											};
 											toggle(false);
 										}}
@@ -741,7 +760,7 @@
 											: undefined}
 									>
 										{#if updating[d.id]?.inProgress}
-											<LoaderCircle class="size-4 animate-spin" />
+											<Loading class="size-4" />
 										{:else}
 											<CircleFadingArrowUp class="size-4" />
 										{/if}
@@ -749,7 +768,7 @@
 									</button>
 								{/if}
 
-								{#if d.catalogEntryID}
+								{#if d.catalogEntryID && d.needsUpdate}
 									<button
 										class="menu-button-primary"
 										disabled={updating[d.id]?.inProgress || readonly || !!d.compositeName}
@@ -769,7 +788,7 @@
 
 								{#if (d.isMyServer || (hasAdminAccess && !readonly)) && d.needsK8sUpdate}
 									<button
-										class="menu-button-primary bg-yellow-500/10 text-yellow-500 text-yellow-700 hover:bg-yellow-500/20"
+										class="menu-button-primary bg-warning/10 text-warning hover:bg-warning/20"
 										disabled={updating[d.id]?.inProgress || readonly || !!d.compositeName}
 										onclick={(e) => {
 											e.stopPropagation();
@@ -782,7 +801,7 @@
 										}}
 									>
 										{#if updating[d.id]?.inProgress}
-											<LoaderCircle class="size-4 animate-spin" />
+											<Loading class="size-4" />
 										{:else}
 											<CircleFadingArrowUp class="size-4" />
 										{/if}
@@ -798,12 +817,12 @@
 											e.stopPropagation();
 											restarting = true;
 											if (d.powerUserWorkspaceID) {
-												await ChatService.restartWorkspaceK8sServerDeployment(
+												await UserService.restartWorkspaceK8sServerDeployment(
 													d.powerUserWorkspaceID,
 													d.id
 												);
 											} else {
-												await AdminService.restartK8sDeployment(d.id);
+												await UserService.restartK8sDeployment(d.id);
 											}
 
 											await delay(1000);
@@ -812,7 +831,7 @@
 										}}
 									>
 										{#if restarting}
-											<LoaderCircle class="size-4 animate-spin" /> Restarting...
+											<Loading class="size-4" /> Restarting...
 										{:else}
 											<Power class="size-4" />
 											Restart Server
@@ -870,7 +889,7 @@
 						(s) => s.configured
 					).length}
 					{@const upgradeableCount = Object.values(currentSelected).filter(
-						(s) => s.needsUpdate && !s.compositeName
+						(s) => s.needsUpdate && canTriggerUpdate(s)
 					).length}
 					{@const k8sUpgradeableCount = Object.values(currentSelected).filter(
 						(s) => s.needsK8sUpdate && !s.compositeName
@@ -881,7 +900,7 @@
 
 					<div class="flex grow items-center justify-end gap-2 px-4 py-2">
 						<button
-							class="button flex items-center gap-1 text-sm font-normal"
+							class="btn btn-secondary flex items-center gap-1 text-sm font-normal"
 							onclick={() => {
 								selected = currentSelected;
 								handleBulkRestart();
@@ -889,7 +908,7 @@
 							disabled={restarting || readonly || restartableCount === 0}
 						>
 							{#if restarting}
-								<LoaderCircle class="size-4 animate-spin self-center" /> Restarting...
+								<Loading class="size-4 self-center" /> Restarting...
 							{:else}
 								<Power class="size-4" /> Restart
 							{/if}
@@ -900,14 +919,11 @@
 							{/if}
 						</button>
 						<button
-							class="button flex items-center gap-1 text-sm font-normal"
+							class="btn btn-secondary flex items-center gap-1 text-sm font-normal"
 							onclick={() => {
 								selected = currentSelected;
 								showUpgradeConfirm = {
-									type: 'multi',
-									onConfirm: () => {
-										reload();
-									}
+									type: 'multi'
 								};
 							}}
 							disabled={readonly || upgradeableCount === 0}
@@ -920,7 +936,7 @@
 							{/if}
 						</button>
 						<button
-							class="button flex items-center gap-1 text-sm font-normal"
+							class="btn btn-secondary flex items-center gap-1 text-sm font-normal"
 							onclick={() => {
 								selected = currentSelected;
 								const type = Object.keys(selected).length > 1 ? 'multi' : 'single';
@@ -947,7 +963,7 @@
 							{/if}
 						</button>
 						<button
-							class="button flex items-center gap-1 text-sm font-normal"
+							class="btn btn-secondary flex items-center gap-1 text-sm font-normal"
 							onclick={() => {
 								selected = currentSelected;
 								showDeleteConfirm = {
@@ -972,43 +988,6 @@
 	{/if}
 </div>
 
-{#snippet editConfigAction(d: MCPCatalogServer)}
-	{@const requiresUpdate = requiresUserUpdate(d)}
-	{@const entry = d.catalogEntryID ? entriesMap[d.catalogEntryID] : undefined}
-	{@const canConfigure =
-		entry && (entry.manifest.runtime === 'composite' || hasEditableConfiguration(entry))}
-	{#if canConfigure}
-		<button
-			class={twMerge(
-				'menu-button',
-				requiresUpdate && 'bg-yellow-500/10 text-yellow-500 hover:bg-yellow-500/30'
-			)}
-			onclick={() => {
-				editExistingDialog?.edit({
-					server: d,
-					entry: d.catalogEntryID ? entriesMap[d.catalogEntryID] : undefined
-				});
-			}}
-		>
-			<ServerCog class="size-4" /> Edit Configuration
-		</button>
-	{/if}
-{/snippet}
-
-{#snippet renameAction(d: MCPCatalogServer)}
-	<button
-		class="menu-button"
-		onclick={() => {
-			editExistingDialog?.rename({
-				server: d,
-				entry: d.catalogEntryID ? entriesMap[d.catalogEntryID] : undefined
-			});
-		}}
-	>
-		<PencilLine class="size-4" /> Rename
-	</button>
-{/snippet}
-
 <DiffDialog bind:this={diffDialog} fromServer={existingServer} toServer={updatedServer} />
 
 <Confirm
@@ -1020,12 +999,13 @@
 		} else {
 			await handleBulkUpdate();
 		}
-		showUpgradeConfirm?.onConfirm?.();
+		await reload();
 		showUpgradeConfirm = undefined;
 	}}
 	oncancel={() => (showUpgradeConfirm = undefined)}
 	loading={Object.values(updating).some((u) => u.inProgress)}
 	type="info"
+	title="Confirm Update"
 >
 	{#snippet msgContent()}
 		<h4 class="flex items-center justify-center gap-2 text-lg font-semibold">
@@ -1035,10 +1015,8 @@
 	{/snippet}
 	{#snippet note()}
 		<p class="text-sm font-light">
-			If this update introduces new required configuration parameters, users will have to supply
-			them before they can use {showUpgradeConfirm?.type === 'multi'
-				? 'these servers'
-				: 'this server'} again.
+			If this update introduces new required shared configuration parameters, you will be prompted
+			to supply them after the update is applied.
 		</p>
 	{/snippet}
 </Confirm>
@@ -1122,14 +1100,6 @@
 	error={deleteConflictError}
 	onClose={() => {
 		deleteConflictError = undefined;
-	}}
-/>
-
-<ConnectToServer
-	bind:this={connectToServerDialog}
-	userConfiguredServers={mcpServersAndEntries.current.userConfiguredServers}
-	onConnect={async () => {
-		await reload();
 	}}
 />
 

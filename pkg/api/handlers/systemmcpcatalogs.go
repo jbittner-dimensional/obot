@@ -6,11 +6,13 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
 	mcpcataloghandler "github.com/obot-platform/obot/pkg/controller/handlers/mcpcatalog"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
+	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	"github.com/obot-platform/obot/pkg/validation"
@@ -20,10 +22,14 @@ import (
 
 type SystemMCPCatalogHandler struct {
 	defaultCatalogPath string
+	sessionManager     *mcp.SessionManager
 }
 
-func NewSystemMCPCatalogHandler(defaultCatalogPath string) *SystemMCPCatalogHandler {
-	return &SystemMCPCatalogHandler{defaultCatalogPath: defaultCatalogPath}
+func NewSystemMCPCatalogHandler(defaultCatalogPath string, sessionManager *mcp.SessionManager) *SystemMCPCatalogHandler {
+	return &SystemMCPCatalogHandler{
+		defaultCatalogPath: defaultCatalogPath,
+		sessionManager:     sessionManager,
+	}
 }
 
 func (*SystemMCPCatalogHandler) List(req api.Context) error {
@@ -100,18 +106,18 @@ func (h *SystemMCPCatalogHandler) Update(req api.Context) error {
 		return fmt.Errorf("failed to get system catalog: %w", err)
 	}
 
-	existingCred, err := req.GPTClient.RevealCredential(req.Context(), []string{catalog.Name}, mcpcataloghandler.CatalogCredentialToolName)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	existingCred, err := req.GatewayClient.RevealCredential(req.Context(), []string{catalog.Name}, mcpcataloghandler.CatalogCredentialToolName)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to reveal system catalog credentials: %w", err)
 	}
 
-	newTokens := mergeCatalogTokens(manifest.SourceURLs, manifest.SourceURLCredentials, existingCred.Env)
+	newTokens := mergeCatalogTokens(manifest.SourceURLs, manifest.SourceURLCredentials, existingCred.Secrets)
 	catalog.Spec.DisplayName = manifest.DisplayName
 	catalog.Spec.SourceURLs = manifest.SourceURLs
 	if err := req.Update(&catalog); err != nil {
 		return fmt.Errorf("failed to update system catalog: %w", err)
 	}
-	if err := storeCatalogTokens(req, catalog.Name, newTokens, existingCred.Env); err != nil {
+	if err := storeCatalogTokens(req, catalog.Name, newTokens, existingCred.Secrets); err != nil {
 		return err
 	}
 
@@ -167,7 +173,7 @@ func (*SystemMCPCatalogHandler) GetEntry(req api.Context) error {
 	return req.Write(ConvertSystemMCPServerCatalogEntry(*entry))
 }
 
-func (*SystemMCPCatalogHandler) CreateEntry(req api.Context) error {
+func (h *SystemMCPCatalogHandler) CreateEntry(req api.Context) error {
 	catalogName := req.PathValue("catalog_id")
 	if err := req.Get(&v1.SystemMCPCatalog{}, catalogName); err != nil {
 		return fmt.Errorf("failed to get system catalog: %w", err)
@@ -177,7 +183,7 @@ func (*SystemMCPCatalogHandler) CreateEntry(req api.Context) error {
 	if err := req.Read(&manifest); err != nil {
 		return types.NewErrBadRequest("failed to read entry manifest: %v", err)
 	}
-	if err := validation.ValidateSystemMCPServerCatalogEntryManifest(manifest); err != nil {
+	if err := validation.ValidateSystemMCPServerCatalogEntryManifest(req.Context(), manifest, validationOptions(h.sessionManager.RemoteMCPURLValidationConfig())); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 
@@ -198,7 +204,7 @@ func (*SystemMCPCatalogHandler) CreateEntry(req api.Context) error {
 	return req.Write(ConvertSystemMCPServerCatalogEntry(entry))
 }
 
-func (*SystemMCPCatalogHandler) UpdateEntry(req api.Context) error {
+func (h *SystemMCPCatalogHandler) UpdateEntry(req api.Context) error {
 	entry, err := getSystemCatalogEntry(req)
 	if err != nil {
 		return err
@@ -211,7 +217,7 @@ func (*SystemMCPCatalogHandler) UpdateEntry(req api.Context) error {
 	if err := req.Read(&manifest); err != nil {
 		return types.NewErrBadRequest("failed to read entry manifest: %v", err)
 	}
-	if err := validation.ValidateSystemMCPServerCatalogEntryManifest(manifest); err != nil {
+	if err := validation.ValidateSystemMCPServerCatalogEntryManifest(req.Context(), manifest, validationOptions(h.sessionManager.RemoteMCPURLValidationConfig())); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 	manifest.ToolPreview = entry.Spec.Manifest.ToolPreview
@@ -279,12 +285,35 @@ func normalizeAndValidateCatalogSourceURLs(sourceURLs []string, localPath string
 		if urlStr == "" {
 			continue
 		}
-		if _, ok := seen[urlStr]; ok {
-			return types.NewErrBadRequest("duplicate URL found: %s", urlStr)
+		sourceID := validation.SourceIDForURL(urlStr)
+		if sourceID == "" {
+			return types.NewErrBadRequest("invalid catalog source URL %q", urlStr)
 		}
-		seen[urlStr] = struct{}{}
+		if _, ok := seen[sourceID]; ok {
+			return types.NewErrBadRequest("duplicate catalog source ID %q", sourceID)
+		}
+		seen[sourceID] = struct{}{}
 	}
 	return nil
+}
+
+const (
+	catalogCredentialMask          = "****"
+	catalogCredentialVisibleSuffix = 4
+)
+
+func maskCatalogCredential(token string) string {
+	if len(token) <= catalogCredentialVisibleSuffix {
+		return catalogCredentialMask
+	}
+	return catalogCredentialMask + token[len(token)-catalogCredentialVisibleSuffix:]
+}
+
+func isMaskedCatalogCredential(token string) bool {
+	if !strings.HasPrefix(token, catalogCredentialMask) {
+		return false
+	}
+	return len(token)-len(catalogCredentialMask) <= catalogCredentialVisibleSuffix
 }
 
 func mergeCatalogTokens(sourceURLs []string, incoming, existing map[string]string) map[string]string {
@@ -305,7 +334,13 @@ func mergeCatalogTokens(sourceURLs []string, incoming, existing map[string]strin
 				newTokens[u] = existingToken
 			}
 		default:
-			newTokens[u] = token
+			if isMaskedCatalogCredential(token) {
+				if existingToken, ok := existing[u]; ok {
+					newTokens[u] = existingToken
+				}
+			} else {
+				newTokens[u] = token
+			}
 		}
 	}
 	for _, u := range sourceURLs {
@@ -321,16 +356,15 @@ func mergeCatalogTokens(sourceURLs []string, incoming, existing map[string]strin
 
 func storeCatalogTokens(req api.Context, catalogName string, tokens, existing map[string]string) error {
 	if len(tokens) > 0 {
-		if err := req.GPTClient.CreateCredential(req.Context(), gptscript.Credential{
-			Context:  catalogName,
-			ToolName: mcpcataloghandler.CatalogCredentialToolName,
-			Type:     gptscript.CredentialTypeTool,
-			Env:      tokens,
+		if err := req.GatewayClient.UpsertCredential(req.Context(), gatewaytypes.Credential{
+			Context: catalogName,
+			Name:    mcpcataloghandler.CatalogCredentialToolName,
+			Secrets: tokens,
 		}); err != nil {
 			return fmt.Errorf("failed to store catalog credentials: %w", err)
 		}
 	} else if len(existing) > 0 {
-		if err := req.GPTClient.DeleteCredential(req.Context(), catalogName, mcpcataloghandler.CatalogCredentialToolName); err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		if _, err := req.GatewayClient.DeleteCredential(req.Context(), catalogName, mcpcataloghandler.CatalogCredentialToolName); err != nil {
 			return fmt.Errorf("failed to delete catalog credentials: %w", err)
 		}
 	}
@@ -344,7 +378,7 @@ func maskCatalogCredentials(sourceURLs []string, tokenEnv map[string]string) map
 			if maskedCredentials == nil {
 				maskedCredentials = make(map[string]string)
 			}
-			maskedCredentials[u] = "*"
+			maskedCredentials[u] = maskCatalogCredential(tokenEnv[u])
 		}
 	}
 	return maskedCredentials

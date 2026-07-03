@@ -1,6 +1,7 @@
 package mcpgateway
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -8,11 +9,11 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
 	"github.com/obot-platform/obot/pkg/api/handlers"
 	"github.com/obot-platform/obot/pkg/controller/handlers/systemmcpserver"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
@@ -23,34 +24,26 @@ import (
 
 type Handler struct {
 	mcpSessionManager         *mcp.SessionManager
-	webhookHelper             *mcp.WebhookHelper
-	nanobotIntegrationEnabled bool
-	scope                     string
 	transport                 http.RoundTripper
+	secretBindingAllowedLabel string
 }
 
-func NewHandler(mcpSessionManager *mcp.SessionManager, webhookHelper *mcp.WebhookHelper, scopesSupported []string, nanobotIntegrationEnabled bool) *Handler {
-	var scope string
-	if len(scopesSupported) > 0 {
-		scope = fmt.Sprintf(", scope=\"%s\"", strings.Join(scopesSupported, " "))
-	}
+var errMCPServerRequiresConfiguration = errors.New("mcp server requires configuration")
+
+func NewHandler(mcpSessionManager *mcp.SessionManager, secretBindingAllowedLabel string) *Handler {
 	return &Handler{
 		mcpSessionManager:         mcpSessionManager,
-		webhookHelper:             webhookHelper,
-		nanobotIntegrationEnabled: nanobotIntegrationEnabled,
-		scope:                     scope,
 		transport:                 otelhttp.NewTransport(http.DefaultTransport),
+		secretBindingAllowedLabel: secretBindingAllowedLabel,
 	}
 }
 
 func (h *Handler) Proxy(req api.Context) error {
-	if req.User.GetUID() == "anonymous" {
-		req.ResponseWriter.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="invalid_request", error_description="Invalid access token", resource_metadata="%s/.well-known/oauth-protected-resource%s"%s`, strings.TrimSuffix(req.APIBaseURL, "/api"), req.URL.Path, h.scope))
-		return apierrors.NewUnauthorized("user is not authenticated")
-	}
-
 	serverConfig, mcpURL, allowDifferentPaths, err := h.ensureServerIsDeployed(req)
 	if err != nil {
+		if errors.Is(err, errMCPServerRequiresConfiguration) {
+			return nil
+		}
 		return fmt.Errorf("failed to ensure server is deployed: %v", err)
 	}
 
@@ -111,16 +104,21 @@ func (h *Handler) ensureServerIsDeployed(req api.Context) (mcp.ServerConfig, str
 		return h.ensureSystemServerIsDeployed(req, mcpID)
 	}
 
-	mcpID, mcpServer, mcpServerConfig, err := handlers.ServerForActionWithConnectID(req, mcpID)
+	connectID := mcpID
+	mcpID, mcpServer, mcpServerConfig, missingConfig, err := handlers.ServerForActionWithConnectIDAllowMissingConfig(req, mcpID, h.secretBindingAllowedLabel, handlers.ValidationOptionsWithResourceMaximums(h.mcpSessionManager))
 	if err != nil {
 		return mcp.ServerConfig{}, "", false, fmt.Errorf("failed to get mcp server config: %w", err)
 	}
 	if mcpServer.Spec.Template {
 		return mcp.ServerConfig{}, "", false, apierrors.NewNotFound(schema.GroupResource{Group: "obot.obot.ai", Resource: "mcpserver"}, mcpID)
 	}
+	if len(missingConfig) > 0 {
+		writeMCPAuthRequired(req, connectID)
+		return mcp.ServerConfig{}, "", false, errMCPServerRequiresConfiguration
+	}
 
 	// Add-hoc authorization for nanobot agents
-	if h.nanobotIntegrationEnabled && mcpServerConfig.NanobotAgentName != "" {
+	if mcpServerConfig.NanobotAgentName != "" {
 		var agent v1.NanobotAgent
 		if err = req.Get(&agent, mcpServerConfig.NanobotAgentName); err != nil {
 			return mcp.ServerConfig{}, "", false, fmt.Errorf("failed to get nanobot agent %q: %w", mcpServerConfig.NanobotAgentName, err)
@@ -135,7 +133,13 @@ func (h *Handler) ensureServerIsDeployed(req api.Context) (mcp.ServerConfig, str
 		return mcp.ServerConfig{}, "", false, fmt.Errorf("failed to launch mcp server: %w", err)
 	}
 
-	return mcpServerConfig, url, h.nanobotIntegrationEnabled && mcpServerConfig.NanobotAgentName != "", nil
+	return mcpServerConfig, url, mcpServerConfig.NanobotAgentName != "", nil
+}
+
+func writeMCPAuthRequired(req api.Context, mcpID string) {
+	baseURL := strings.TrimSuffix(req.APIBaseURL, "/api")
+	req.ResponseWriter.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="Obot MCP Gateway", resource_metadata="%s/.well-known/oauth-protected-resource/mcp-connect/%s"`, baseURL, url.PathEscape(mcpID)))
+	http.Error(req.ResponseWriter, "MCP server requires configuration", http.StatusUnauthorized)
 }
 
 func (h *Handler) ensureSystemServerIsDeployed(req api.Context, mcpID string) (mcp.ServerConfig, string, bool, error) {
@@ -162,7 +166,7 @@ func (h *Handler) ensureSystemServerIsDeployed(req api.Context, mcpID string) (m
 
 	if needsCredentials {
 		credCtx := systemServer.Name
-		creds, err := req.GPTClient.ListCredentials(req.Context(), gptscript.ListCredentialsOptions{
+		creds, err := req.GatewayClient.ListCredentials(req.Context(), gateway.ListCredentialsOptions{
 			CredentialContexts: []string{credCtx},
 		})
 		if err != nil {
@@ -172,25 +176,25 @@ func (h *Handler) ensureSystemServerIsDeployed(req api.Context, mcpID string) (m
 		secretToolName := systemmcpserver.SecretInfoToolName(systemServer.Name)
 		for _, cred := range creds {
 			// Skip the secret info credential — those vars go to the shim only, not the MCP server.
-			if cred.ToolName == secretToolName {
+			if cred.Name == secretToolName {
 				continue
 			}
-			credDetail, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, cred.ToolName)
+			credDetail, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, cred.Name)
 			if err != nil {
 				continue
 			}
-			maps.Copy(credEnv, credDetail.Env)
+			maps.Copy(credEnv, credDetail.Secrets)
 		}
 	}
 
 	// Retrieve the token exchange credential
 	var secretsCred map[string]string
-	tokenExchangeCred, err := req.GPTClient.RevealCredential(req.Context(), []string{systemServer.Name}, systemmcpserver.SecretInfoToolName(systemServer.Name))
+	tokenExchangeCred, err := req.GatewayClient.RevealCredential(req.Context(), []string{systemServer.Name}, systemmcpserver.SecretInfoToolName(systemServer.Name))
 	if err == nil {
-		secretsCred = tokenExchangeCred.Env
+		secretsCred = tokenExchangeCred.Secrets
 	}
 
-	credEnv, err = mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, systemServer.Spec.Manifest.Env, systemServer.Spec.Manifest.RemoteConfig, credEnv)
+	credEnv, err = mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, systemServer.Spec.Manifest.Env, systemServer.Spec.Manifest.RemoteConfig, credEnv, h.secretBindingAllowedLabel)
 	if err != nil {
 		return mcp.ServerConfig{}, "", false, fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}

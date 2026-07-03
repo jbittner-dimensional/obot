@@ -1,9 +1,11 @@
 import { dev } from '$app/environment';
 import {
-	AdminService,
-	ChatService,
+	UserService,
+	type AppNotification,
 	type AppPreferences,
 	type DefaultModelAlias,
+	type License,
+	type Model,
 	type Profile,
 	type Version
 } from '$lib/services';
@@ -17,17 +19,26 @@ export const load: LayoutLoad = async ({ fetch }) => {
 	let appPreferences: AppPreferences | undefined;
 	let profile: Profile | undefined;
 	let version: Version | undefined;
+	let license: License | undefined;
 	let defaultModelAliases: DefaultModelAlias[] | undefined;
+	let models: Model[] | undefined;
+	let appNotification: AppNotification | undefined;
 
 	try {
-		version = await ChatService.getVersion({ fetch });
+		version = await UserService.getVersion({ fetch });
 	} catch {
 		version = undefined;
 	}
 
 	try {
-		const response = await AdminService.listAppPreferences({ fetch });
-		const response2 = await ChatService.getProfile({ fetch });
+		license = await UserService.getLicense({ fetch });
+	} catch {
+		license = undefined;
+	}
+
+	try {
+		const response = await UserService.listAppPreferences({ fetch });
+		const response2 = await UserService.getProfile({ fetch });
 		appPreferences = compileAppPreferences(response);
 		profile = response2;
 	} catch {
@@ -36,7 +47,7 @@ export const load: LayoutLoad = async ({ fetch }) => {
 	}
 
 	try {
-		profile = await ChatService.getProfile({ fetch });
+		profile = await UserService.getProfile({ fetch });
 	} catch {
 		profile = {
 			id: '',
@@ -46,16 +57,27 @@ export const load: LayoutLoad = async ({ fetch }) => {
 			effectiveRole: 0,
 			groups: [],
 			unauthorized: true,
-			username: '',
-			autonomousToolUseEnabled: false
+			username: ''
 		};
 	}
 
 	if (!profile.unauthorized) {
 		try {
-			defaultModelAliases = await ChatService.listDefaultModelAliases({ fetch });
+			defaultModelAliases = await UserService.listDefaultModelAliases({ fetch });
 		} catch {
 			defaultModelAliases = undefined;
+		}
+
+		try {
+			models = await UserService.listModels({ fetch });
+		} catch {
+			models = undefined;
+		}
+
+		try {
+			appNotification = await UserService.getAppNotification({ fetch });
+		} catch {
+			appNotification = undefined;
 		}
 	}
 
@@ -63,6 +85,9 @@ export const load: LayoutLoad = async ({ fetch }) => {
 		appPreferences,
 		profile,
 		version,
-		defaultModelAliases
+		license,
+		defaultModelAliases,
+		models,
+		appNotification
 	};
 };

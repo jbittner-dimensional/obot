@@ -6,19 +6,25 @@ import (
 
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
+	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 )
 
-type K8sSettingsHandler struct{}
+type K8sSettingsHandler struct {
+	mcpSessionManager *mcp.SessionManager
+}
 
-func NewK8sSettingsHandler() *K8sSettingsHandler {
-	return &K8sSettingsHandler{}
+func NewK8sSettingsHandler(mcpSessionManager *mcp.SessionManager) *K8sSettingsHandler {
+	return &K8sSettingsHandler{
+		mcpSessionManager: mcpSessionManager,
+	}
 }
 
 func (h *K8sSettingsHandler) Get(req api.Context) error {
@@ -38,6 +44,20 @@ func (h *K8sSettingsHandler) Get(req api.Context) error {
 	return req.Write(converted)
 }
 
+func (h *K8sSettingsHandler) Defaults(req api.Context) error {
+	var settings v1.K8sSettings
+	if err := req.Storage.Get(req.Context(), client.ObjectKey{
+		Namespace: req.Namespace(),
+		Name:      system.K8sSettingsName,
+	}, &settings); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	// Match the resources the Kubernetes backend will actually use when no
+	// explicit defaults are configured. Resource maximums cap implicit fallbacks.
+	return req.Write(convertResourceRequirements(mcp.EffectiveDefaultMCPResourceRequirementsWithMaximums(settings.Spec, h.mcpSessionManager.KubernetesResourceMaximums())))
+}
+
 func (h *K8sSettingsHandler) Update(req api.Context) error {
 	var input types.K8sSettings
 	if err := req.Read(&input); err != nil {
@@ -45,10 +65,11 @@ func (h *K8sSettingsHandler) Update(req api.Context) error {
 	}
 
 	var (
-		affinity    corev1.Affinity
-		tolerations []corev1.Toleration
-		resources   corev1.ResourceRequirements
-		errs        []error
+		affinity              corev1.Affinity
+		tolerations           []corev1.Toleration
+		resources             corev1.ResourceRequirements
+		nanobotAgentResources corev1.ResourceRequirements
+		errs                  []error
 	)
 
 	if input.Affinity != "" {
@@ -66,6 +87,12 @@ func (h *K8sSettingsHandler) Update(req api.Context) error {
 	if input.Resources != "" {
 		if err := yaml.UnmarshalStrict([]byte(input.Resources), &resources); err != nil {
 			errs = append(errs, fmt.Errorf("invalid resources YAML: %v", err))
+		}
+	}
+
+	if input.NanobotAgentResources != "" {
+		if err := yaml.UnmarshalStrict([]byte(input.NanobotAgentResources), &nanobotAgentResources); err != nil {
+			errs = append(errs, fmt.Errorf("invalid nanobotAgentResources YAML: %v", err))
 		}
 	}
 
@@ -144,6 +171,16 @@ func (h *K8sSettingsHandler) Update(req api.Context) error {
 			settings.Spec.NanobotWorkspaceSize = ""
 		}
 
+		if input.NanobotAgentResources != "" {
+			settings.Spec.NanobotAgentResources = &nanobotAgentResources
+		} else {
+			settings.Spec.NanobotAgentResources = nil
+		}
+
+		if err := validateK8sSettingsResourceMaximums(h.mcpSessionManager, settings.Spec); err != nil {
+			return err
+		}
+
 		return req.Storage.Update(req.Context(), &settings)
 	}); err != nil {
 		return err
@@ -155,6 +192,23 @@ func (h *K8sSettingsHandler) Update(req api.Context) error {
 	}
 
 	return req.Write(converted)
+}
+
+func convertResourceRequirements(resources corev1.ResourceRequirements) *types.MCPResourceRequirements {
+	result := &types.MCPResourceRequirements{}
+	if cpu, ok := resources.Requests[corev1.ResourceCPU]; ok {
+		result.Requests.CPU = cpu.String()
+	}
+	if memory, ok := resources.Requests[corev1.ResourceMemory]; ok {
+		result.Requests.Memory = memory.String()
+	}
+	if cpu, ok := resources.Limits[corev1.ResourceCPU]; ok {
+		result.Limits.CPU = cpu.String()
+	}
+	if memory, ok := resources.Limits[corev1.ResourceMemory]; ok {
+		result.Limits.Memory = memory.String()
+	}
+	return result
 }
 
 func convertK8sSettings(settings v1.K8sSettings) (types.K8sSettings, error) {
@@ -197,6 +251,14 @@ func convertK8sSettings(settings v1.K8sSettings) (types.K8sSettings, error) {
 
 	if settings.Spec.NanobotWorkspaceSize != "" {
 		result.NanobotWorkspaceSize = settings.Spec.NanobotWorkspaceSize
+	}
+
+	if settings.Spec.NanobotAgentResources != nil {
+		nanobotAgentResourcesYAML, err := yaml.Marshal(settings.Spec.NanobotAgentResources)
+		if err != nil {
+			return types.K8sSettings{}, err
+		}
+		result.NanobotAgentResources = string(nanobotAgentResourcesYAML)
 	}
 
 	// Convert PSA settings

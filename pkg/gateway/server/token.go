@@ -19,11 +19,14 @@ import (
 )
 
 type tokenRequestRequest struct {
-	ID                    string `json:"id"`
-	ProviderName          string `json:"providerName"`
-	ProviderNamespace     string `json:"providerNamespace"`
-	CompletionRedirectURL string `json:"completionRedirectURL"`
-	NoExpiration          bool   `json:"noExpiration"`
+	ID                    string             `json:"id"`
+	Name                  string             `json:"name"`
+	Description           string             `json:"description"`
+	ProviderName          string             `json:"providerName"`
+	ProviderNamespace     string             `json:"providerNamespace"`
+	CompletionRedirectURL string             `json:"completionRedirectURL"`
+	NoExpiration          bool               `json:"noExpiration"`
+	Scopes                types.APIKeyScopes `json:"scopes"`
 }
 
 type refreshTokenResponse struct {
@@ -82,8 +85,11 @@ func (s *Server) tokenRequest(apiContext api.Context) error {
 
 	tokenReq := &types.TokenRequest{
 		ID:                    reqObj.ID,
+		Name:                  reqObj.Name,
+		Description:           reqObj.Description,
 		CompletionRedirectURL: reqObj.CompletionRedirectURL,
 		NoExpiration:          reqObj.NoExpiration,
+		Scopes:                reqObj.Scopes,
 	}
 
 	if err := s.db.WithContext(apiContext.Context()).Create(tokenReq).Error; err != nil {

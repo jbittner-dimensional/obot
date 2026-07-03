@@ -361,6 +361,487 @@ func TestConfigurationHasDrifted(t *testing.T) {
 			expectedError: false,
 		},
 		{
+			name: "no drift - env secret bindings compare by value",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "api-key"},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "api-key"},
+				}}},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - env secret binding name changes",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					SecretBinding: &types.MCPSecretBinding{Name: "old-secret", Key: "api-key"},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					SecretBinding: &types.MCPSecretBinding{Name: "new-secret", Key: "api-key"},
+				}}},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "drift - env secret binding key changes",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "old-key"},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "new-key"},
+				}}},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "no drift - admin-added deployed env secret binding is ignored",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					Name:          "API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "api-key", AdminAdded: true},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:       "API_KEY",
+					Name:      "API Key",
+					Required:  true,
+					Sensitive: true,
+				}}},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "no drift - admin-added deployed extra env secret binding is ignored",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "ADMIN_API_KEY",
+					Name:          "Admin API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "api-key", AdminAdded: true},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - catalog entry adds env secret binding over admin-added binding",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					Name:          "API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "admin-secret", Key: "api-key", AdminAdded: true},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					Name:          "API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "catalog-secret", Key: "api-key"},
+				}}},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "no drift - admin-added env secret binding ignored on snapshot side",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:       "API_KEY",
+					Name:      "API Key",
+					Required:  true,
+					Sensitive: true,
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					Name:          "API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "admin-secret", Key: "api-key", AdminAdded: true},
+				}}},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - catalog entry adds env secret binding",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:       "API_KEY",
+					Name:      "API Key",
+					Required:  true,
+					Sensitive: true,
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					Name:          "API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "catalog-secret", Key: "api-key"},
+				}}},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "drift - catalog entry removes env secret binding",
+			serverManifest: types.MCPServerManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:           "API_KEY",
+					Name:          "API Key",
+					Required:      true,
+					Sensitive:     true,
+					SecretBinding: &types.MCPSecretBinding{Name: "catalog-secret", Key: "api-key"},
+				}}},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:      "test-server",
+				Runtime:   types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{Package: "test-package"},
+				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+					Key:       "API_KEY",
+					Name:      "API Key",
+					Required:  true,
+					Sensitive: true,
+				}}},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "no drift - remote header secret bindings compare by value",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{
+					URL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "token"},
+					}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "token"},
+					}},
+				},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - remote header secret binding name changes",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{
+					URL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						SecretBinding: &types.MCPSecretBinding{Name: "old-secret", Key: "token"},
+					}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						SecretBinding: &types.MCPSecretBinding{Name: "new-secret", Key: "token"},
+					}},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "drift - remote header secret binding key changes",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{
+					URL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "old-token"},
+					}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "new-token"},
+					}},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "no drift - admin-added deployed remote header secret binding is ignored",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{
+					URL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						Name:          "Authorization",
+						Required:      true,
+						Sensitive:     true,
+						SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "token", AdminAdded: true},
+					}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:       "Authorization",
+						Name:      "Authorization",
+						Required:  true,
+						Sensitive: true,
+					}},
+				},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - catalog entry adds remote header secret binding",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{
+					URL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:       "Authorization",
+						Name:      "Authorization",
+						Required:  true,
+						Sensitive: true,
+					}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						Name:          "Authorization",
+						Required:      true,
+						Sensitive:     true,
+						SecretBinding: &types.MCPSecretBinding{Name: "catalog-secret", Key: "token"},
+					}},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "drift - catalog entry removes remote header secret binding",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteRuntimeConfig{
+					URL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:           "Authorization",
+						Name:          "Authorization",
+						Required:      true,
+						Sensitive:     true,
+						SecretBinding: &types.MCPSecretBinding{Name: "catalog-secret", Key: "token"},
+					}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeRemote,
+				RemoteConfig: &types.RemoteCatalogConfig{
+					FixedURL: "https://api.example.com/mcp",
+					Headers: []types.MCPHeader{{
+						Key:       "Authorization",
+						Name:      "Authorization",
+						Required:  true,
+						Sensitive: true,
+					}},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "no drift - identical multi-user config",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{
+					Package: "test-package",
+				},
+				MultiUserConfig: &types.MultiUserConfig{
+					UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{
+					Package: "test-package",
+				},
+				MultiUserConfig: &types.MultiUserConfig{
+					UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}},
+				},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - different multi-user config headers",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{
+					Package: "test-package",
+				},
+				MultiUserConfig: &types.MultiUserConfig{
+					UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{
+					Package: "test-package",
+				},
+				MultiUserConfig: &types.MultiUserConfig{
+					UserDefinedHeaders: []types.MCPHeader{{Key: "X-Other"}},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "drift - multi-user config added",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{
+					Package: "test-package",
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeUVX,
+				UVXConfig: &types.UVXRuntimeConfig{
+					Package: "test-package",
+				},
+				MultiUserConfig: &types.MultiUserConfig{
+					UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
 			name: "drift - different env values",
 			serverManifest: types.MCPServerManifest{
 				Name:        "test-server",
@@ -379,6 +860,88 @@ func TestConfigurationHasDrifted(t *testing.T) {
 					Package: "test-package",
 				},
 				Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{Key: "KEY2", Name: "key2"}}},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "no drift - identical resources",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeContainerized,
+				ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+					Image: "example/mcp:1.0.0",
+					Port:  8080,
+					Path:  "/mcp",
+				},
+				Resources: &types.MCPResourceRequirements{
+					Requests: types.MCPResourceRequests{CPU: "250m", Memory: "512Mi"},
+					Limits:   types.MCPResourceRequests{CPU: "1", Memory: "1Gi"},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeContainerized,
+				ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+					Image: "example/mcp:1.0.0",
+					Port:  8080,
+					Path:  "/mcp",
+				},
+				Resources: &types.MCPResourceRequirements{
+					Requests: types.MCPResourceRequests{CPU: "250m", Memory: "512Mi"},
+					Limits:   types.MCPResourceRequests{CPU: "1", Memory: "1Gi"},
+				},
+			},
+			expectedDrift: false,
+			expectedError: false,
+		},
+		{
+			name: "drift - different resources",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeContainerized,
+				ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+					Image: "example/mcp:1.0.0",
+					Port:  8080,
+					Path:  "/mcp",
+				},
+				Resources: &types.MCPResourceRequirements{
+					Requests: types.MCPResourceRequests{CPU: "250m", Memory: "512Mi"},
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeContainerized,
+				ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+					Image: "example/mcp:1.0.0",
+					Port:  8080,
+					Path:  "/mcp",
+				},
+				Resources: &types.MCPResourceRequirements{
+					Requests: types.MCPResourceRequests{CPU: "500m", Memory: "512Mi"},
+				},
+			},
+			expectedDrift: true,
+			expectedError: false,
+		},
+		{
+			name: "drift - resources added to catalog entry",
+			serverManifest: types.MCPServerManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeNPX,
+				NPXConfig: &types.NPXRuntimeConfig{
+					Package: "@test/package",
+				},
+			},
+			entryManifest: types.MCPServerCatalogEntryManifest{
+				Name:    "test-server",
+				Runtime: types.RuntimeNPX,
+				NPXConfig: &types.NPXRuntimeConfig{
+					Package: "@test/package",
+				},
+				Resources: &types.MCPResourceRequirements{
+					Requests: types.MCPResourceRequests{CPU: "250m", Memory: "512Mi"},
+				},
 			},
 			expectedDrift: true,
 			expectedError: false,
@@ -442,7 +1005,7 @@ func TestConfigurationHasDrifted(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			drifted, err := configurationHasDrifted(tt.serverManifest, tt.entryManifest, false)
+			drifted, err := ConfigurationHasDrifted(tt.serverManifest, tt.entryManifest, false)
 
 			if tt.expectedError {
 				if err == nil {
@@ -549,6 +1112,20 @@ func TestRuntimeSpecificDriftFunctions(t *testing.T) {
 		if !result {
 			t.Errorf("Expected drift=true, got drift=%v", result)
 		}
+	})
+
+	t.Run("multiUserConfigHasDrifted", func(t *testing.T) {
+		assert.False(t, multiUserConfigHasDrifted(nil, nil))
+		assert.True(t, multiUserConfigHasDrifted(nil, &types.MultiUserConfig{}))
+		assert.True(t, multiUserConfigHasDrifted(&types.MultiUserConfig{}, nil))
+		assert.False(t, multiUserConfigHasDrifted(
+			&types.MultiUserConfig{UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}}},
+			&types.MultiUserConfig{UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}}},
+		))
+		assert.True(t, multiUserConfigHasDrifted(
+			&types.MultiUserConfig{UserDefinedHeaders: []types.MCPHeader{{Key: "X-User"}}},
+			&types.MultiUserConfig{UserDefinedHeaders: []types.MCPHeader{{Key: "X-Other"}}},
+		))
 	})
 
 	t.Run("default deny semantics are compared effectively", func(t *testing.T) {
@@ -659,6 +1236,200 @@ func newMCPServer(name string) *v1.MCPServer {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: "default",
+		},
+	}
+}
+
+func TestDetectDriftMarksCatalogEntryDeploymentNeedingUpdateForResources(t *testing.T) {
+	resources := &types.MCPResourceRequirements{
+		Requests: types.MCPResourceRequests{CPU: "500m", Memory: "512Mi"},
+	}
+	entry := newMCPServerCatalogEntry("template-entry", types.MCPServerCatalogEntryManifest{
+		Name:           "Shared Template",
+		Runtime:        types.RuntimeContainerized,
+		ServerUserType: types.ServerUserTypeMultiUser,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+		Resources: resources,
+	})
+	server := newMCPServer("shared-server")
+	server.Spec.MCPCatalogID = "default"
+	server.Spec.MCPServerCatalogEntryName = entry.Name
+	server.Spec.Manifest = types.MCPServerManifest{
+		Name:    "Shared Template",
+		Runtime: types.RuntimeContainerized,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+		Resources: &types.MCPResourceRequirements{
+			Requests: types.MCPResourceRequests{CPU: "250m", Memory: "512Mi"},
+		},
+	}
+
+	client := newFakeClient(t, entry, server)
+	err := (&Handler{}).DetectDrift(router.Request{
+		Client:    client,
+		Ctx:       context.Background(),
+		Object:    server,
+		Namespace: server.Namespace,
+		Name:      server.Name,
+	}, &router.ResponseWrapper{})
+	require.NoError(t, err)
+
+	var updated v1.MCPServer
+	require.NoError(t, client.Get(context.Background(), router.Key(server.Namespace, server.Name), &updated))
+	assert.True(t, updated.Status.NeedsUpdate)
+}
+
+func TestDetectDriftMarksMultiUserCatalogEntryDeploymentNeedingUpdate(t *testing.T) {
+	entry := newMCPServerCatalogEntry("template-entry", types.MCPServerCatalogEntryManifest{
+		Name:           "Shared Template",
+		Runtime:        types.RuntimeContainerized,
+		ServerUserType: types.ServerUserTypeMultiUser,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:2.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+	})
+	server := newMCPServer("shared-server")
+	server.Spec.MCPCatalogID = "default"
+	server.Spec.MCPServerCatalogEntryName = entry.Name
+	server.Spec.Manifest = types.MCPServerManifest{
+		Name:    "Shared Template",
+		Runtime: types.RuntimeContainerized,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+	}
+
+	client := newFakeClient(t, entry, server)
+	err := (&Handler{}).DetectDrift(router.Request{
+		Client:    client,
+		Ctx:       context.Background(),
+		Object:    server,
+		Namespace: server.Namespace,
+		Name:      server.Name,
+	}, &router.ResponseWrapper{})
+	require.NoError(t, err)
+
+	var updated v1.MCPServer
+	require.NoError(t, client.Get(context.Background(), router.Key(server.Namespace, server.Name), &updated))
+	assert.True(t, updated.Status.NeedsUpdate)
+}
+
+func TestDetectDriftClearsMultiUserCatalogEntryDeploymentWhenConfigurationMatches(t *testing.T) {
+	entry := newMCPServerCatalogEntry("template-entry", types.MCPServerCatalogEntryManifest{
+		Name:           "Shared Template",
+		Runtime:        types.RuntimeContainerized,
+		ServerUserType: types.ServerUserTypeMultiUser,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+	})
+	server := newMCPServer("shared-server")
+	server.Spec.MCPCatalogID = "default"
+	server.Spec.MCPServerCatalogEntryName = entry.Name
+	server.Spec.Manifest = types.MCPServerManifest{
+		Name:    "Shared Template",
+		Runtime: types.RuntimeContainerized,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+	}
+	server.Status.NeedsUpdate = true
+
+	client := newFakeClient(t, entry, server)
+	err := (&Handler{}).DetectDrift(router.Request{
+		Client:    client,
+		Ctx:       context.Background(),
+		Object:    server,
+		Namespace: server.Namespace,
+		Name:      server.Name,
+	}, &router.ResponseWrapper{})
+	require.NoError(t, err)
+
+	var updated v1.MCPServer
+	require.NoError(t, client.Get(context.Background(), router.Key(server.Namespace, server.Name), &updated))
+	assert.False(t, updated.Status.NeedsUpdate)
+}
+
+func TestDetectDriftClearsMultiUserCatalogEntryDeploymentWithAdminAddedEnvBinding(t *testing.T) {
+	entry := newMCPServerCatalogEntry("template-entry", types.MCPServerCatalogEntryManifest{
+		Name:           "Shared Template",
+		Runtime:        types.RuntimeContainerized,
+		ServerUserType: types.ServerUserTypeMultiUser,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+		Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+			Key:       "API_KEY",
+			Name:      "API Key",
+			Required:  true,
+			Sensitive: true,
+		}}},
+	})
+	server := newMCPServer("shared-server")
+	server.Spec.MCPCatalogID = "default"
+	server.Spec.MCPServerCatalogEntryName = entry.Name
+	server.Spec.Manifest = types.MCPServerManifest{
+		Name:    "Shared Template",
+		Runtime: types.RuntimeContainerized,
+		ContainerizedConfig: &types.ContainerizedRuntimeConfig{
+			Image: "example/mcp:1.0.0",
+			Port:  8080,
+			Path:  "/mcp",
+		},
+		Env: []types.MCPEnv{{MCPHeader: types.MCPHeader{
+			Key:           "API_KEY",
+			Name:          "API Key",
+			Required:      true,
+			Sensitive:     true,
+			SecretBinding: &types.MCPSecretBinding{Name: "bound-secret", Key: "api-key", AdminAdded: true},
+		}}},
+	}
+	server.Status.NeedsUpdate = true
+
+	client := newFakeClient(t, entry, server)
+	err := (&Handler{}).DetectDrift(router.Request{
+		Client:    client,
+		Ctx:       context.Background(),
+		Object:    server,
+		Namespace: server.Namespace,
+		Name:      server.Name,
+	}, &router.ResponseWrapper{})
+	require.NoError(t, err)
+
+	var updated v1.MCPServer
+	require.NoError(t, client.Get(context.Background(), router.Key(server.Namespace, server.Name), &updated))
+	assert.False(t, updated.Status.NeedsUpdate)
+}
+
+func newMCPServerCatalogEntry(name string, manifest types.MCPServerCatalogEntryManifest) *v1.MCPServerCatalogEntry {
+	return &v1.MCPServerCatalogEntry{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: v1.SchemeGroupVersion.String(),
+			Kind:       "MCPServerCatalogEntry",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+		},
+		Spec: v1.MCPServerCatalogEntrySpec{
+			Manifest: manifest,
 		},
 	}
 }

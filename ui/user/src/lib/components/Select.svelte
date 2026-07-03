@@ -29,8 +29,8 @@
 	}
 </script>
 
-<script lang="ts" generics="T extends { id: string | number; label: string }">
-	import { ChevronDown, X, Check, SearchIcon } from 'lucide-svelte';
+<script lang="ts" generics="T extends { id: string | number; label: string; disabled?: boolean }">
+	import { ChevronDown, X, Check, SearchIcon } from '@lucide/svelte';
 	import { tick, type Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { fade } from 'svelte/transition';
@@ -120,6 +120,8 @@
 	}
 
 	function handleSelect(option: T) {
+		if (option.disabled) return;
+
 		const key = option.id.toString();
 		const isSelected = selectedValues.some((d) => d === key);
 
@@ -146,6 +148,9 @@
 			});
 		}
 	}
+
+	const clearBtnClasses =
+		'btn btn-square border-transparent size-4 text-muted-content hover:text-base-content';
 </script>
 
 <div class={twMerge(classes?.root, (readonly || disabled) && 'pointer-events-none')}>
@@ -157,7 +162,7 @@
 			aria-expanded={popover?.matches(':popover-open') ?? false}
 			aria-controls={`${id}-popover`}
 			class={twMerge(
-				'dark:bg-surface1 text-md bg-background flex min-h-10 w-full grow cursor-pointer resize-none items-center gap-2 rounded-lg px-2 py-2 text-left shadow-sm',
+				'dark:bg-base-200 text-md bg-base-100 flex min-h-10 w-full grow cursor-pointer resize-none items-center gap-2 rounded-lg px-2 py-2 text-left shadow-sm',
 				disabled && 'pointer-events-none cursor-default opacity-50',
 				multiple && 'flex-wrap',
 				klass
@@ -199,7 +204,7 @@
 						{#each selectedOptions as selectedOption (selectedOption.id)}
 							<div
 								class={twMerge(
-									'text-md bg-surface3/50 dark:bg-surface2 inline-flex items-center gap-1 rounded-sm px-1',
+									'text-md bg-base-400/50 dark:bg-base-300 inline-flex items-center gap-1 rounded-sm px-1',
 									onClear && '',
 									classes?.buttonContent
 								)}
@@ -217,10 +222,7 @@
 
 								<div class="flex h-[22.5px] items-center place-self-start">
 									<button
-										class={twMerge(
-											'button rounded-xs p-0 transition-colors duration-300',
-											classes?.clear
-										)}
+										class={twMerge(clearBtnClasses, classes?.clear)}
 										{disabled}
 										onclick={(ev) => {
 											ev.preventDefault();
@@ -233,7 +235,7 @@
 											onClear?.(selectedOption, selected);
 										}}
 									>
-										<X class="size-4" />
+										<X class="size-3" />
 									</button>
 								</div>
 							</div>
@@ -254,19 +256,25 @@
 					{#if buttonStartContent}
 						{@render buttonStartContent()}
 					{/if}
-					<div class="min-w-0 flex-1 items-center gap-2 truncate">
+					<div
+						class={twMerge(
+							'min-w-0 flex-1 items-center gap-2 truncate',
+							!buttonStartContent && 'pl-2'
+						)}
+					>
 						{selectedOptions[0]?.label || placeholder || ''}
 					</div>
 				{/if}
 			{/if}
 
-			<ChevronDown class="size-5 shrink-0 self-start" />
+			<ChevronDown class="size-5 shrink-0 self-start translate-y-0.5" />
 		</div>
 
 		{#if onClear && !multiple}
 			<button
 				class={twMerge(
-					'button absolute top-1/2 right-12 -translate-y-1/2 p-1 transition-colors duration-300',
+					clearBtnClasses,
+					'absolute top-1/2 right-12 -translate-y-1/2',
 					classes?.clear
 				)}
 				onclick={() => {
@@ -290,7 +298,7 @@
 	>
 		{#if searchInDropdown}
 			<div
-				class="border-surface3 flex h-12 items-center border-b p-2"
+				class="border-base-400 flex h-12 items-center border-b p-2"
 				role="presentation"
 				onclick={() => input?.focus()}
 			>
@@ -299,7 +307,7 @@
 			</div>
 		{/if}
 		{#if availableOptions.length === 0}
-			<div class="text-on-surface1 px-4 py-2 font-light">No options available</div>
+			<div class="text-muted-content px-4 py-2 font-light">No options available</div>
 		{:else}
 			{#each availableOptions as option, index (option.id)}
 				{@const isSelected = selectedValues.some((d) => d === option.id)}
@@ -307,13 +315,15 @@
 
 				<button
 					class={twMerge(
-						'dark:hover:bg-surface3/50 hover:bg-surface2/50 text-md flex w-full items-center px-4 py-2 text-left break-all transition-colors duration-100',
+						'dark:hover:bg-base-400/50 hover:bg-base-300/50 text-md flex w-full items-center px-4 py-2 text-left break-all transition-colors duration-100',
 						isSelected &&
-							'dark:bg-surface3/90 dark:hover:bg-surface3/50 bg-surface2/90 hover:bg-surface3/50',
-						isHighlighted && 'dark:bg-surface3 bg-surface3',
+							'dark:bg-base-400/90 dark:hover:bg-base-400/50 bg-base-300/90 hover:bg-base-400/50',
+						isHighlighted && 'dark:bg-base-400 bg-base-400',
+						option.disabled && 'pointer-events-none cursor-not-allowed opacity-50',
 						classes?.option
 					)}
 					type="button"
+					disabled={option.disabled}
 					onclick={(e) => {
 						e.stopPropagation();
 						handleSelect(option);
@@ -335,7 +345,7 @@
 {#snippet clearAllButton()}
 	<button
 		class={twMerge(
-			'bg-surface3/50 dark:bg-surface2 hover:bg-surface3 dark:hover:bg-surface3 inline-flex rounded-sm px-1 text-xs transition-colors duration-300',
+			'bg-base-400/50 dark:bg-base-300 hover:bg-base-400 dark:hover:bg-base-400 inline-flex rounded-sm px-1 text-xs transition-colors duration-300',
 			classes?.buttonContent
 		)}
 		onclick={(ev) => {

@@ -110,10 +110,39 @@ export function setUrlParam(url: URL, key: string, value: string | null): void {
 	}
 }
 
+export function setUrlParamAndUpdateUrl(
+	url: string | URL,
+	key: string,
+	value?: string | null
+): void {
+	const newUrl = url instanceof URL ? new URL(url) : new URL(url, page.url);
+	setUrlParam(newUrl, key, value || null);
+	goto(newUrl, { replaceState: true, noScroll: true, keepFocus: true });
+}
+
 export function tryDecodeURIComponent(value: string): string {
 	try {
 		return decodeURIComponent(value);
 	} catch {
 		return value;
 	}
+}
+
+export function camelToSnakeCase(str: string): string {
+	return str.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
+}
+
+export function buildQueryString(
+	filters: Record<string, string | number | boolean | string[] | undefined | null>
+) {
+	return Object.entries(filters)
+		.filter(([_, value]) => value !== undefined && value !== null)
+		.map(([key, value]) => {
+			if (Array.isArray(value)) {
+				// Join arrays with commas for multi-value parameters
+				return `${camelToSnakeCase(key)}=${encodeURIComponent(value.join(','))}`;
+			}
+			return `${camelToSnakeCase(key)}=${typeof value === 'string' ? encodeURIComponent(value) : value}`;
+		})
+		.join('&');
 }

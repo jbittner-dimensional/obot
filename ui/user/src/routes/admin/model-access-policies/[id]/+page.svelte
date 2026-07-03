@@ -2,7 +2,7 @@
 	import Layout from '$lib/components/Layout.svelte';
 	import ModelAccessPolicyForm from '$lib/components/admin/ModelAccessPolicyForm.svelte';
 	import { PAGE_TRANSITION_DURATION } from '$lib/constants.js';
-	import { profile } from '$lib/stores/index.js';
+	import { accessibleModels, profile } from '$lib/stores/index.js';
 	import { goto } from '$lib/url';
 	import { fly } from 'svelte/transition';
 
@@ -14,10 +14,11 @@
 </script>
 
 <Layout {title} showBackButton>
-	<div class="mb-4 h-full w-full" in:fly={{ x: 100, duration }} out:fly={{ x: -100, duration }}>
+	<div class="h-full w-full" in:fly={{ x: 100, duration }} out:fly={{ x: -100, duration }}>
 		<ModelAccessPolicyForm
 			{modelAccessPolicy}
 			onUpdate={() => {
+				accessibleModels.refresh();
 				goto('/admin/model-access-policies');
 			}}
 			readonly={profile.current.isAdminReadonly?.()}

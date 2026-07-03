@@ -7,6 +7,8 @@ import (
 
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
+	"github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/skillaccessrule"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apiserver/pkg/authentication/user"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -21,42 +23,16 @@ const (
 )
 
 var (
-	apiKeyOptionalSkillRoutes = newPathMatcher(
-		"GET /api/skills",
-		"GET /api/skills/{id}",
-		"GET /api/skills/{id}/download",
-	)
 	adminAndOwnerRules = []string{
-		"/api/agents",
-		"/api/agents/",
-		"/api/projects",
-		"/api/projects/",
-		"/api/shares",
-		"/api/shares/",
-		"/api/tasks",
-		"/api/tasks/",
-		"/api/threads",
-		"GET /api/threads/{id}",
-		"GET /api/threads/{id}/files",
-		"GET /api/threads/{id}/knowledge-files",
-		"/api/tool-references",
-		"/api/tool-references/",
-		"GET /api/agents/{agent}/runs",
-		"GET /api/agents/{agent}/threads/{thread}/runs",
-		"GET /api/runs",
-		"GET /api/runs/{id}",
-		"GET /api/threads/{thread}/runs",
-		"/api/webhooks",
-		"/api/webhooks/",
-		"/api/sendgrid",
-		"/api/email-receivers",
-		"/api/email-receivers/",
-		"/api/cronjobs",
-		"/api/cronjobs/",
 		"/api/mcp-catalogs",
 		"/api/mcp-catalogs/",
+		"/api/model-info-source",
+		"/api/model-info-source/",
+		"GET /api/mcp-server-binding-secrets",
 		"/api/mcp-servers",
 		"/api/mcp-servers/",
+		"/api/all-mcps",
+		"/api/all-mcps/",
 		"/api/workspaces",
 		"/api/workspaces/",
 		"/api/mcp-webhook-validations",
@@ -66,20 +42,19 @@ var (
 		"/api/system-mcp-catalogs",
 		"/api/system-mcp-catalogs/",
 		"GET /api/mcp-audit-logs",
-		"GET /api/mcp-audit-logs/filter-options/{filter}",
-		"GET /api/mcp-audit-logs/detail/{audit_log_id}",
-		"GET /api/mcp-audit-logs/{mcp_id}",
+		"GET /api/mcp-audit-logs/",
 		"GET /api/mcp-stats",
-		"GET /api/mcp-stats/{mcp_id}",
+		"GET /api/mcp-stats/",
 		"GET /debug/pprof/",
 		"GET /debug/triggers",
 		"GET /debug/metrics",
+		"PUT /api/license",
+		"POST /api/license",
+		"DELETE /api/license",
 		"/api/auth-providers",
 		"/api/auth-providers/",
 		"/api/model-providers",
 		"/api/model-providers/",
-		"/api/file-scanner-providers",
-		"/api/file-scanner-providers/",
 		"GET /api/bookstrap",
 		"/api/models",
 		"/api/models/",
@@ -90,8 +65,6 @@ var (
 		"/api/message-policy-violations",
 		"/api/message-policy-violations/",
 		"GET /api/message-policy-violation-stats",
-		"/api/devices/scans",
-		"/api/devices/scans/",
 		"/api/devices/scan-stats",
 		"/api/devices/mcp-servers/",
 		"/api/devices/skills",
@@ -102,14 +75,11 @@ var (
 		"/api/available-models/",
 		"/api/default-model-aliases",
 		"/api/default-model-aliases/",
-		"/api/workflows",
-		"/api/workflows/",
-		"GET /api/users",
+		"/api/users",
 		"GET /api/groups",
 		"/api/group-role-assignments",
 		"/api/group-role-assignments/",
 		"POST /api/encrypt-all-users",
-		"/api/users/",
 		"GET /api/active-users",
 		"GET /api/token-usage",
 		"GET /api/total-token-usage",
@@ -117,15 +87,16 @@ var (
 		"DELETE /api/tokens/{id}",
 		"/api/oauth-apps",
 		"/api/oauth-apps/",
-		"/api/file-scanner-config",
 		"/api/user-default-role-settings",
 		"/api/setup/",
 		"/api/k8s-settings",
+		"/api/image-pull-secrets",
+		"/api/image-pull-secrets/",
 		"/api/mcp-capacity",
 		"/api/audit-log-exports",
-		"/api/audit-log-exports/{id}",
+		"/api/audit-log-exports/",
 		"/api/scheduled-audit-log-exports",
-		"/api/scheduled-audit-log-exports/{id}",
+		"/api/scheduled-audit-log-exports/",
 		"/api/storage-credentials",
 		"/api/storage-credentials/",
 		"/api/oauth-clients",
@@ -134,31 +105,21 @@ var (
 		"/api/skill-repositories/",
 		"/api/skill-access-rules",
 		"/api/skill-access-rules/",
-		"GET /api/skills",
-		"GET /api/skills/{id}",
-		"GET /api/skills/{id}/download",
 		"GET /api/eula",
 		"PUT /api/eula",
 		"PUT /api/app-preferences",
+		"PUT /api/app-notification",
 
 		// Allow admins to upload custom images
 		"POST /api/image/upload",
-
-		// This rule allows admins without an ACR to fetch tools for MCP servers in the default
-		// catalog (all catalogs really) via the UI. It goes to the same handler as /api/mcp-servers/{mcpserver_id}/tools,
-		// which admins already have access to from the rules above, so it's not exposing anything that
-		// wasn't already accessible to them.
-		// It's a bit of a hack, but it fixes the issue without refactoring the authz rules, changing the UI, or
-		// adding local authz checks to the handler (like the rest of the /api/all-mcps/ endpoints).
-		"GET /api/all-mcps/servers/{mcpserver_id}/tools",
 
 		// Admin API key management endpoints
 		"GET /api/admin-api-keys",
 		"GET /api/admin-api-keys/{id}",
 		"DELETE /api/admin-api-keys/{id}",
 
-		"/api/projectsv2",
-		"/api/projectsv2/",
+		"/api/projects",
+		"/api/projects/",
 		"GET /api/nanobot-agents",
 	}
 	staticRules = map[string][]string{
@@ -168,16 +129,10 @@ var (
 			"GET /api/admin-api-keys",
 			"GET /api/admin-api-keys/{id}",
 			"GET /api/mcp-audit-logs",
-			"GET /api/mcp-audit-logs/filter-options/{filter}",
-			"GET /api/mcp-audit-logs/detail/{audit_log_id}",
-			"GET /api/mcp-audit-logs/{mcp_id}",
+			"GET /api/mcp-audit-logs/",
 			"GET /api/mcp-stats",
-			"GET /api/mcp-stats/{mcp_id}",
+			"GET /api/mcp-stats/",
 			"GET /api/mcp-capacity",
-			"GET /api/threads",
-			"GET /api/threads/",
-			"GET /api/runs",
-			"GET /api/runs/",
 			"GET /api/users",
 			"GET /api/users/",
 			"GET /api/groups",
@@ -190,39 +145,28 @@ var (
 			"GET /api/mcp-webhook-validations",
 			"GET /api/mcp-webhook-validations/",
 			"GET /api/mcp-servers/",
-			"GET /api/tasks",
-			"GET /api/tasks/",
-			"GET /api/agents",
 			"GET /api/model-access-policies",
 			"GET /api/model-access-policies/",
 			"GET /api/message-policies",
 			"GET /api/message-policies/",
 			"GET /api/user-default-role-settings",
 			"GET /api/k8s-settings",
+			"GET /api/image-pull-secrets/capability",
+			"GET /api/image-pull-secrets",
+			"GET /api/image-pull-secrets/",
 			"POST /api/auth-providers/",
 			"GET /api/workspaces/",
-			"GET /api/projects/",
-			"GET /api/assistants/{assistant_id}/projects/",
 			"/api/audit-log-exports/",
-			"/api/audit-log-exports/{id}",
 			"/api/scheduled-audit-log-exports",
-			"/api/scheduled-audit-log-exports/{id}",
 			"/api/storage-credentials",
 			"/api/storage-credentials/",
 			"GET /api/skill-repositories",
 			"GET /api/skill-repositories/",
 			"GET /api/skill-access-rules",
 			"GET /api/skill-access-rules/",
-			"GET /api/skills",
-			"GET /api/skills/{id}",
-			"GET /api/skills/{id}/download",
 			"GET /api/message-policy-violations",
 			"GET /api/message-policy-violations/",
-			"GET /api/message-policy-violations/filter-options/{filter}",
-			"GET /api/message-policy-violations/{id}",
 			"GET /api/message-policy-violation-stats",
-			"GET /api/devices/scans",
-			"GET /api/devices/scans/",
 			"GET /api/devices/scan-stats",
 			"GET /api/devices/mcp-servers/",
 			"GET /api/devices/skills",
@@ -237,7 +181,6 @@ var (
 			// Allow access to the oauth2 endpoints
 			"/oauth2/",
 
-			"POST /api/webhooks/{namespace}/{id}",
 			"GET /api/token-request/{id}",
 			"POST /api/token-request",
 			"GET /api/token-request/{id}/{service}",
@@ -254,22 +197,12 @@ var (
 			"GET /api/app-oauth/get-token/{id}",
 			"GET /api/app-oauth/get-token",
 
-			"POST /api/sendgrid",
-
 			"GET /api/healthz",
 
 			"GET /api/app-preferences",
 
 			"GET /api/auth-providers",
 			"GET /api/auth-providers/{id}",
-
-			"POST /api/slack/events",
-
-			// Allow public access to read display info for featured Obots
-			// This is used in the unauthenticated landing page
-			"GET /api/shares",
-			"GET /api/templates",
-			"GET /api/tool-references",
 
 			"GET /.well-known/",
 			"POST /oauth/register/{mcp_id}",
@@ -279,6 +212,7 @@ var (
 			"POST /oauth/token/{mcp_id}",
 			"POST /oauth/token",
 			"GET /oauth/jwks.json",
+			"GET /oauth/client-metadata.json",
 
 			// Allow any user to read stored images.
 			// This allows the UI to display custom images to unauthenticated users.
@@ -292,29 +226,19 @@ var (
 			"POST /api/api-keys/auth",
 		},
 
-		types.GroupBasic: {
-			"/api/assistants",
-			"/api/llm-proxy/",
-			"POST /api/prompt",
+		types.GroupAPI: {
+			"POST /api/local-agent-audit-logs",
 			"GET /api/models",
 			"GET /api/model-providers",
-			"POST /api/image/generate",
 			"GET /api/users",
 			"GET /api/groups",
 
-			// Allow authenticated users to read and accept/reject project invitations.
-			// The security depends on the code being an unguessable UUID string,
-			// which is the project owner shares with the user that they are inviting.
-			"GET /api/projectinvitations/{code}",
-			"POST /api/projectinvitations/{code}",
-			"DELETE /api/projectinvitations/{code}",
+			"GET /api/app-notification",
 
 			// Allow authenticated users to read servers and entries from MCP catalogs.
-			// The authz logic is handled in the routes themselves, for now.
+			// Filtering is handled in the handler.
 			"GET /api/all-mcps/entries",
-			"GET /api/all-mcps/entries/{entry_id}",
 			"GET /api/all-mcps/servers",
-			"GET /api/all-mcps/servers/{mcp_server_id}",
 
 			// Audit log access for own servers (filtered in handler)
 			"GET /api/mcp-audit-logs",
@@ -324,35 +248,34 @@ var (
 			"GET /api/mcp-stats",
 			"GET /api/mcp-stats/{mcp_id}",
 
-			// Published artifacts — any authenticated user can publish and search.
-			// Artifact-specific access is enforced by resource authorization.
-			"POST   /api/published-artifacts",
-			"GET    /api/published-artifacts",
+			// Allow basic users to create and list projects
+			"POST /api/projects",
+			"GET /api/projects",
 
-			// Skill discovery and download are filtered in the handler.
-			"GET /api/skills",
-			"GET /api/skills/{id}",
-			"GET /api/skills/{id}/download",
+			// API key management for user's own keys
+			"POST /api/api-keys",
+			"GET /api/api-keys",
+			"GET /api/api-keys/{id}",
+			"DELETE /api/api-keys/{id}",
 
-			// Allow basic users to create and list ProjectV2 resources
-			"POST /api/projectsv2",
-			"GET /api/projectsv2",
-
-			// Device scans: any authenticated user can submit a scan via
-			// `obot scan`. Reads are admin/owner/auditor-only, gated by
-			// the rules above.
-			"POST /api/devices/scans",
+			"GET /api/users",
+			"GET /api/users/{user_id}",
+			"GET /api/default-model-aliases",
+			"/api/oauth/redirect/{namespace}/{name}",
+			"DELETE /api/me",
+			"PATCH /api/me",
+			"POST /api/logout-all",
+			"GET /api/version",
+			"GET /api/default-k8s-settings",
+			"GET /api/license",
+			"GET /api/setup/oauth-complete",
 		},
 
 		types.GroupPowerUserPlus: {
-			"GET /api/users",
-			"GET /api/users/{user_id}",
 			"GET /api/groups",
 		},
 
 		types.GroupPowerUser: {
-			"GET /api/users",
-			"GET /api/users/{user_id}",
 			"GET /api/mcp-audit-logs",
 			"GET /api/mcp-audit-logs/filter-options/{filter}",
 			"GET /api/mcp-audit-logs/{mcp_id}",
@@ -362,32 +285,31 @@ var (
 
 		types.GroupAuthenticated: {
 			"GET /oauth/userinfo",
-			"GET /api/users",
-			"GET /api/users/{user_id}",
-			"GET /api/default-model-aliases",
-			"/api/oauth/redirect/{namespace}/{name}",
 			"GET /api/me",
-			"DELETE /api/me",
-			"PATCH /api/me",
-			"POST /api/logout-all",
-			"GET /api/version",
-			"GET /api/setup/oauth-complete",
-
-			// API key management for user's own keys
-			"POST /api/api-keys",
-			"GET /api/api-keys",
-			"GET /api/api-keys/{id}",
-			"DELETE /api/api-keys/{id}",
 		},
 
-		// API key users have restricted access - they can only access MCP-connect routes and /api/me
-		// They get access to anyGroup routes automatically (health checks, OAuth flows, etc.)
-		types.GroupAPIKey: {
-			"GET /api/me",
-			"GET /api/users",
-			"GET /api/groups",
-			"POST /api/published-artifacts",
-			"GET /api/published-artifacts",
+		types.GroupSkills: {
+			// Skill discovery and download are filtered in the handler.
+			"GET /api/skills",
+		},
+
+		types.GroupPublishedArtifacts: {
+			// Published artifacts — any authenticated user can publish and search.
+			// Artifact-specific access is enforced by resource authorization.
+			"POST   /api/published-artifacts",
+			"GET    /api/published-artifacts",
+		},
+
+		types.GroupLLM: {
+			"/api/llm-proxy/",
+		},
+
+		types.GroupDeviceScans: {
+			// Device scans: any authenticated user can submit a scan via
+			// `obot scan` and read the scans they themselves submitted.
+			// Clamp list results to SubmittedBy == req.User.GetUID()
+			"POST /api/devices/scans",
+			"GET /api/devices/scans",
 		},
 
 		MetricsGroup: {
@@ -411,13 +333,15 @@ type Authorizer struct {
 	rules          []rule
 	cache          kclient.Client
 	uncached       kclient.Client
+	gatewayClient  *client.Client
 	apiResources   map[string]*pathMatcher
 	uiResources    *pathMatcher
 	acrHelper      *accesscontrolrule.Helper
+	skillHelper    *skillaccessrule.Helper
 	registryNoAuth bool
 }
 
-func NewAuthorizer(cache, uncached kclient.Client, devMode bool, acrHelper *accesscontrolrule.Helper, registryNoAuth bool) *Authorizer {
+func NewAuthorizer(gatewayClient *client.Client, cache, uncached kclient.Client, devMode bool, acrHelper *accesscontrolrule.Helper, skillHelper *skillaccessrule.Helper, registryNoAuth bool) *Authorizer {
 	apiBasedResources := make(map[string]*pathMatcher, len(apiResources))
 	for group, resources := range apiResources {
 		apiBasedResources[group] = newPathMatcher(resources...)
@@ -427,21 +351,19 @@ func NewAuthorizer(cache, uncached kclient.Client, devMode bool, acrHelper *acce
 		rules:          defaultRules(devMode, registryNoAuth),
 		cache:          cache,
 		uncached:       uncached,
+		gatewayClient:  gatewayClient,
 		apiResources:   apiBasedResources,
 		uiResources:    newPathMatcher(uiResources...),
 		acrHelper:      acrHelper,
+		skillHelper:    skillHelper,
 		registryNoAuth: registryNoAuth,
 	}
 }
 
-func (a *Authorizer) Authorize(req *http.Request, user user.Info) bool {
-	if authorizeAPIKeySkillRoutes(req, user) {
-		return true
-	}
-
-	userGroups := user.GetGroups()
+func (a *Authorizer) Authorize(req *http.Request, userInfo user.Info) bool {
+	user := newUser(userInfo)
 	for _, r := range a.rules {
-		if r.group == anyGroup || slices.Contains(userGroups, r.group) {
+		if r.group == anyGroup || slices.Contains(user.GetGroups(), r.group) {
 			if _, pattern := r.mux.Handler(req); pattern != "" {
 				return true
 			}
@@ -449,19 +371,6 @@ func (a *Authorizer) Authorize(req *http.Request, user user.Info) bool {
 	}
 
 	return a.authorizeAPIResources(req, user) || a.checkOAuthClient(req) || a.checkUI(req, user)
-}
-
-func authorizeAPIKeySkillRoutes(req *http.Request, user user.Info) bool {
-	if !slices.Contains(user.GetGroups(), types.GroupAPIKey) {
-		return false
-	}
-
-	if !slices.Contains(user.GetExtra()[types.APIKeySkillsAccessExtraKey], "true") {
-		return false
-	}
-
-	_, ok := apiKeyOptionalSkillRoutes.Match(req)
-	return ok
 }
 
 func (a *Authorizer) get(ctx context.Context, key kclient.ObjectKey, obj kclient.Object, opts ...kclient.GetOption) error {
@@ -488,27 +397,42 @@ func defaultRules(devMode bool, registryNoAuth bool) []rule {
 			group: group,
 			mux:   http.NewServeMux(),
 		}
+		seen := map[string]struct{}{}
 		for _, url := range staticRules[group] {
+			if _, ok := seen[url]; ok {
+				continue
+			}
+			seen[url] = struct{}{}
 			rule.mux.Handle(url, f)
 		}
 		rules = append(rules, rule)
 	}
 
-	var registryRule rule
+	var registryRuleBasic, registryRuleMCPOAuth rule
 	if registryNoAuth {
-		registryRule = rule{
+		registryRuleBasic = rule{
+			group: anyGroup,
+			mux:   http.NewServeMux(),
+		}
+		registryRuleMCPOAuth = rule{
 			group: anyGroup,
 			mux:   http.NewServeMux(),
 		}
 	} else {
-		registryRule = rule{
+		registryRuleBasic = rule{
 			group: types.GroupBasic,
 			mux:   http.NewServeMux(),
 		}
+		registryRuleMCPOAuth = rule{
+			group: types.GroupMCP,
+			mux:   http.NewServeMux(),
+		}
 	}
-	registryRule.mux.Handle("GET /v0.1", f)
-	registryRule.mux.Handle("GET /v0.1/", f)
-	rules = append(rules, registryRule)
+	registryRuleBasic.mux.Handle("GET /v0.1", f)
+	registryRuleBasic.mux.Handle("GET /v0.1/", f)
+	registryRuleMCPOAuth.mux.Handle("GET /v0.1", f)
+	registryRuleMCPOAuth.mux.Handle("GET /v0.1/", f)
+	rules = append(rules, registryRuleBasic, registryRuleMCPOAuth)
 
 	if devMode {
 		for group := range devModeRules {

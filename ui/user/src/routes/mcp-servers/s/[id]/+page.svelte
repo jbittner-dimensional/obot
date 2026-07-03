@@ -1,20 +1,33 @@
 <script lang="ts">
-	import { page } from '$app/state';
 	import Layout from '$lib/components/Layout.svelte';
 	import McpServerEntryForm from '$lib/components/admin/McpServerEntryForm.svelte';
 	import McpServerActions from '$lib/components/mcp/McpServerActions.svelte';
 	import { VirtualPageViewport } from '$lib/components/ui/virtual-page';
-	import { PAGE_TRANSITION_DURATION } from '$lib/constants';
-	import { ChatService } from '$lib/services/index.js';
+	import { DEFAULT_MCP_CATALOG_ID, PAGE_TRANSITION_DURATION } from '$lib/constants';
+	import { UserService } from '$lib/services';
+	import { getMCPDisplayName } from '$lib/services/user/mcp';
+	import { profile } from '$lib/stores';
 	import { type Component } from 'svelte';
 	import { fly } from 'svelte/transition';
 
 	const duration = PAGE_TRANSITION_DURATION;
 
 	let { data } = $props();
-	let { mcpServer, workspaceId } = $derived(data);
-	let title = $derived(mcpServer?.manifest?.name ?? 'MCP Server');
-	let promptInitialLaunch = $derived(page.url.searchParams.get('launch') === 'true');
+	let { mcpServer, catalogEntry, workspaceId } = $derived(data);
+	let title = $derived(getMCPDisplayName(mcpServer) || 'MCP Server');
+	let serverWorkspaceId = $derived(mcpServer?.powerUserWorkspaceID);
+	let serverScopeEntity = $derived(
+		serverWorkspaceId ? ('workspace' as const) : ('catalog' as const)
+	);
+	let serverScopeID = $derived(
+		serverWorkspaceId || mcpServer?.mcpCatalogID || DEFAULT_MCP_CATALOG_ID
+	);
+
+	let limitViews = $derived(
+		(serverWorkspaceId && workspaceId === serverWorkspaceId) || profile.current.hasAdminAccess?.()
+			? ['overview', 'tools', 'server-instances']
+			: ['overview', 'tools']
+	);
 </script>
 
 <Layout
@@ -28,10 +41,13 @@
 	{#snippet rightNavActions()}
 		<McpServerActions
 			server={mcpServer}
-			{promptInitialLaunch}
+			entry={catalogEntry}
+			catalogID={mcpServer?.mcpCatalogID}
+			workspaceID={workspaceId}
+			allowMultiUserServerConfigurationEdit
 			onOAuthConfigured={() => {
 				if (!mcpServer) return;
-				ChatService.getMcpCatalogServer(mcpServer.id).then((server) => {
+				UserService.getMcpCatalogServer(mcpServer.id).then((server) => {
 					mcpServer = server;
 				});
 			}}
@@ -39,7 +55,14 @@
 	{/snippet}
 	<div class="flex h-full flex-col gap-6 pb-8" in:fly={{ x: 100, delay: duration, duration }}>
 		{#if mcpServer}
-			<McpServerEntryForm entry={mcpServer} type="multi" id={workspaceId} entity="workspace" />
+			<McpServerEntryForm
+				entry={mcpServer}
+				type="multi"
+				id={serverScopeID}
+				entity={serverScopeEntity}
+				{limitViews}
+				connectOnly
+			/>
 		{/if}
 	</div>
 </Layout>

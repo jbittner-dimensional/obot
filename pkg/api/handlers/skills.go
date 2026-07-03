@@ -52,7 +52,7 @@ func (h *SkillHandler) List(req api.Context) error {
 		return err
 	}
 
-	includeInvalid := (req.UserIsAdmin() || req.UserIsOwner() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true"
+	includeInvalid := (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true"
 	query := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("q")))
 	filtered := make([]types.Skill, 0, len(items))
 	for _, item := range items {
@@ -88,6 +88,42 @@ func (h *SkillHandler) Get(req api.Context) error {
 	}
 
 	return req.Write(convertSkill(*skill))
+}
+
+func (h *SkillHandler) Preview(req api.Context) error {
+	skill, err := h.getAccessibleSkill(req, req.PathValue("id"))
+	if err != nil {
+		return err
+	}
+
+	cleanup, skillDir, err := h.materializeSkillSource(req.Context(), skill)
+	if err != nil {
+		return fmt.Errorf("failed to materialize skill source: %w", err)
+	}
+	defer cleanup()
+
+	skillFile := filepath.Join(skillDir, skillformat.SkillMainFile)
+	f, err := os.Open(skillFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return types.NewErrNotFound("%s not found for skill %s", skillformat.SkillMainFile, skill.Name)
+		}
+		return fmt.Errorf("failed to open %s: %w", skillformat.SkillMainFile, err)
+	}
+	defer f.Close()
+
+	content, err := io.ReadAll(io.LimitReader(f, maxSkillMDBytes+1))
+	if err != nil {
+		return fmt.Errorf("failed to read %s: %w", skillformat.SkillMainFile, err)
+	}
+	if len(content) > maxSkillMDBytes {
+		return types.NewErrBadRequest("%s exceeds maximum size of %d bytes", skillformat.SkillMainFile, maxSkillMDBytes)
+	}
+
+	req.ResponseWriter.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	req.WriteHeader(http.StatusOK)
+	_, err = req.ResponseWriter.Write(content)
+	return err
 }
 
 func (h *SkillHandler) Download(req api.Context) error {
@@ -127,18 +163,6 @@ func (h *SkillHandler) getAccessibleSkill(req api.Context, id string) (*v1.Skill
 		return nil, types.NewErrNotFound("skill %s not found", id)
 	}
 
-	if req.UserIsAdmin() || req.UserIsOwner() || req.UserIsAuditor() {
-		return &skill, nil
-	}
-
-	hasAccess, err := h.skillAccessRuleHelper.UserHasAccessToSkill(req.User, &skill)
-	if err != nil {
-		return nil, err
-	}
-	if !hasAccess {
-		return nil, types.NewErrNotFound("skill %s not found", id)
-	}
-
 	return &skill, nil
 }
 
@@ -148,7 +172,7 @@ func (h *SkillHandler) listAccessibleSkills(req api.Context, repoID string) ([]v
 		return nil, err
 	}
 	// Allow admins/owners/auditors to bypass skill access scope with ?all=true
-	if !allowAll && (req.UserIsAdmin() || req.UserIsOwner() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true" {
+	if !allowAll && (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true" {
 		allowAll = true
 	}
 

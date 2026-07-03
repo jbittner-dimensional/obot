@@ -1,20 +1,29 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { tooltip } from '$lib/actions/tooltip.svelte';
 	import { ADMIN_SESSION_STORAGE } from '$lib/constants';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
 		AdminService,
 		type MCPFilter,
 		type MCPCatalogServer,
-		ChatService,
+		UserService,
 		Group,
 		MCPCompositeDeletionDependencyError,
 		type LaunchServerType,
-		type MCPServerOAuthCredentialStatus
+		type MCPServerOAuthCredentialStatus,
+		type AccessControlRule,
+		type MCPCatalogEntry,
+		type MCPServerInstance,
+		type OrgUser
 	} from '$lib/services';
-	import type { AccessControlRule, MCPCatalogEntry, OrgUser } from '$lib/services/admin/types';
-	import { getServerTypeLabel, getUserRegistry } from '$lib/services/chat/mcp';
+	import {
+		getMCPDisplayName,
+		getServerTypeLabel,
+		getSource,
+		isMultiUserCatalogEntry,
+		isMultiUserServer
+	} from '$lib/services/user/mcp';
 	import { profile } from '$lib/stores';
 	import { success } from '$lib/stores/success';
 	import { goto } from '$lib/url';
@@ -22,35 +31,41 @@
 	import Confirm from '../Confirm.svelte';
 	import OverflowContainer from '../OverflowContainer.svelte';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
+	import Select from '../Select.svelte';
 	import CatalogConfigureForm, {
 		type LaunchFormData,
 		type CompositeLaunchFormData,
 		type ComponentLaunchFormData
 	} from '../mcp/CatalogConfigureForm.svelte';
 	import McpMultiDeleteBlockedDialog from '../mcp/McpMultiDeleteBlockedDialog.svelte';
+	import McpServerDetails from '../mcp/McpServerDetails.svelte';
 	import McpServerInfo from '../mcp/McpServerInfo.svelte';
 	import McpServerTools from '../mcp/McpServerTools.svelte';
 	import StaticOAuthConfigureModal from '../mcp/StaticOAuthConfigureModal.svelte';
+	import IconButton from '../primitives/IconButton.svelte';
 	import Table from '../table/Table.svelte';
 	import { setVirtualPageDisabled } from '../ui/virtual-page/context';
 	import CatalogServerForm from './CatalogServerForm.svelte';
+	import McpServerEntryTroubleshooting from './McpServerEntryTroubleshooting.svelte';
 	import McpServerInstances from './McpServerInstances.svelte';
 	import AuditLogsPageContent from './audit-logs/AuditLogsPageContent.svelte';
 	import UsageGraphs from './usage/UsageGraphs.svelte';
 	import {
-		AlertCircle,
+		CircleAlert,
 		ChevronLeft,
 		ChevronRight,
+		CircleFadingArrowUp,
 		GlobeLock,
 		Info,
 		ListFilter,
-		LoaderCircle,
 		Server,
 		Settings,
 		Trash2,
 		Users,
-		Wrench
-	} from 'lucide-svelte';
+		Wrench,
+		ExternalLink,
+		X
+	} from '@lucide/svelte';
 	import { onMount, untrack } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -62,11 +77,14 @@
 		type?: LaunchServerType;
 		readonly?: boolean;
 		onCancel?: () => void;
-		onSubmit?: (id: string, type: LaunchServerType, message?: string) => void;
+		onSubmit?: (id: string, isMultiUserEntry: boolean, message?: string) => void;
 		hasExistingConfigured?: boolean;
 		isDialogView?: boolean;
 		limitViews?: string[];
+		excludeViews?: string[];
 		configuredServers?: MCPCatalogServer[];
+		allowMultiUserServerConfigurationEdit?: boolean;
+		connectOnly?: boolean;
 	}
 
 	let {
@@ -81,11 +99,15 @@
 		hasExistingConfigured,
 		isDialogView,
 		limitViews,
-		configuredServers
+		excludeViews,
+		configuredServers,
+		allowMultiUserServerConfigurationEdit,
+		connectOnly
 	}: Props = $props();
 
 	let entry = $state(untrack(() => initialEntry));
 	let lastSyncedInitialEntry: MCPCatalogEntry | MCPCatalogServer | undefined = undefined;
+	let prefix = $derived(profile.current.hasAdminAccess?.() ? '/admin' : '');
 
 	$effect(() => {
 		const next = initialEntry;
@@ -115,7 +137,7 @@
 	let listFilters = $state<Promise<MCPFilter[]>>();
 	let users = $state<OrgUser[]>([]);
 	let usersMap = $derived(new Map(users.map((user) => [user.id, user])));
-	let registry = $derived(entry ? getUserRegistry(entry, usersMap) : 'Global Registry');
+	let source = $derived(entry ? getSource(entry, usersMap) : undefined);
 
 	let deleteServer = $state(false);
 	let deleteConflictError = $state<MCPCompositeDeletionDependencyError | undefined>();
@@ -126,11 +148,22 @@
 	let selected = $derived.by(() => {
 		const searchParams = page.url.searchParams;
 		const tab = searchParams.get('view');
-		return tab ?? (entry ? 'overview' : 'configuration');
+		const fallback = entry && !excludeViews?.includes('overview') ? 'overview' : 'configuration';
+		if (!tab) return fallback;
+		return tabs.some((t) => t.view === tab) ? tab : fallback;
 	});
-	let showLeftChevron = $state(false);
-	let showRightChevron = $state(false);
-	let scrollContainer = $state<HTMLDivElement>();
+	let configurationReadonly = $derived(readonly || isCatalogEntryDeployedMultiUserServer(entry));
+
+	type ScrollState = {
+		hasMoreLeft: boolean;
+		hasMoreRight: boolean;
+		ref?: HTMLDivElement;
+	};
+	let rootScrollContainer = $state<ScrollState>({
+		hasMoreLeft: false,
+		hasMoreRight: false,
+		ref: undefined
+	});
 
 	let oauthDialog = $state<ReturnType<typeof ResponsiveDialog>>();
 	let oauthURL = $state<string>();
@@ -145,7 +178,36 @@
 	let saving = $state(false);
 	let error = $state<string>();
 	let showButtonInlineError = $state(false);
+	let showUpdateExistingDeploymentsConfirm = $state(false);
+	let selectedDeploymentsToView = $state<MCPCatalogServer[]>([]);
 
+	let serverInstancesLoading = $state(false);
+	let resolvedConfiguredInstances = $state<MCPServerInstance[]>();
+	let resolvedConfiguredServers = $state<MCPCatalogServer[]>();
+	let showServerInstancesLoading = $derived(
+		serverInstancesLoading ||
+			(selected === 'server-instances' &&
+				!!entry &&
+				!!id &&
+				(!('isCatalogEntry' in entry)
+					? !(entry.catalogEntryID && !isMultiUserServer(entry)) &&
+						resolvedConfiguredInstances === undefined
+					: configuredServers === undefined && resolvedConfiguredServers === undefined))
+	);
+	let numDeploymentsCount = $derived(
+		resolvedConfiguredServers?.length ?? resolvedConfiguredInstances?.length ?? 0
+	);
+	let needsDeploymentsUpdate = $derived(
+		resolvedConfiguredServers?.some((s) => s.needsUpdate || s.needsK8sUpdate) ??
+			resolvedConfiguredInstances?.some((i) => !i.configured)
+	);
+	let ownedDeployments = $derived(
+		(isMultiUserCatalogEntry(entry)
+			? resolvedConfiguredServers
+			: resolvedConfiguredServers?.filter((s) => s.userID === profile.current?.id)) ?? []
+	);
+
+	let deploymentToDisplayTools = $state<MCPCatalogServer>();
 	let showRegenerateToolsButton = $derived(
 		entry &&
 			!server &&
@@ -171,10 +233,15 @@
 			entry && !server
 				? [
 						{ label: 'Overview', view: 'overview' },
+						...(trueOwner &&
+						(!isCatalogEntryDeployedMultiUserServer(entry) || allowMultiUserServerConfigurationEdit)
+							? [{ label: 'Configuration', view: 'configuration' }]
+							: []),
 						...(belongsToUser ? [{ label: 'Server Details', view: 'server-instances' }] : []),
 						{ label: 'Tools', view: 'tools' },
-						// Basic users who just connected don't see Configuration
-						...(trueOwner ? [{ label: 'Configuration', view: 'configuration' }] : []),
+						// Basic users who just connected don't see Configuration.
+						// Catalog entry-deployed multi-user servers also hide it: the configuration is
+						// owned by the upstream catalog entry, not the deployment.
 						...(belongsToUser
 							? [
 									{ label: 'Audit Logs', view: 'audit-logs' },
@@ -182,30 +249,112 @@
 								]
 							: []),
 						...(isAtLeastPowerUserPlus && trueOwner
-							? [{ label: 'Registries', view: 'access-control' }]
+							? [{ label: 'Access Policies', view: 'access-control' }]
 							: []),
-						...(profile.current?.hasAdminAccess?.() ? [{ label: 'Filters', view: 'filters' }] : [])
+						...(profile.current?.hasAdminAccess?.()
+							? [
+									{ label: 'Filters', view: 'filters' },
+									{ label: 'Troubleshooting', view: 'troubleshooting' }
+								]
+							: [])
 					]
 				: [
 						{ label: 'Overview', view: 'overview' },
 						...(belongsToUser ? [{ label: 'Server Details', view: 'server-instances' }] : []),
-						{ label: 'Tools', view: 'tools' },
-						...(belongsToUser ? [{ label: 'Audit Logs', view: 'audit-logs' }] : [])
+						{ label: 'Tools', view: 'tools' }
 					];
 		return limitViews
 			? availableTabs.filter((tab) => limitViews.includes(tab.view))
-			: availableTabs;
+			: availableTabs.filter((tab) => !excludeViews?.includes(tab.view));
 	});
 
 	$effect(() => {
 		if (selected === 'access-control') {
 			listAccessControlRules =
 				entity === 'workspace' && id
-					? ChatService.listWorkspaceAccessControlRules(id)
+					? UserService.listWorkspaceAccessControlRules(id)
 					: AdminService.listAccessControlRules();
 		} else if (selected === 'filters' && entity !== 'workspace') {
 			// add filters back in for workspace once supported for workspace
 			listFilters = AdminService.listMCPFilters();
+		}
+	});
+
+	$effect(() => {
+		const currentEntry = entry;
+		const currentId = id;
+		if (!belongsToUser || !currentEntry || !currentId) {
+			return;
+		}
+
+		if (!('isCatalogEntry' in currentEntry)) {
+			if (currentEntry.catalogEntryID && !isMultiUserServer(currentEntry)) {
+				resolvedConfiguredInstances = [
+					{
+						id: currentEntry.id,
+						configured: currentEntry.configured,
+						missingRequiredHeaders: currentEntry.missingRequiredHeader,
+						userID: currentEntry.userID,
+						created: currentEntry.created
+					}
+				];
+				resolvedConfiguredServers = undefined;
+				serverInstancesLoading = false;
+				return;
+			}
+
+			let cancelled = false;
+			serverInstancesLoading = true;
+
+			(entity === 'workspace'
+				? UserService.listWorkspaceMcpCatalogServerInstances(currentId, currentEntry.id)
+				: AdminService.listMcpCatalogServerInstances(currentId, currentEntry.id)
+			)
+				.then((response) => {
+					if (!cancelled) {
+						resolvedConfiguredInstances = response;
+					}
+				})
+				.finally(() => {
+					if (!cancelled) {
+						serverInstancesLoading = false;
+					}
+				});
+
+			return () => {
+				cancelled = true;
+			};
+		} else {
+			if (configuredServers !== undefined) {
+				resolvedConfiguredServers = configuredServers.filter(
+					(s) => s.catalogEntryID === currentEntry.id && !s.deleted
+				);
+				resolvedConfiguredInstances = undefined;
+				serverInstancesLoading = false;
+				return;
+			}
+
+			let cancelled = false;
+			serverInstancesLoading = true;
+
+			(entity === 'workspace'
+				? UserService.listWorkspaceMCPServersForEntry(currentId, currentEntry.id)
+				: AdminService.listMCPServersForEntry(currentId, currentEntry.id)
+			)
+				.then((response) => {
+					if (!cancelled) {
+						resolvedConfiguredServers = response.filter((s) => !s.deleted);
+					}
+				})
+				.finally(() => {
+					if (!cancelled) {
+						serverInstancesLoading = false;
+					}
+				});
+
+			return () => {
+				cancelled = true;
+			};
 		}
 	});
 
@@ -225,16 +374,16 @@
 	});
 
 	onMount(() => {
-		AdminService.listUsersIncludeDeleted().then((data) => {
+		UserService.listUsersIncludeDeleted().then((data) => {
 			users = data;
 		});
 
 		checkScrollPosition();
-		scrollContainer?.addEventListener('scroll', checkScrollPosition);
+		rootScrollContainer.ref?.addEventListener('scroll', checkScrollPosition);
 		window.addEventListener('resize', checkScrollPosition);
 
 		return () => {
-			scrollContainer?.removeEventListener('scroll', checkScrollPosition);
+			rootScrollContainer.ref?.removeEventListener('scroll', checkScrollPosition);
 			window.removeEventListener('resize', checkScrollPosition);
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
 		};
@@ -261,30 +410,39 @@
 	function setLastVisitedMcpServer() {
 		if (isDialogView) return;
 		if (!entry) return;
-		const name = entry.manifest.name;
+		const name = getMCPDisplayName(entry);
 		sessionStorage.setItem(
 			ADMIN_SESSION_STORAGE.LAST_VISITED_MCP_SERVER,
 			JSON.stringify({ id: entry.id, name, type, entity, entityId: id })
 		);
 	}
 
-	function checkScrollPosition() {
-		if (!scrollContainer) return;
+	function isCatalogEntryDeployedMultiUserServer(item?: MCPCatalogEntry | MCPCatalogServer) {
+		return (
+			!!item &&
+			!('isCatalogEntry' in item) &&
+			item.serverUserType === 'multiUser' &&
+			!!item.catalogEntryID
+		);
+	}
 
-		const { scrollLeft, scrollWidth, clientWidth } = scrollContainer;
-		showLeftChevron = scrollLeft > 0;
-		showRightChevron = scrollLeft < scrollWidth - clientWidth - 1; // -1 for rounding errors
+	function checkScrollPosition() {
+		if (!rootScrollContainer.ref) return;
+
+		const { scrollLeft, scrollWidth, clientWidth } = rootScrollContainer.ref;
+		rootScrollContainer.hasMoreLeft = scrollLeft > 0;
+		rootScrollContainer.hasMoreRight = scrollLeft < scrollWidth - clientWidth - 1; // -1 for rounding errors
 	}
 
 	function scrollLeft() {
-		if (scrollContainer) {
-			scrollContainer.scrollBy({ left: -200, behavior: 'smooth' });
+		if (rootScrollContainer.ref) {
+			rootScrollContainer.ref.scrollBy({ left: -200, behavior: 'smooth' });
 		}
 	}
 
 	function scrollRight() {
-		if (scrollContainer) {
-			scrollContainer.scrollBy({ left: 200, behavior: 'smooth' });
+		if (rootScrollContainer.ref) {
+			rootScrollContainer.ref.scrollBy({ left: 200, behavior: 'smooth' });
 		}
 	}
 
@@ -392,38 +550,50 @@
 	async function handleLaunchTemporaryInstance(showInlineError = false) {
 		if (!entry || !id) return;
 
+		// For MCPServers (multi-user deployments), use the catalogEntryID for tool preview generation
+		// and dryRun mode since the underlying catalog entry is not editable.
+		const isMCPServer = entry.type === 'mcpserver';
+		const entryID = isMCPServer ? (entry as MCPCatalogServer).catalogEntryID : entry.id;
+		if (!entryID) return;
+
 		error = undefined;
 		showButtonInlineError = false;
 		saving = true;
 		const body = compileTemporaryInstanceBody();
 		try {
-			if (entity === 'workspace') {
-				await ChatService.generateWorkspaceMCPCatalogEntryToolPreviews(
-					id,
-					entry.id,
-					body as unknown as { config?: Record<string, string>; url?: string }
-				);
-			} else {
-				await AdminService.generateMcpCatalogEntryToolPreviews(
-					id,
-					entry.id,
-					body as unknown as { config?: Record<string, string>; url?: string }
-				);
+			const result =
+				entity === 'workspace'
+					? await UserService.generateWorkspaceMCPCatalogEntryToolPreviews(
+							id,
+							entryID,
+							body as unknown as { config?: Record<string, string>; url?: string },
+							{ dryRun: isMCPServer }
+						)
+					: await AdminService.generateMcpCatalogEntryToolPreviews(
+							id,
+							entryID,
+							body as unknown as { config?: Record<string, string>; url?: string },
+							{ dryRun: isMCPServer }
+						);
+
+			if (isMCPServer && result && entry) {
+				// In dryRun mode, the previews are returned but not persisted.
+				// Update the entry's tool preview in-place.
+				(entry as MCPCatalogServer).manifest.toolPreview = result.manifest?.toolPreview ?? [];
 			}
-			window.location.reload();
 		} catch (err) {
 			const errMessage = err instanceof Error ? err.message : 'An unknown error occurred';
 			if (errMessage.includes('MCP server requires OAuth authentication')) {
 				const oauthResponse =
 					entity === 'workspace'
-						? await ChatService.getWorkspaceMCPCatalogEntryToolPreviewsOauth(
+						? await UserService.getWorkspaceMCPCatalogEntryToolPreviewsOauth(
 								id,
-								entry.id,
+								entryID,
 								body as unknown as { config?: Record<string, string>; url?: string }
 							)
 						: await AdminService.getMcpCatalogToolPreviewsOauth(
 								id,
-								entry.id,
+								entryID,
 								body as unknown as { config?: Record<string, string>; url?: string }
 							);
 				if (oauthResponse) {
@@ -434,7 +604,7 @@
 				error = err instanceof Error ? err.message : 'An unknown error occurred';
 				showButtonInlineError = showInlineError;
 			}
-
+		} finally {
 			saving = false;
 		}
 	}
@@ -519,7 +689,7 @@
 		try {
 			staticOauthStatus =
 				entity === 'workspace'
-					? await ChatService.getWorkspaceMCPCatalogEntryOAuthCredentials(id, entry.id)
+					? await UserService.getWorkspaceMCPCatalogEntryOAuthCredentials(id, entry.id)
 					: await AdminService.getMCPCatalogEntryOAuthCredentials(id, entry.id);
 		} catch {
 			staticOauthStatus = { configured: false };
@@ -531,20 +701,46 @@
 		if (onCancel) {
 			onCancel();
 		} else {
-			const url = profile.current.hasAdminAccess?.() ? '/admin/mcp-servers' : '/mcp-servers';
-			goto(url);
+			goto(`${prefix}/mcp-catalog`);
 		}
 	}
 
-	function handleSubmit(
-		updatedEntry: MCPCatalogEntry | MCPCatalogServer,
-		type: LaunchServerType,
-		message?: string
-	) {
+	async function reloadConfiguredServers() {
+		if (!id || !entry || !('isCatalogEntry' in entry)) return;
+		serverInstancesLoading = true;
+		try {
+			const response =
+				entity === 'workspace'
+					? await UserService.listWorkspaceMCPServersForEntry(id, entry.id)
+					: await AdminService.listMCPServersForEntry(id, entry.id);
+			resolvedConfiguredServers = response.filter((s) => !s.deleted);
+		} finally {
+			serverInstancesLoading = false;
+		}
+	}
+
+	function handleSubmit(updatedEntry: MCPCatalogEntry | MCPCatalogServer, message?: string) {
 		if (onSubmit) {
-			onSubmit(updatedEntry.id, type, message);
+			const isMultiUserEntry =
+				'isCatalogEntry' in updatedEntry
+					? updatedEntry.manifest?.serverUserType === 'multiUser'
+					: true;
+			onSubmit(updatedEntry.id, isMultiUserEntry, message);
 		} else {
 			entry = updatedEntry;
+
+			if ('isCatalogEntry' in updatedEntry && id) {
+				const listInstances =
+					entity === 'workspace'
+						? UserService.listWorkspaceMCPServersForEntry
+						: AdminService.listMCPServersForEntry;
+				listInstances(id, updatedEntry.id).then((response) => {
+					resolvedConfiguredServers = response.filter((s) => !s.deleted);
+					if (response.length > 0 && response.some((instance) => instance)) {
+						showUpdateExistingDeploymentsConfirm = true;
+					}
+				});
+			}
 			if (message) {
 				success.add(message);
 			}
@@ -570,38 +766,48 @@
 					{/if}
 				</div>
 				<h1 class="text-2xl font-semibold capitalize">
-					{#if entry && server}
-						{server.alias || entry.manifest.name}
-					{:else if entry}
-						{entry.manifest.name}
+					{#if entry}
+						{getMCPDisplayName(entry)}
 					{/if}
 				</h1>
 				<div class="pill-rounded">
 					{getServerTypeLabel(entry)}
 				</div>
-				{#if registry}
-					<div class="pill-rounded">
-						{registry}
-					</div>
+				{#if source}
+					{#if source.sourceType === 'git'}
+						<a
+							href={source.source}
+							target="_blank"
+							rel="external noopener noreferrer"
+							class="btn btn-xs btn-primary px-3!"
+						>
+							{source.source?.split('/').pop()}
+							<ExternalLink class="size-3" />
+						</a>
+					{:else}
+						<div class="pill-rounded">
+							{source.source}
+						</div>
+					{/if}
 				{/if}
 			</div>
-			{#if belongsToUser && !readonly}
-				<button
-					class="button-destructive flex items-center gap-1 text-xs font-normal"
-					use:tooltip={'Delete Server'}
+			{#if belongsToUser && !readonly && !connectOnly}
+				<IconButton
+					variant="danger2"
+					tooltip={{ text: 'Delete Server' }}
 					onclick={() => {
 						deleteServer = true;
 					}}
 				>
 					<Trash2 class="size-4" />
-				</button>
+				</IconButton>
 			{/if}
 		</div>
 	{/if}
 
 	{#if requiresStaticOauth}
-		<div class="flex items-center gap-3 rounded-lg border border-yellow-500 bg-yellow-500/10 p-4">
-			<Info class="size-5 flex-shrink-0 text-yellow-500" />
+		<div class="flex items-center gap-3 rounded-lg border border-warning bg-warning/10 p-4">
+			<Info class="size-5 shrink-0 text-warning" />
 			<div class="flex-1">
 				<p class="text-sm font-medium">Requires Oauth Config</p>
 				<p class="text-muted-foreground mt-1 text-xs">
@@ -610,7 +816,7 @@
 				</p>
 			</div>
 			<button
-				class="button flex items-center gap-1.5 text-sm font-normal"
+				class="btn btn-secondary flex items-center gap-1.5 font-normal"
 				onclick={handleConfigureOAuth}
 			>
 				<Settings class="size-4" />
@@ -620,56 +826,82 @@
 	{/if}
 
 	<div class="flex grow flex-col gap-2">
-		<OverflowContainer
-			class="scrollbar-none flex min-h-12 w-full items-center gap-2 overflow-x-auto"
-			style="scroll-behavior: smooth;"
-			{@attach (node: HTMLDivElement) => (scrollContainer = node)}
-		>
-			{#snippet children({ x })}
-				{#if tabs.length > 0 && (entry?.id || server?.id)}
-					{#if x}
-						<button
-							disabled={!showLeftChevron}
-							onclick={scrollLeft}
-							class="bg-surface1 dark:bg-background sticky left-0 flex aspect-square h-full items-center justify-center rounded-l-md p-2.5 opacity-100 transition-all duration-200 disabled:opacity-30"
-						>
-							<ChevronLeft class="size-full" />
-						</button>
-					{/if}
-
-					<div class="flex flex-1 gap-2 py-1 text-sm font-light">
-						{#each tabs as tab (tab.view)}
+		{#if tabs.length > 0 && (entry?.id || server?.id)}
+			<OverflowContainer
+				class="scrollbar-none flex min-h-12 w-full items-center gap-2 overflow-x-auto"
+				style="scroll-behavior: smooth;"
+				{@attach (node: HTMLDivElement) => (rootScrollContainer.ref = node)}
+			>
+				{#snippet children({ x })}
+					{#if tabs.length > 0 && (entry?.id || server?.id)}
+						{#if x}
 							<button
-								onclick={() => {
-									handleSelectionChange(tab.view);
-								}}
-								class={twMerge(
-									'min-w-fit flex-1 rounded-md border border-transparent px-3 py-2 text-center whitespace-nowrap transition-colors duration-300',
-									selected === tab.view &&
-										'dark:bg-surface1 dark:border-surface3 bg-background shadow-sm',
-									selected !== tab.view && 'hover:bg-surface3'
-								)}
+								disabled={!rootScrollContainer.hasMoreLeft}
+								onclick={scrollLeft}
+								class="bg-base-200 dark:bg-base-100 sticky left-0 flex aspect-square h-full items-center justify-center rounded-l-md p-2.5 opacity-100 transition-all duration-200 disabled:opacity-30"
 							>
-								{tab.label}
+								<ChevronLeft class="size-full" />
 							</button>
-						{/each}
-					</div>
+						{/if}
 
-					{#if x}
-						<button
-							disabled={!showRightChevron}
-							onclick={scrollRight}
-							class="bg-surface1 dark:bg-background sticky right-0 flex aspect-square h-full items-center justify-center rounded-r-md p-2.5 opacity-100 transition-all duration-200 disabled:opacity-30"
-						>
-							<ChevronRight class="size-full" />
-						</button>
+						<div class="flex flex-1 gap-2 py-1 text-sm font-light">
+							{#each tabs as tab (tab.view)}
+								<button
+									onclick={() => {
+										handleSelectionChange(tab.view);
+									}}
+									class={twMerge(
+										'min-w-fit flex-1 rounded-md border border-transparent px-3 py-2 text-center whitespace-nowrap transition-colors duration-300',
+										selected === tab.view &&
+											'dark:bg-base-200 dark:border-base-400 bg-base-100 shadow-sm',
+										selected !== tab.view && 'hover:bg-base-400',
+										(tab.view === 'troubleshooting' || tab.view === 'server-instances') &&
+											'flex items-center justify-center gap-1'
+									)}
+								>
+									{#if tab.view === 'server-instances'}
+										{tab.label}
+										{#if needsDeploymentsUpdate}
+											<CircleFadingArrowUp class="size-3 shrink-0 text-primary" />
+										{:else if numDeploymentsCount > 0 && !connectOnly && !(entry && server)}
+											<span class="text-muted-content text-[10px] font-medium"
+												>({numDeploymentsCount})</span
+											>
+										{/if}
+									{:else}
+										{tab.label}
+									{/if}
+								</button>
+							{/each}
+						</div>
+
+						{#if x}
+							<button
+								disabled={!rootScrollContainer.hasMoreRight}
+								onclick={scrollRight}
+								class="bg-base-200 dark:bg-base-100 sticky right-0 flex aspect-square h-full items-center justify-center rounded-r-md p-2.5 opacity-100 transition-all duration-200 disabled:opacity-30"
+							>
+								<ChevronRight class="size-full" />
+							</button>
+						{/if}
 					{/if}
-				{/if}
-			{/snippet}
-		</OverflowContainer>
+				{/snippet}
+			</OverflowContainer>
+		{/if}
 
 		{#if selected === 'overview' && entry}
 			<div class="pb-8">
+				{#if !('isCatalogEntry' in entry) && entry.needsUpdate}
+					<div class="notification-info mb-3 p-3 text-sm font-light">
+						<div class="flex items-center gap-3">
+							<CircleFadingArrowUp class="size-6" />
+							<p>
+								The configuration for this server's catalog entry has changed and can be applied to
+								this server.
+							</p>
+						</div>
+					</div>
+				{/if}
 				{#if hasExistingConfigured}
 					<div class="notification-info mb-3 p-3 text-sm font-light">
 						<div class="flex items-center gap-3">
@@ -689,60 +921,8 @@
 			</div>
 		{:else if selected === 'configuration'}
 			{@render configurationView()}
-		{:else if selected === 'tools' && entry}
-			<div class="pb-8">
-				{#if showRegenerateToolsButton}
-					<button class="button-primary mb-4 text-sm" onclick={handleInitTemporaryInstance}>
-						Regenerate Tools & Capabilities
-					</button>
-				{/if}
-				<McpServerTools
-					entry={'isCatalogEntry' in entry && server ? server : entry}
-					showToolNameIssues={entry.manifest?.runtime === 'composite'}
-				>
-					{#snippet noToolsContent()}
-						<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
-							<Wrench class="text-on-surface1 size-24 opacity-50" />
-							{#if !entry || (entry && (readonly || server))}
-								<h4 class="text-on-surface1 text-lg font-semibold">No tools</h4>
-								<p class="text-on-surface1 text-sm font-light">
-									Looks like this MCP server doesn't have any tools available currently.
-								</p>
-							{:else if !readonly}
-								<h4 class="text-on-surface1 text-lg font-semibold">No tools</h4>
-								<button
-									class="button-primary flex items-center gap-1 text-sm"
-									onclick={handleInitTemporaryInstance}
-									disabled={saving}
-								>
-									{#if saving}
-										<LoaderCircle class="size-4 animate-spin" />
-									{:else}
-										Populate Tool Preview
-									{/if}
-								</button>
-								{#if !error}
-									<p class="text-on-surface1 text-sm font-light">
-										{#if type === 'remote'}
-											Click above to connect to the remote MCP server to populate capabilities and
-											tools.
-										{:else}
-											Click above to set up a temporary instance that will populate capabilities and
-											tools. Otherwise, tools will populate when the user first launches this
-											server.
-										{/if}
-									</p>
-								{/if}
-							{/if}
-						</div>
-						{#if error && showButtonInlineError}
-							<div class="mt-4 w-full">
-								{@render errorSnippet()}
-							</div>
-						{/if}
-					{/snippet}
-				</McpServerTools>
-			</div>
+		{:else if selected === 'tools'}
+			{@render toolsView()}
 		{:else if selected === 'access-control'}
 			{@render accessControlView()}
 		{:else if selected === 'usage'}
@@ -750,16 +930,26 @@
 		{:else if selected === 'audit-logs'}
 			{@render auditLogsView()}
 		{:else if selected === 'server-instances'}
-			<McpServerInstances
-				{id}
-				{entity}
-				entry={entry && 'isCatalogEntry' in entry && server ? server : entry}
-				{users}
-				{type}
-				{configuredServers}
-			/>
+			{#if entry && 'isCatalogEntry' in entry && server}
+				<McpServerDetails catalogEntry={entry} {server} />
+			{:else}
+				<McpServerInstances
+					{id}
+					{entity}
+					{entry}
+					catalogEntry={entry && 'isCatalogEntry' in entry ? entry : undefined}
+					{users}
+					{type}
+					configuredInstances={resolvedConfiguredInstances}
+					configuredServers={resolvedConfiguredServers}
+					loading={showServerInstancesLoading}
+					onReload={reloadConfiguredServers}
+				/>
+			{/if}
 		{:else if selected === 'filters'}
 			{@render filtersView()}
+		{:else if selected === 'troubleshooting'}
+			{@render troubleshootingView()}
 		{/if}
 	</div>
 </div>
@@ -769,7 +959,7 @@
 		<CatalogServerForm
 			{entry}
 			{type}
-			{readonly}
+			readonly={configurationReadonly}
 			{id}
 			{entity}
 			onCancel={handleCancel}
@@ -780,12 +970,12 @@
 			{#snippet readonlyMessage()}
 				{#if entry && 'sourceURL' in entry && !!entry.sourceURL}
 					<p>
-						This MCP Server comes from an external Git Source URL <span
-							class="text-no-surface1 text-xs">({entry.sourceURL.split('/').pop()})</span
+						This catalog entry comes from an external Git Source URL <span
+							class="text-muted-content text-xs">({entry.sourceURL.split('/').pop()})</span
 						> and cannot be edited.
 					</p>
 				{:else}
-					<p>This MCP server is non-editable.</p>
+					<p>This catalog entry is non-editable.</p>
 				{/if}
 			{/snippet}
 		</CatalogServerForm>
@@ -795,7 +985,7 @@
 {#snippet accessControlView()}
 	{#await listAccessControlRules}
 		<div class="flex w-full justify-center">
-			<LoaderCircle class="size-6 animate-spin" />
+			<Loading class="size-6" />
 		</div>
 	{:then rules}
 		{@const serverRules = entry ? filterRulesByEntry(rules) : []}
@@ -813,13 +1003,13 @@
 
 					const isAdminRoute = window.location.pathname.includes('/admin/');
 
-					let url = '';
+					let url: string;
 					if (entity === 'workspace') {
 						url = !isAdminRoute
-							? `/mcp-registries/${d.id}`
-							: `/admin/mcp-registries/w/${id}/r/${d.id}`;
+							? `/mcp-access-policies/${d.id}`
+							: `/admin/mcp-access-policies/w/${id}/r/${d.id}`;
 					} else {
-						url = `/admin/mcp-registries/${d.id}`;
+						url = `/admin/mcp-access-policies/${d.id}`;
 					}
 					openUrl(url, isCtrlClick);
 				}}
@@ -858,10 +1048,10 @@
 			</Table>
 		{:else}
 			<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
-				<GlobeLock class="text-on-surface1 size-24 opacity-50" />
-				<h4 class="text-on-surface1 text-lg font-semibold">No MCP registries</h4>
-				<p class="text-on-surface1 text-sm font-light">
-					This server is not tied to any registries.
+				<GlobeLock class="text-muted-content size-24 opacity-50" />
+				<h4 class="text-muted-content text-lg font-semibold">No MCP access policies</h4>
+				<p class="text-muted-content text-sm font-light">
+					This server is not tied to any access policies.
 				</p>
 			</div>
 		{/if}
@@ -890,7 +1080,7 @@
 
 {#snippet auditLogsView()}
 	{#if entry}
-		{@const isMultiUserServer = 'catalogEntryID' in entry ? !entry.catalogEntryID : false}
+		{@const isMultiUserServer = 'serverUserType' in entry && entry.serverUserType === 'multiUser'}
 		{@const isSingleUserServer =
 			!isMultiUserServer && ['npx', 'uvx', 'containerized'].includes(entry.manifest.runtime)}
 		{@const isRemoteServer = !isMultiUserServer && entry.manifest.runtime === 'remote'}
@@ -898,25 +1088,31 @@
 		{@const mcpServerDisplayName = entry.manifest?.name ?? null}
 		{@const entryId = entry.id ?? null}
 		{@const mcpCatalogEntryId = 'catalogEntryID' in entry ? entry?.catalogEntryID : null}
+		{@const mcpServerCatalogEntryName =
+			isMultiUserServer && mcpCatalogEntryId
+				? mcpCatalogEntryId
+				: isSingleUserServer || isRemoteServer
+					? entryId
+					: null}
 		<div class="mt-4 flex flex-1 flex-col gap-8 pb-8">
 			<!-- temporary filter mcp server by name and catalog entry id-->
 			<AuditLogsPageContent
 				mcpId={isMultiUserServer ? entryId : server ? server.id : null}
-				mcpServerCatalogEntryName={isSingleUserServer || isRemoteServer ? entryId : null}
+				{mcpServerCatalogEntryName}
 				{mcpServerDisplayName}
 				{id}
 				{entity}
 			>
 				{#snippet emptyContent()}
 					<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
-						<Users class="text-on-surface1 size-24 opacity-50" />
-						<h4 class="text-on-surface1 text-lg font-semibold">No recent audit logs</h4>
-						<p class="text-on-surface1 text-sm font-light">
+						<Users class="text-muted-content size-24 opacity-50" />
+						<h4 class="text-muted-content text-lg font-semibold">No recent audit logs</h4>
+						<p class="text-muted-content text-sm font-light">
 							This server has not had any active usage in the last 7 days.
 						</p>
 						{#if entryId || mcpCatalogEntryId}
 							{@const param = entryId ? 'mcpId=' + entryId : 'entryId=' + mcpCatalogEntryId}
-							<p class="text-on-surface1 text-sm font-light">
+							<p class="text-muted-content text-sm font-light">
 								See more usage details in the server's <a
 									href={resolve(`/admin/audit-logs?${param}`)}
 									class="text-link"
@@ -936,7 +1132,7 @@
 	{#if listFilters}
 		{#await listFilters}
 			<div class="flex w-full justify-center">
-				<LoaderCircle class="size-6 animate-spin" />
+				<Loading class="size-6" />
 			</div>
 		{:then filters}
 			{@const serverFilters = entry ? filterFiltersByEntry(filters) : []}
@@ -970,9 +1166,9 @@
 				</Table>
 			{:else}
 				<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
-					<ListFilter class="text-on-surface1 size-24 opacity-50" />
-					<h4 class="text-on-surface1 text-lg font-semibold">No filters configured</h4>
-					<p class="text-on-surface1 text-sm font-light">
+					<ListFilter class="text-muted-content size-24 opacity-50" />
+					<h4 class="text-muted-content text-lg font-semibold">No filters configured</h4>
+					<p class="text-muted-content text-sm font-light">
 						This server is not referenced by any filters.
 					</p>
 				</div>
@@ -980,27 +1176,195 @@
 		{/await}
 	{:else}
 		<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
-			<ListFilter class="text-on-surface1 size-24 opacity-50" />
-			<h4 class="text-on-surface1 text-lg font-semibold">No filters available</h4>
-			<p class="text-on-surface1 text-sm font-light">
+			<ListFilter class="text-muted-content size-24 opacity-50" />
+			<h4 class="text-muted-content text-lg font-semibold">No filters available</h4>
+			<p class="text-muted-content text-sm font-light">
 				No filters have been configured in the system.
 			</p>
 		</div>
 	{/if}
 {/snippet}
+
+{#snippet toolsView()}
+	{@const displayTabsByDeployment =
+		entry &&
+		!server &&
+		'isCatalogEntry' in entry &&
+		resolvedConfiguredServers &&
+		resolvedConfiguredServers.length > 0}
+
+	<div class="pb-8">
+		{#if displayTabsByDeployment}
+			<div class="flex justify-between gap-4 border-base-400 border-b mb-4">
+				<div role="tablist" class="flex flex-1">
+					<button
+						type="button"
+						role="tab"
+						aria-selected={deploymentToDisplayTools === undefined}
+						class={twMerge(
+							'tab-button text-nowrap',
+							deploymentToDisplayTools === undefined && 'tab-active'
+						)}
+						onclick={() => (deploymentToDisplayTools = undefined)}>Preview</button
+					>
+
+					{#each selectedDeploymentsToView as deployment (deployment.id)}
+						{@const deploymentLabel = `${deployment.alias || deployment.manifest.name} (${deployment.id})`}
+						<div
+							role="presentation"
+							class={twMerge(
+								'inline-flex items-center tab-button',
+								deploymentToDisplayTools?.id === deployment.id && 'tab-active'
+							)}
+						>
+							<button
+								type="button"
+								role="tab"
+								aria-selected={deploymentToDisplayTools?.id === deployment.id}
+								class="text-nowrap"
+								onclick={() => (deploymentToDisplayTools = deployment)}
+							>
+								{deploymentLabel}
+							</button>
+							<button
+								type="button"
+								aria-label="Close {deploymentLabel} tab"
+								onclick={() => {
+									selectedDeploymentsToView = selectedDeploymentsToView.filter(
+										(d) => d.id !== deployment.id
+									);
+									if (deploymentToDisplayTools?.id === deployment.id) {
+										deploymentToDisplayTools = undefined;
+									}
+								}}
+								class="btn btn-circle btn-xs btn-ghost"
+							>
+								<X class="size-3" aria-hidden="true" />
+							</button>
+						</div>
+					{/each}
+				</div>
+
+				<Select
+					id="select-deployment-tools-view"
+					class="bg-base-200 hover:bg-base-300 dark:bg-base-100 dark:hover:bg-base-200 mb-0.5 border border-transparent shadow-none md:w-64"
+					options={ownedDeployments.map((deployment) => ({
+						id: deployment.id,
+						label: `${deployment.alias || deployment.manifest.name} (${deployment.id})`,
+						data: deployment
+					}))}
+					multiple
+					selected={selectedDeploymentsToView.map((deployment) => deployment.id).join(',')}
+					onSelect={(option) => {
+						if (selectedDeploymentsToView.find((deployment) => deployment.id === option.id)) {
+							selectedDeploymentsToView = selectedDeploymentsToView.filter(
+								(deployment) => deployment.id !== option.id
+							);
+							if (deploymentToDisplayTools?.id === option.id) {
+								deploymentToDisplayTools = undefined;
+							}
+						} else {
+							selectedDeploymentsToView = [...selectedDeploymentsToView, option.data];
+							deploymentToDisplayTools = option.data;
+						}
+					}}
+					searchInDropdown
+					buttonReadOnly
+					buttonTitle="Include Deployment(s)"
+					displayCount={selectedDeploymentsToView.length > 0}
+				/>
+			</div>
+		{/if}
+		{#if showRegenerateToolsButton}
+			<button class="btn btn-primary mb-4 text-sm" onclick={handleInitTemporaryInstance}>
+				Regenerate Tools & Capabilities
+			</button>
+		{/if}
+		{#if entry}
+			<McpServerTools
+				{entry}
+				server={server ?? deploymentToDisplayTools}
+				showToolNameIssues={entry.manifest?.runtime === 'composite'}
+			>
+				{#snippet noToolsContent()}
+					<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
+						<Wrench class="text-muted-content size-24 opacity-50" />
+						{#if !entry || (entry && (readonly || server || deploymentToDisplayTools || connectOnly))}
+							<h4 class="text-muted-content text-lg font-semibold">No tools</h4>
+							<p class="text-muted-content text-sm font-light">
+								Looks like this MCP server doesn't have any tools available currently.
+							</p>
+						{:else if !readonly && !connectOnly}
+							<h4 class="text-muted-content text-lg font-semibold">No tools</h4>
+							<button
+								class="btn btn-primary flex items-center gap-1 text-sm"
+								onclick={handleInitTemporaryInstance}
+								disabled={saving}
+							>
+								{#if saving}
+									<Loading class="size-4" />
+								{:else}
+									Populate Tool Preview
+								{/if}
+							</button>
+							{#if !error}
+								<p class="text-muted-content text-sm font-light">
+									{#if type === 'remote'}
+										Click above to connect to the remote MCP server to populate capabilities and
+										tools.
+									{:else}
+										Click above to set up a temporary instance that will populate capabilities and
+										tools. Otherwise, tools will populate when the user first deploys a server for
+										the catalog entry.
+									{/if}
+								</p>
+							{/if}
+						{/if}
+					</div>
+					{#if error && showButtonInlineError}
+						<div class="mt-4 w-full">
+							{@render errorSnippet()}
+						</div>
+					{/if}
+				{/snippet}
+			</McpServerTools>
+		{:else}
+			<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
+				<Wrench class="text-muted-content size-24 opacity-50" />
+				<h4 class="text-muted-content text-lg font-semibold">No tools</h4>
+				<p class="text-muted-content text-sm font-light">
+					Looks like this MCP server doesn't have any tools available currently.
+				</p>
+			</div>
+		{/if}
+	</div>
+{/snippet}
+
+{#snippet troubleshootingView()}
+	<McpServerEntryTroubleshooting
+		entityId={id}
+		{entity}
+		{entry}
+		{server}
+		servers={ownedDeployments}
+		onRefresh={reloadConfiguredServers}
+	/>
+{/snippet}
+
 <Confirm
 	msg={`Delete ${entry?.manifest?.name || 'this server'}?`}
 	show={deleteServer}
 	onsuccess={async () => {
 		if (!id || !entry) return;
-		let url: `/${string}` = entity === 'workspace' ? '/mcp-servers' : '/admin/mcp-servers';
+		const url = `${prefix}/mcp-catalog` as `/${string}`;
+
 		if (!('isCatalogEntry' in entry)) {
-			const deleteServerFn =
-				entity === 'workspace'
-					? ChatService.deleteWorkspaceMCPCatalogServer
-					: AdminService.deleteMCPCatalogServer;
+			const workspaceID = entry.powerUserWorkspaceID || (entity === 'workspace' ? id : undefined);
+			const deleteServerFn = workspaceID
+				? UserService.deleteWorkspaceMCPCatalogServer
+				: AdminService.deleteMCPCatalogServer;
 			try {
-				await deleteServerFn(id, entry.id);
+				await deleteServerFn(workspaceID || id, entry.id);
 			} catch (error) {
 				if (error instanceof MCPCompositeDeletionDependencyError) {
 					deleteConflictError = error;
@@ -1008,14 +1372,15 @@
 				}
 				throw error;
 			}
+			goto(url);
 		} else {
 			const deleteCatalogEntryFn =
 				entity === 'workspace'
-					? ChatService.deleteWorkspaceMCPCatalogEntry
+					? UserService.deleteWorkspaceMCPCatalogEntry
 					: AdminService.deleteMCPCatalogEntry;
 			await deleteCatalogEntryFn(id, entry.id);
+			goto(url);
 		}
-		goto(url);
 	}}
 	oncancel={() => (deleteServer = false)}
 />
@@ -1040,7 +1405,7 @@
 
 		const updateAccessControlRuleFn =
 			entity === 'workspace' && id
-				? ChatService.updateWorkspaceAccessControlRule(
+				? UserService.updateWorkspaceAccessControlRule(
 						id,
 						deleteResourceFromRule.rule.id,
 						deleteResourceFromRule.rule
@@ -1053,7 +1418,7 @@
 
 		listAccessControlRules =
 			entity === 'workspace' && id
-				? ChatService.listWorkspaceAccessControlRules(id)
+				? UserService.listWorkspaceAccessControlRules(id)
 				: AdminService.listAccessControlRules();
 		deleteResourceFromRule = undefined;
 	}}
@@ -1086,18 +1451,18 @@
 	{/if}
 	{#if saving}
 		<div class="flex w-full justify-center">
-			<LoaderCircle class="size-6 animate-spin" />
+			<Loading class="size-6" />
 		</div>
 	{:else if oauthURL}
 		<!-- Single server OAuth -->
 		<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- external OAuth URL -->
-		<a href={oauthURL} rel="external" target="_blank" class="button-primary text-center"
+		<a href={oauthURL} rel="external" target="_blank" class="btn btn-primary text-center"
 			>Authenticate</a
 		>
 	{:else if oauthURLs && Object.keys(oauthURLs).length > 0}
 		<!-- Composite server OAuth - multiple components -->
 		<div class="flex flex-col gap-3">
-			<p class="text-on-surface1 text-sm">
+			<p class="text-muted-content text-sm">
 				Multiple components require authentication. Please authenticate each component below:
 			</p>
 			{#each Object.entries(oauthURLs).filter(([id]) => !authenticatedComponents.has(id)) as [componentId, url] (componentId)}
@@ -1105,18 +1470,16 @@
 					(c) => c.catalogEntryID === componentId || c.mcpServerID === componentId
 				)}
 				{@const componentName = component?.manifest?.name || componentId}
-				<div
-					class="flex items-center justify-between gap-2 rounded border border-gray-200 p-3 dark:border-gray-700"
-				>
+				<div class="flex items-center justify-between gap-2 rounded border border-base-400 p-3">
 					<div class="flex items-center gap-2">
 						{#if component?.manifest?.icon}
-							<img src={component.manifest.icon} alt={componentName} class="size-6 flex-shrink-0" />
+							<img src={component.manifest.icon} alt={componentName} class="size-6 shrink-0" />
 						{/if}
 						<span class="text-sm font-medium">{componentName}</span>
 					</div>
 					<button
 						type="button"
-						class="button-primary text-sm"
+						class="btn btn-primary text-sm"
 						onclick={() => {
 							markComponentAuthenticated(componentId);
 							const newWindow = window.open(url, '_blank', 'noopener,noreferrer');
@@ -1139,7 +1502,7 @@
 	onSave={async (credentials) => {
 		if (!entry || !id) return;
 		if (entity === 'workspace') {
-			await ChatService.setWorkspaceMCPCatalogEntryOAuthCredentials(id, entry.id, credentials);
+			await UserService.setWorkspaceMCPCatalogEntryOAuthCredentials(id, entry.id, credentials);
 		} else {
 			await AdminService.setMCPCatalogEntryOAuthCredentials(id, entry.id, credentials);
 		}
@@ -1151,7 +1514,7 @@
 	onDelete={async () => {
 		if (!entry || !id) return;
 		if (entity === 'workspace') {
-			await ChatService.deleteWorkspaceMCPCatalogEntryOAuthCredentials(id, entry.id);
+			await UserService.deleteWorkspaceMCPCatalogEntryOAuthCredentials(id, entry.id);
 		} else {
 			await AdminService.deleteMCPCatalogEntryOAuthCredentials(id, entry.id);
 		}
@@ -1164,7 +1527,7 @@
 
 {#snippet errorSnippet()}
 	<div class="notification-error flex items-center gap-2">
-		<AlertCircle class="size-6 flex-shrink-0 text-red-500" />
+		<CircleAlert class="size-6 shrink-0 text-error" />
 		<p class="flex flex-col text-left text-sm font-light">
 			<span class="font-semibold">Error with launching temporary instance:</span>
 			<span>
@@ -1173,3 +1536,33 @@
 		</p>
 	</div>
 {/snippet}
+
+<Confirm
+	title="Update Deployments"
+	msg="Update existing deployments now?"
+	show={showUpdateExistingDeploymentsConfirm}
+	onsuccess={() => {
+		showUpdateExistingDeploymentsConfirm = false;
+		handleSelectionChange('server-instances');
+	}}
+	oncancel={() => {
+		showUpdateExistingDeploymentsConfirm = false;
+	}}
+	cancelText="Skip"
+	submitText="Go to Server Details"
+	type="info"
+>
+	{#snippet note()}
+		<p class="text-sm font-light">
+			There are existing deployment(s) of this MCP server that need to be updated. Would you like to
+			take care of this now?
+		</p>
+
+		{#if profile.current.hasAdminAccess?.()}
+			<p class="text-xs font-light mt-2 text-muted-content">
+				Deployments can also be updated at a later time through the "Server Details" tab or through
+				the MCP Management "Deployments" page.
+			</p>
+		{/if}
+	{/snippet}
+</Confirm>

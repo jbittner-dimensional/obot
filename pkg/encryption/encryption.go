@@ -58,44 +58,40 @@ func (o *Options) Validate() error {
 	return nil
 }
 
-func Init(ctx context.Context, opts Options) (*encryptionconfig.EncryptionConfiguration, string, error) {
+func Init(ctx context.Context, opts Options) (*encryptionconfig.EncryptionConfiguration, error) {
 	if err := opts.Validate(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	// Set up encryption provider
 	switch strings.ToLower(opts.EncryptionProvider) {
 	case "aws":
-		if err := setUpAWSKMS(ctx, opts.AWSKMSKeyARN, opts.EncryptionConfigFile); err != nil {
-			return nil, "", fmt.Errorf("failed to setup AWS KMS: %w", err)
+		if err := setUpAWSKMS(ctx, opts.AWSKMSKeyARN); err != nil {
+			return nil, fmt.Errorf("failed to setup AWS KMS: %w", err)
 		}
 	case "gcp":
-		if err := setUpGoogleKMS(ctx, opts.GCPKMSKeyURI, opts.EncryptionConfigFile); err != nil {
-			return nil, "", fmt.Errorf("failed to setup Google Cloud KMS: %w", err)
+		if err := setUpGoogleKMS(ctx, opts.GCPKMSKeyURI); err != nil {
+			return nil, fmt.Errorf("failed to setup Google Cloud KMS: %w", err)
 		}
 	case "azure":
-		if err := setUpAzureKeyVault(ctx, opts.AzureKeyVaultName, opts.AzureKeyName, opts.AzureKeyVersion, opts.EncryptionConfigFile); err != nil {
-			return nil, "", fmt.Errorf("failed to setup Azure Key Vault: %w", err)
+		if err := setUpAzureKeyVault(ctx, opts.AzureKeyVaultName, opts.AzureKeyName, opts.AzureKeyVersion); err != nil {
+			return nil, fmt.Errorf("failed to setup Azure Key Vault: %w", err)
 		}
 	}
 
 	if opts.EncryptionConfigFile != "" {
 		log.Infof("Encryption: Using encryption config file: %s", opts.EncryptionConfigFile)
 		ec, err := encryptionconfig.LoadEncryptionConfig(ctx, opts.EncryptionConfigFile, false, "obot")
-		return ec, opts.EncryptionConfigFile, err
+		return ec, err
 	}
 
 	log.Warnf("Encryption: No encryption config file provided, using unencrypted storage")
-	return nil, "", nil
+	return nil, nil
 }
 
-func setUpAzureKeyVault(ctx context.Context, keyvaultName, keyName, keyVersion, configFile string) error {
+func setUpAzureKeyVault(ctx context.Context, keyvaultName, keyName, keyVersion string) error {
 	if keyvaultName == "" || keyName == "" || keyVersion == "" {
 		return fmt.Errorf("missing Azure Key Vault configuration")
-	}
-
-	if err := os.Setenv("GPTSCRIPT_ENCRYPTION_CONFIG_FILE", configFile); err != nil {
-		return fmt.Errorf("failed to set GPTSCRIPT_ENCRYPTION_CONFIG_FILE: %w", err)
 	}
 
 	if err := os.WriteFile("/tmp/azure.json", []byte(`{"useManagedIdentityExtension": true}`), 0600); err != nil {
@@ -128,13 +124,9 @@ func setUpAzureKeyVault(ctx context.Context, keyvaultName, keyName, keyVersion, 
 	return nil
 }
 
-func setUpGoogleKMS(ctx context.Context, kmsKeyURI, configFile string) error {
+func setUpGoogleKMS(ctx context.Context, kmsKeyURI string) error {
 	if kmsKeyURI == "" {
 		return fmt.Errorf("missing GCP KMS key URI")
-	}
-
-	if err := os.Setenv("GPTSCRIPT_ENCRYPTION_CONFIG_FILE", configFile); err != nil {
-		return fmt.Errorf("failed to set GPTSCRIPT_ENCRYPTION_CONFIG_FILE: %w", err)
 	}
 
 	cmd := exec.CommandContext(ctx,
@@ -183,13 +175,9 @@ func setUpGoogleKMS(ctx context.Context, kmsKeyURI, configFile string) error {
 	return nil
 }
 
-func setUpAWSKMS(ctx context.Context, arn, configFile string) error {
+func setUpAWSKMS(ctx context.Context, arn string) error {
 	if arn == "" {
 		return fmt.Errorf("missing AWS KMS key ARN")
-	}
-
-	if err := os.Setenv("GPTSCRIPT_ENCRYPTION_CONFIG_FILE", configFile); err != nil {
-		return fmt.Errorf("failed to set GPTSCRIPT_ENCRYPTION_CONFIG_FILE: %w", err)
 	}
 
 	region := strings.Split(arn, ":")[3]

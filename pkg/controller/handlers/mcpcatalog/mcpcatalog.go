@@ -14,20 +14,22 @@ import (
 	"strings"
 	"time"
 
-	gptscript "github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/nah/pkg/apply"
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/nah/pkg/router"
+	"github.com/obot-platform/nanobot/pkg/safehttp"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	"github.com/obot-platform/obot/pkg/validation"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 	kuser "k8s.io/apiserver/pkg/authentication/user"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -55,6 +57,8 @@ func sanitizeName(n string) string {
 const CatalogCredentialToolName = "catalog-source-tokens"
 
 const (
+	catalogReferenceSeparator = "::"
+
 	// These are used to force catalog sync on startup, used for times when changes are made to
 	// catalogs, and they must be synced on the next start.
 	forceSyncStartupAnnotation = "obot.ai/force-sync-startup"
@@ -63,39 +67,47 @@ const (
 )
 
 type Handler struct {
-	defaultCatalogPath       string
-	defaultSystemCatalogPath string
-	gptClient                *gptscript.GPTScript
-	gatewayClient            *gclient.Client
-	accessControlRuleHelper  *accesscontrolrule.Helper
-	mcpBackend               string
+	defaultCatalogPath        string
+	defaultSystemCatalogPath  string
+	httpClient                *http.Client
+	gatewayClient             *gclient.Client
+	accessControlRuleHelper   *accesscontrolrule.Helper
+	remoteURLValidationConfig validation.Options
+	mcpBackend                string
 }
 
 // revealCatalogCredential retrieves a stored PAT for the given source URL.
 // Returns an empty string if no credential is configured (not-found). Any other
 // error is logged so credential-store failures are visible in the sync status.
 func (h *Handler) revealCatalogCredential(ctx context.Context, catalogName, sourceURL string) string {
-	cred, err := h.gptClient.RevealCredential(ctx,
+	cred, err := h.gatewayClient.RevealCredential(ctx,
 		[]string{catalogName},
 		CatalogCredentialToolName,
 	)
 	if err != nil {
-		if !errors.As(err, &gptscript.ErrNotFound{}) {
+		if !errors.As(err, &gclient.CredentialNotFoundError{}) {
 			log.Errorf("failed to retrieve credential for catalog %s source %s: %v", catalogName, sourceURL, err)
 		}
 		return ""
 	}
-	return cred.Env[sourceURL]
+	return cred.Secrets[sourceURL]
 }
 
-func New(defaultCatalogPath, defaultSystemCatalogPath string, gptClient *gptscript.GPTScript, gatewayClient *gclient.Client, accessControlRuleHelper *accesscontrolrule.Helper, mcpBackend string) *Handler {
+func New(defaultCatalogPath, defaultSystemCatalogPath string, gatewayClient *gclient.Client, accessControlRuleHelper *accesscontrolrule.Helper, mcpSessionManager *mcp.SessionManager) *Handler {
+	remoteURLValidationConfig := mcpSessionManager.RemoteMCPURLValidationConfig()
+	validationOptions := validation.Options{
+		RemoteMCPURLValidationConfig: remoteURLValidationConfig,
+	}
+	validationOptions.ResourceMaximums = mcpSessionManager.KubernetesResourceMaximums()
+
 	return &Handler{
-		defaultCatalogPath:       defaultCatalogPath,
-		defaultSystemCatalogPath: defaultSystemCatalogPath,
-		gptClient:                gptClient,
-		gatewayClient:            gatewayClient,
-		accessControlRuleHelper:  accessControlRuleHelper,
-		mcpBackend:               mcpBackend,
+		defaultCatalogPath:        defaultCatalogPath,
+		defaultSystemCatalogPath:  defaultSystemCatalogPath,
+		gatewayClient:             gatewayClient,
+		httpClient:                safehttp.NewClient(!remoteURLValidationConfig.AllowLocalhostMCP, !remoteURLValidationConfig.AllowPrivateIPMCP, !remoteURLValidationConfig.AllowLinkLocalMCP),
+		accessControlRuleHelper:   accessControlRuleHelper,
+		remoteURLValidationConfig: validationOptions,
+		mcpBackend:                mcpSessionManager.MCPRuntimeBackend(),
 	}
 }
 
@@ -147,6 +159,11 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 		toAdd = append(toAdd, objs...)
 	}
 
+	toAdd, compositeRefErrors := h.resolveCompositeSourceRefs(req.Ctx, toAdd)
+	for sourceURL, errMsg := range compositeRefErrors {
+		addSyncError(mcpCatalog.Status.SyncErrors, sourceURL, errMsg)
+	}
+
 	mcpCatalog.Status.LastSyncTime = metav1.Now()
 	if err := req.Client.Status().Update(req.Ctx, mcpCatalog); err != nil {
 		return fmt.Errorf("failed to update catalog status: %w", err)
@@ -180,6 +197,128 @@ func (h *Handler) Sync(req router.Request, resp router.Response) error {
 	}
 
 	return app.Apply(req.Ctx, mcpCatalog, toAdd...)
+}
+
+func addSyncError(syncErrors map[string]string, sourceURL, errMsg string) {
+	if existing := syncErrors[sourceURL]; existing != "" {
+		syncErrors[sourceURL] = existing + "; " + errMsg
+	} else {
+		syncErrors[sourceURL] = errMsg
+	}
+}
+
+// resolveCompositeSourceRefs rewrites GitOps portable component refs to stored
+// catalog entry names and snapshots the target manifests. Entries with invalid
+// portable refs are skipped so bad composites do not get applied.
+func (h *Handler) resolveCompositeSourceRefs(ctx context.Context, objs []client.Object) ([]client.Object, map[string]string) {
+	refs := make(map[string]*v1.MCPServerCatalogEntry)
+	entriesByName := make(map[string]*v1.MCPServerCatalogEntry)
+	for _, obj := range objs {
+		entry, ok := obj.(*v1.MCPServerCatalogEntry)
+		if !ok {
+			continue
+		}
+		entriesByName[entry.Name] = entry
+		if entry.Spec.SourceURL != "" && entry.Spec.Manifest.EntryKey != "" {
+			refs[sourceRef(validation.SourceIDForURL(entry.Spec.SourceURL), entry.Spec.Manifest.EntryKey)] = entry
+		}
+	}
+
+	result := make([]client.Object, 0, len(objs))
+	errsBySourceURL := make(map[string]string)
+	for _, obj := range objs {
+		entry, ok := obj.(*v1.MCPServerCatalogEntry)
+		if !ok || entry.Spec.Manifest.Runtime != types.RuntimeComposite || entry.Spec.Manifest.CompositeConfig == nil {
+			result = append(result, obj)
+			continue
+		}
+
+		changed := false
+		var errs []error
+		for i := range entry.Spec.Manifest.CompositeConfig.ComponentServers {
+			component := &entry.Spec.Manifest.CompositeConfig.ComponentServers[i]
+			if component.CatalogEntryID == "" {
+				continue
+			}
+
+			target, err := resolveComponentSourceRef(refs, validation.SourceIDForURL(entry.Spec.SourceURL), component.CatalogEntryID)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if target == nil {
+				target = entriesByName[component.CatalogEntryID]
+			}
+			if target == nil {
+				continue
+			}
+
+			component.CatalogEntryID = target.Name
+			component.Manifest = target.Spec.Manifest
+			changed = true
+		}
+
+		if len(errs) > 0 {
+			addSyncError(errsBySourceURL, entry.Spec.SourceURL, fmt.Sprintf("failed to resolve composite catalog entry %q: %v", entry.Name, errors.Join(errs...)))
+			continue
+		}
+
+		if changed {
+			if err := validation.ValidateCatalogEntryManifest(ctx, entry.Spec.Manifest, entry.IsGitManaged(), h.remoteURLValidationConfig); err != nil {
+				addSyncError(errsBySourceURL, entry.Spec.SourceURL, fmt.Sprintf("failed to validate resolved composite catalog entry %q: %v", entry.Name, err))
+				continue
+			}
+			if err := validation.ValidateSecretBindingsCatalogEntry(entry.Spec.Manifest, entry.IsGitManaged(), false, h.mcpBackend); err != nil {
+				addSyncError(errsBySourceURL, entry.Spec.SourceURL, fmt.Sprintf("failed to validate resolved composite catalog entry %q: %v", entry.Name, err))
+				continue
+			}
+			if err := validation.ValidateTemplateReferencesCatalogEntry(entry.Spec.Manifest); err != nil {
+				addSyncError(errsBySourceURL, entry.Spec.SourceURL, fmt.Sprintf("failed to validate resolved composite catalog entry %q: %v", entry.Name, err))
+				continue
+			}
+		}
+
+		result = append(result, obj)
+	}
+
+	return result, errsBySourceURL
+}
+
+// resolveComponentSourceRef resolves GitOps portable refs. A bare entry key is
+// scoped to the current source; source::entryKey targets another source. If the
+// ref has no separator and no same-source match, callers can treat it as a
+// normal internal catalog entry ID.
+func resolveComponentSourceRef(refs map[string]*v1.MCPServerCatalogEntry, sourceID, catalogEntryID string) (*v1.MCPServerCatalogEntry, error) {
+	refSourceID, entryKey, hasSep, valid := parseSourceRef(sourceID, catalogEntryID)
+	if !valid {
+		return nil, fmt.Errorf("invalid catalogEntryID source ref %q", catalogEntryID)
+	}
+	if refSourceID == "" {
+		return nil, nil
+	}
+
+	target := refs[sourceRef(refSourceID, entryKey)]
+	if hasSep && target == nil {
+		return nil, fmt.Errorf("unresolved catalogEntryID source ref %q", catalogEntryID)
+	}
+	return target, nil
+}
+
+// parseSourceRef returns the source/key pair for either an explicit
+// source::entryKey reference or a same-source shorthand entryKey.
+func parseSourceRef(sourceID, catalogEntryID string) (refSourceID, entryKey string, hasSep, valid bool) {
+	refSourceID, entryKey, hasSep = strings.Cut(catalogEntryID, catalogReferenceSeparator)
+	if !hasSep {
+		return sourceID, catalogEntryID, false, true
+	}
+	if strings.Contains(entryKey, catalogReferenceSeparator) {
+		return refSourceID, entryKey, true, false
+	}
+	return refSourceID, entryKey, true, refSourceID != "" && entryKey != ""
+}
+
+func sourceRef(sourceID, entryKey string) string {
+	return fmt.Sprintf("%s%s%s", sourceID, catalogReferenceSeparator, entryKey)
 }
 
 func (h *Handler) SyncSystem(req router.Request, resp router.Response) error {
@@ -259,7 +398,7 @@ func (h *Handler) SyncSystem(req router.Request, resp router.Response) error {
 }
 
 func (h *Handler) readSystemMCPCatalog(ctx context.Context, catalogName, sourceURL, token string) ([]client.Object, error) {
-	entries, err := readCatalogManifests[types.SystemMCPServerCatalogEntryManifest](ctx, sourceURL, token)
+	entries, err := readCatalogManifests[types.SystemMCPServerCatalogEntryManifest](ctx, h.httpClient, sourceURL, token)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +420,7 @@ func (h *Handler) readSystemMCPCatalog(ctx context.Context, catalogName, sourceU
 		mcpManifest := systemCatalogEntryManifestToMCP(entry)
 		sanitizeCatalogEntryManifest(&mcpManifest)
 		entry = mcpCatalogEntryManifestToSystem(mcpManifest, entry.SystemMCPServerType, entry.FilterConfig)
-		if err := validation.ValidateSystemMCPServerCatalogEntryManifest(entry); err != nil {
+		if err := validation.ValidateSystemMCPServerCatalogEntryManifest(ctx, entry, validation.Options{}); err != nil {
 			errs = append(errs, fmt.Errorf("failed to validate system catalog entry %s: %w", entry.Name, err))
 			continue
 		}
@@ -313,6 +452,7 @@ func mcpCatalogEntryManifestToSystem(manifest types.MCPServerCatalogEntryManifes
 		RepoURL:             manifest.RepoURL,
 		ToolPreview:         manifest.ToolPreview,
 		SystemMCPServerType: systemMCPServerType,
+		ServerUserType:      manifest.ServerUserType,
 		FilterConfig:        filterConfig,
 		Runtime:             manifest.Runtime,
 		UVXConfig:           manifest.UVXConfig,
@@ -320,6 +460,7 @@ func mcpCatalogEntryManifestToSystem(manifest types.MCPServerCatalogEntryManifes
 		ContainerizedConfig: manifest.ContainerizedConfig,
 		RemoteConfig:        manifest.RemoteConfig,
 		Env:                 manifest.Env,
+		Resources:           manifest.Resources,
 	}
 }
 
@@ -338,6 +479,7 @@ func systemCatalogEntryManifestToMCP(manifest types.SystemMCPServerCatalogEntryM
 		ContainerizedConfig: manifest.ContainerizedConfig,
 		RemoteConfig:        manifest.RemoteConfig,
 		Env:                 manifest.Env,
+		Resources:           manifest.Resources,
 	}
 }
 
@@ -360,7 +502,7 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 			if token != "" {
 				req.Header.Set("Authorization", "Bearer "+token)
 			}
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := h.httpClient.Do(req)
 			if err != nil {
 				return nil, fmt.Errorf("failed to read catalog %s: %w", sourceURL, err)
 			}
@@ -404,6 +546,7 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 
 	objs := make([]client.Object, 0, len(entries))
 	var errs []error
+	uniqueEntryKeys := make(map[string]struct{})
 	for _, entry := range entries {
 		if entry.Metadata["categories"] == "Official" {
 			delete(entry.Metadata, "categories") // This shouldn't happen, but do this just in case.
@@ -416,10 +559,27 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 			errs = append(errs, err)
 			continue
 		}
+		catalogEntryName := name.SafeHashConcatName(catalogName, cleanName)
+
+		if entry.EntryKey != "" {
+			if strings.Contains(entry.EntryKey, catalogReferenceSeparator) {
+				errs = append(errs, fmt.Errorf("source entry key %q cannot contain %s; skipping catalog entry %q", entry.EntryKey, catalogReferenceSeparator, catalogEntryName))
+				continue
+			}
+			if dnsErrs := kvalidation.IsDNS1123Subdomain(entry.EntryKey); len(dnsErrs) > 0 {
+				errs = append(errs, fmt.Errorf("source entry key %q must be DNS-friendly: %s; skipping catalog entry %q", entry.EntryKey, strings.Join(dnsErrs, "; "), catalogEntryName))
+				continue
+			}
+			if _, ok := uniqueEntryKeys[entry.EntryKey]; ok {
+				errs = append(errs, fmt.Errorf("duplicate source entry key %q also used by catalog entry %q", entry.EntryKey, catalogEntryName))
+				continue
+			}
+			uniqueEntryKeys[entry.EntryKey] = struct{}{}
+		}
 
 		catalogEntry := v1.MCPServerCatalogEntry{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name.SafeHashConcatName(catalogName, cleanName),
+				Name:      catalogEntryName,
 				Namespace: system.DefaultNamespace,
 			},
 			Spec: v1.MCPServerCatalogEntrySpec{
@@ -435,13 +595,12 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 		}
 
 		sanitizeCatalogEntryManifest(&entry)
-
-		if err := validation.ValidateCatalogEntryManifest(entry); err != nil {
+		if err := validation.ValidateCatalogEntryManifest(ctx, entry, true, h.remoteURLValidationConfig); err != nil {
 			errs = append(errs, fmt.Errorf("failed to validate catalog entry %s: %w", entry.Name, err))
 			continue
 		}
 		// secretBinding references are only allowed for git-managed entries.
-		if err := validation.ValidateSecretBindingsCatalogEntry(entry, catalogEntry.IsGitManaged(), h.mcpBackend); err != nil {
+		if err := validation.ValidateSecretBindingsCatalogEntry(entry, catalogEntry.IsGitManaged(), false, h.mcpBackend); err != nil {
 			errs = append(errs, fmt.Errorf("failed to validate catalog entry %s: %w", entry.Name, err))
 			continue
 		}
@@ -457,7 +616,7 @@ func (h *Handler) readMCPCatalog(ctx context.Context, catalogName, sourceURL, to
 	return objs, errors.Join(errs...)
 }
 
-func readCatalogManifests[T any](ctx context.Context, sourceURL, token string) ([]T, error) {
+func readCatalogManifests[T any](ctx context.Context, httpClient *http.Client, sourceURL, token string) ([]T, error) {
 	if strings.HasPrefix(sourceURL, "http://") || strings.HasPrefix(sourceURL, "https://") {
 		if isGitRepoURL(sourceURL) {
 			entries, err := readGitCatalogEntries[T](ctx, sourceURL, token)
@@ -474,7 +633,7 @@ func readCatalogManifests[T any](ctx context.Context, sourceURL, token string) (
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read catalog %s: %w", sourceURL, err)
 		}
@@ -540,6 +699,10 @@ func sanitizeCatalogEntryManifest(entry *types.MCPServerCatalogEntryManifest) {
 			header.Key = strings.ReplaceAll(strings.ToUpper(header.Key), "_", "-")
 			entry.RemoteConfig.Headers[i] = header
 		}
+	}
+
+	if entry.ServerUserType == "" {
+		entry.ServerUserType = types.ServerUserTypeSingleUser
 	}
 }
 
@@ -621,12 +784,6 @@ func readCatalogDirectory[T any](catalog string) ([]T, error) {
 			return nil
 		}
 
-		// Check file count limit
-		fileCount++
-		if fileCount > maxFiles {
-			return fmt.Errorf("too many files to process (limit: %d)", maxFiles)
-		}
-
 		// Check if file matches any pattern
 		var matches bool
 		for _, pattern := range catalogPatterns {
@@ -650,6 +807,12 @@ func readCatalogDirectory[T any](catalog string) ([]T, error) {
 		if err := isPathSafe(path, catalog); err != nil {
 			log.Warnf("Skipping unsafe file %s: %v", relPath, err)
 			return nil
+		}
+
+		// Check file count limit
+		fileCount++
+		if fileCount > maxFiles {
+			return fmt.Errorf("too many files to process (limit: %d)", maxFiles)
 		}
 
 		// Read file contents
@@ -788,8 +951,8 @@ func (h *Handler) DeleteUnauthorizedMCPServersForCatalog(req router.Request, _ r
 		}
 		// Iterate through each MCPServer and make sure it is still allowed to exist.
 		for _, server := range mcpServers.Items {
-			if !server.DeletionTimestamp.IsZero() || server.Spec.ThreadName != "" || server.Spec.MCPCatalogID != "" {
-				// For legacy project-scoped servers and multi-user servers created by the admin, we don't need to check them.
+			if !server.DeletionTimestamp.IsZero() || !server.Spec.IsSingleUser() {
+				// For multi-user servers, we don't need to check them.
 				continue
 			}
 

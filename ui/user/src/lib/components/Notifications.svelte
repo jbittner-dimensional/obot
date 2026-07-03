@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { navigating } from '$app/state';
 	import { errors, profile } from '$lib/stores';
-	import { CircleX, Copy } from 'lucide-svelte/icons';
-	import { X } from 'lucide-svelte/icons';
+	import { CircleX, Copy, X } from '@lucide/svelte';
 	import { fade } from 'svelte/transition';
 
 	let div: HTMLElement;
@@ -49,7 +48,7 @@
 				</div>
 			</button>
 			{#if copied[error.message]}
-				<div class="text-on-surface1 self-end text-xs" in:fade={{ duration: 200 }}>
+				<div class="text-muted-content self-end text-xs" in:fade={{ duration: 200 }}>
 					Error copied to clipboard.
 				</div>
 			{/if}

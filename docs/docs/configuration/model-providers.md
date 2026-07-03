@@ -9,12 +9,7 @@ Obot supports a variety of model providers, including:
 **Community**
 - OpenAI
 - Anthropic
-- xAI
 - [Generic Responses Compatible Provider](#generic-responses-compatible-provider)
-- Groq
-- vLLM
-- DeepSeek
-- Google
 
 **Enterprise**
 - [Azure OpenAI / Microsoft Foundry](#azure-enterprise-only)
@@ -57,16 +52,13 @@ The "Set Default Models" feature allows you to configure default models for vari
 
 - **Language Model (Chat)** - Primary conversational model
 - **Language Model (Chat - Fast)** - Optimized for quick responses
-- **Text Embedding (Knowledge)** - Used for knowledge base operations
-- **Image Generation** - For creating images
-- **Vision** - For image analysis and processing
 
-These defaults determine which specific model is used when a [Model Access Policy](../../functionality/model-access-policies/) grants access to a default model alias (such as "Language Model (Chat)"). When you change a default here, any user with access to that alias automatically gains access to the new model.
+These defaults determine which specific model is used when a [Model Access Policy](/functionality/model-access-policies/) grants access to a default model alias (such as "Language Model (Chat)"). When you change a default here, any user with access to that alias automatically gains access to the new model.
 
 After selecting the desired defaults, click "Save Changes" to confirm your configurations.
 
 :::note
-Setting a default model here does not automatically grant users access to it. Users must be included in a Model Access Policy that grants access to the corresponding alias. See [Model Access Policies](../../functionality/model-access-policies/) for details.
+Setting a default model here does not automatically grant users access to it. Users must be included in a Model Access Policy that grants access to the corresponding alias. See [Model Access Policies](/functionality/model-access-policies/) for details.
 :::
 
 ### Instructions for configuring specific providers
@@ -131,6 +123,14 @@ Obot supports two Amazon Bedrock providers, each with a different authentication
 
 :::note
 Both Bedrock providers use _AWS Bedrock Inference Profiles_ rather than direct on-demand model access. Inference profiles are resources that route model invocation requests and enable cost tracking — AWS provides system-defined cross-region inference profiles by default for supported models, so no manual setup is typically required. Only models with an available inference profile will appear in Obot. See the [AWS documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html) for more details.
+:::
+
+:::warning
+**First-time Anthropic model use requires explicit access.** When using Anthropic models through Bedrock on an AWS account that has not previously been granted access, requests may succeed initially and then begin failing with the following error:
+
+> Model use case details have not been submitted for this account. Fill out the Anthropic use case details form before using the model. If you have already filled out the form, try again in 15 minutes.
+
+This is expected AWS behavior — Anthropic models on Bedrock require you to submit a use case details form before they can be used. See the [AWS model access documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) to request and enable access for the Anthropic models you intend to use.
 :::
 
 ##### Static Credentials

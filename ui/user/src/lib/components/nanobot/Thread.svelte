@@ -21,7 +21,7 @@
 	import AgentHeader from './AgentHeader.svelte';
 	import MessageInput from './MessageInput.svelte';
 	import Messages from './Messages.svelte';
-	import { ChevronDown, Upload } from 'lucide-svelte';
+	import { ChevronDown, Upload } from '@lucide/svelte';
 	import { untrack, type Snippet } from 'svelte';
 	import { slide, fade } from 'svelte/transition';
 	import { twMerge } from 'tailwind-merge';
@@ -583,7 +583,7 @@
 			class="bg-base-300 hover:bg-primary w-1 cursor-col-resize transition-colors"
 			onmousedown={startResize}
 			aria-label="Resize browser viewer panel"
-			role="separator"
+			role="slider"
 			aria-orientation="vertical"
 			aria-valuenow={browserViewerWidth}
 			aria-valuemin="20"

@@ -1,9 +1,9 @@
 <script lang="ts">
 	import Error from '$lib/components/Error.svelte';
 	import Loading from '$lib/icons/Loading.svelte';
-	import { EditorService } from '$lib/services';
-	import type { ImageResponse } from '$lib/services/editor/index.svelte';
-	import { Upload } from 'lucide-svelte/icons';
+	import type { ImageResponse } from '$lib/services';
+	import { UserService } from '$lib/services';
+	import { Upload } from '@lucide/svelte';
 	import { twMerge } from 'tailwind-merge';
 
 	interface Props {
@@ -11,6 +11,7 @@
 		label?: string;
 		variant?: 'icon' | 'preview';
 	}
+
 	let { onUpload, label = 'Upload Icon', variant = 'icon' }: Props = $props();
 
 	let fileList = $state<FileList>();
@@ -25,8 +26,7 @@
 		if (!fileList?.length) return;
 
 		onUpload(fileList[0].name);
-		uploadInProgress = EditorService.uploadImage(fileList[0]);
-		uploadInProgress
+		UserService.uploadImage(fileList[0])
 			.then((result) => {
 				onUpload(result.imageUrl);
 				if (variant === 'preview') {
@@ -46,7 +46,9 @@
 <label
 	class={twMerge(
 		'flex cursor-pointer items-center justify-center gap-2 px-4 py-2',
-		variant === 'icon' ? 'icon-button' : 'border-surface3 min-h-72 border-2 border-dashed p-4'
+		variant === 'icon'
+			? 'btn btn-square btn-ghost'
+			: 'border-base-400 min-h-72 border-2 border-dashed p-4'
 	)}
 >
 	{#await uploadInProgress}
@@ -58,7 +60,7 @@
 	{#if !uploadInProgress}
 		{#if variant !== 'preview' || (variant === 'preview' && !previewUrl)}
 			<Upload class="h-5 w-5" />
-			<span class="text-on-surface">{label}</span>
+			<span class="text-muted-content">{label}</span>
 		{:else if variant === 'preview' && previewUrl}
 			{#key previewUrl}
 				<img src={previewUrl} alt={label} class="max-h-72 object-contain" />

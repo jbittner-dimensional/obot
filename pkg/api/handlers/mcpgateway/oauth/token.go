@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,6 +17,8 @@ import (
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/api"
+	"github.com/obot-platform/obot/pkg/api/authz"
+	"github.com/obot-platform/obot/pkg/auth"
 	gwtypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/jwt/persistent"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
@@ -31,10 +34,11 @@ import (
 var log = logger.Package()
 
 const (
-	tokenExpiration         = 10 * time.Minute
-	tokenTypeJWT            = "urn:ietf:params:oauth:token-type:jwt"
-	tokenTypeAccessToken    = "urn:ietf:params:oauth:token-type:access_token"
-	tokenTypeAPIKey         = "urn:obot:token-type:api-key"
+	tokenExpiration      = 10 * time.Minute
+	tokenTypeJWT         = "urn:ietf:params:oauth:token-type:jwt"
+	tokenTypeAccessToken = "urn:ietf:params:oauth:token-type:access_token"
+	tokenTypeAPIKey      = "urn:obot:token-type:api-key"
+
 	ErrUnsupportedGrantType = ErrorCode("unsupported_grant_type")
 )
 
@@ -55,52 +59,57 @@ func (h *handler) token(req api.Context) error {
 	clientID := req.FormValue("client_id")
 	if clientID == "" {
 		creds := strings.TrimPrefix(req.Request.Header.Get("Authorization"), "Basic ")
-		if creds == "" {
-			log.Infof("Denied OAuth token request due to missing client credentials")
-			return types.NewErrHTTP(http.StatusUnauthorized, "Invalid client credentials")
-		}
+		if creds != "" {
+			c, err := base64.StdEncoding.DecodeString(creds)
+			if err != nil {
+				log.Infof("Denied OAuth token request due to invalid basic auth encoding")
+				return newInvalidClientErr(http.StatusUnauthorized, "invalid client credentials")
+			}
 
-		c, err := base64.StdEncoding.DecodeString(creds)
-		if err != nil {
-			log.Infof("Denied OAuth token request due to invalid basic auth encoding")
-			return types.NewErrHTTP(http.StatusUnauthorized, "Invalid client credentials")
-		}
+			idx := bytes.LastIndex(c, []byte{':'})
+			if idx == -1 {
+				log.Infof("Denied OAuth token request due to malformed basic auth credentials")
+				return newInvalidClientErr(http.StatusUnauthorized, "invalid client credentials")
+			}
 
-		idx := bytes.LastIndex(c, []byte{':'})
-		if idx == -1 {
-			log.Infof("Denied OAuth token request due to malformed basic auth credentials")
-			return types.NewErrHTTP(http.StatusUnauthorized, "Invalid client credentials")
-		}
+			clientID, clientSecret = string(c[:idx]), string(c[idx+1:])
+			if clientID == "" {
+				return newInvalidClientErr(http.StatusUnauthorized, "client_id is required")
+			}
 
-		clientID, clientSecret = string(c[:idx]), string(c[idx+1:])
-		if clientID == "" {
-			return types.NewErrBadRequest("%v", Error{
-				Code:        ErrInvalidRequest,
-				Description: "client_id is required",
-			})
-		}
-
-		clientID, err = url.QueryUnescape(clientID)
-		if err != nil {
-			return types.NewErrBadRequest("%v", Error{
-				Code:        ErrInvalidRequest,
-				Description: "client_id is invalid",
-			})
+			clientID, err = url.QueryUnescape(clientID)
+			if err != nil {
+				return newOAuthErrHTTP(http.StatusBadRequest, Error{
+					Code:        ErrInvalidClient,
+					Description: "client_id is invalid",
+				})
+			}
 		}
 	} else {
 		clientSecret = req.FormValue("client_secret")
 	}
 
-	clientNamespace, clientName, ok := strings.Cut(clientID, ":")
-	if !ok {
-		return types.NewErrBadRequest("%v", Error{
-			Code:        ErrInvalidRequest,
-			Description: "client_id is invalid",
-		})
+	if clientID == "" && req.FormValue("client_assertion_type") == clientAssertionTypeJWTBearer {
+		var err error
+		clientID, err = clientIDFromClientAssertion(req.Form)
+		if err != nil {
+			return newInvalidClientErr(http.StatusUnauthorized, err.Error())
+		}
 	}
 
-	var client v1.OAuthClient
-	if err := req.Storage.Get(req.Context(), kclient.ObjectKey{Namespace: clientNamespace, Name: clientName}, &client); err != nil {
+	if clientID == "" {
+		log.Infof("Denied OAuth token request due to missing client credentials")
+		return newInvalidClientErr(http.StatusUnauthorized, "invalid client credentials")
+	}
+
+	client, err := h.resolveOAuthClient(req.Context(), req.Storage, clientID)
+	if err != nil {
+		if oauthErr, ok := errors.AsType[Error](err); ok {
+			if oauthErr.Code == ErrInvalidClient {
+				return newOAuthErrHTTP(http.StatusUnauthorized, oauthErr)
+			}
+			return newOAuthErrHTTP(http.StatusBadRequest, oauthErr)
+		}
 		return err
 	}
 
@@ -108,7 +117,12 @@ func (h *handler) token(req api.Context) error {
 	case "client_secret_basic", "client_secret_post":
 		if bcrypt.CompareHashAndPassword(client.Spec.ClientSecretHash, []byte(clientSecret)) != nil {
 			log.Infof("Denied OAuth token request due to invalid client secret: client=%s/%s", client.Namespace, client.Name)
-			return types.NewErrHTTP(http.StatusUnauthorized, "Invalid client credentials")
+			return newInvalidClientErr(http.StatusUnauthorized, "invalid client credentials")
+		}
+	case "private_key_jwt":
+		if err := h.validatePrivateKeyJWT(req.Context(), req.Form, client, clientID); err != nil {
+			log.Infof("Denied OAuth token request due to invalid private_key_jwt client assertion: client=%s/%s error=%v", client.Namespace, client.Name, err)
+			return newInvalidClientErr(http.StatusUnauthorized, err.Error())
 		}
 	}
 
@@ -122,7 +136,7 @@ func (h *handler) token(req api.Context) error {
 
 	if len(client.Spec.Manifest.GrantTypes) > 0 && !slices.Contains(client.Spec.Manifest.GrantTypes, grantType) || len(client.Spec.Manifest.GrantTypes) == 0 && grantType != "authorization_code" {
 		return types.NewErrBadRequest("%v", Error{
-			Code:        ErrInvalidRequest,
+			Code:        ErrInvalidClient,
 			Description: "client is not allowed to use authorization_code grant type",
 		})
 	}
@@ -167,6 +181,12 @@ func (h *handler) doAuthorizationCode(req api.Context, oauthClient v1.OAuthClien
 	}
 
 	oauthAuthRequest := oauthAuthRequestList.Items[0]
+	if oauthAuthRequest.Spec.ClientID != oauthClient.Name {
+		return types.NewErrBadRequest("%v", Error{
+			Code:        ErrInvalidRequest,
+			Description: "code is invalid",
+		})
+	}
 
 	// Authorization codes are one-time use
 	if err := req.Storage.Delete(req.Context(), &oauthAuthRequest); err != nil {
@@ -218,7 +238,7 @@ func (h *handler) doAuthorizationCode(req api.Context, oauthClient v1.OAuthClien
 		UserName:              user.Username,
 		UserEmail:             user.Email,
 		Picture:               user.IconURL,
-		UserGroups:            user.Role.Groups(),
+		UserGroups:            []string{types.GroupMCP, types.GroupAuthenticated},
 		AuthProviderName:      oauthAuthRequest.Spec.AuthProviderName,
 		AuthProviderNamespace: oauthAuthRequest.Spec.AuthProviderNamespace,
 		AuthProviderUserID:    oauthAuthRequest.Spec.AuthProviderUserID,
@@ -276,13 +296,18 @@ func (h *handler) doRefreshToken(req api.Context, oauthClient v1.OAuthClient, re
 			Description: "refresh_token is invalid",
 		})
 	}
+	if oauthToken.Spec.ClientID != oauthClient.Name {
+		return types.NewErrBadRequest("%v", Error{
+			Code:        ErrInvalidRequest,
+			Description: "refresh_token is invalid",
+		})
+	}
 
 	if err := req.Delete(&oauthToken); err != nil {
 		return fmt.Errorf("failed to refresh oauth token: %w", err)
 	}
 
-	userID := fmt.Sprintf("%d", oauthToken.Spec.UserID)
-	user, err := req.GatewayClient.UserByID(req.Context(), userID)
+	user, err := req.GatewayClient.UserInfoByID(req.Context(), oauthToken.Spec.UserID)
 	if err != nil {
 		return types.NewErrBadRequest("%v", Error{
 			Code:        ErrInvalidRequest,
@@ -290,18 +315,23 @@ func (h *handler) doRefreshToken(req api.Context, oauthClient v1.OAuthClient, re
 		})
 	}
 
-	// If this is an MCP server instance and the resource isn't the MCP server, then update it to the MCP server.
-	if system.IsMCPServerInstanceID(oauthToken.Spec.MCPID) && strings.HasSuffix(oauthToken.Spec.Resource, "/"+oauthToken.Spec.MCPID) {
-		// If this is an MCP server instance ID, we need to get the MCP server ID
-		var mcpServerInstance v1.MCPServerInstance
-		if err := req.Storage.Get(req.Context(), kclient.ObjectKey{Namespace: oauthClient.Namespace, Name: oauthToken.Spec.MCPID}, &mcpServerInstance); err != nil {
-			return types.NewErrBadRequest("%v", Error{
-				Code:        ErrInvalidRequest,
-				Description: "invalid MCP server",
-			})
+	allowed, err := authz.CheckMCPIDAccess(req.Context(), req.Storage, h.acrHelper, user, oauthToken.Spec.MCPID)
+	if apierrors.IsNotFound(err) {
+		return types.NewErrBadRequest("%v", Error{
+			Code:        ErrInvalidRequest,
+			Description: "invalid MCP server",
+		})
+	} else if err != nil {
+		return Error{
+			Code:        ErrServerError,
+			Description: fmt.Sprintf("failed to check access to MCP server: %v", err),
 		}
-
-		oauthToken.Spec.Resource = fmt.Sprintf("%s/mcp-connect/%s", h.baseURL, mcpServerInstance.Spec.MCPServerName)
+	}
+	if !allowed {
+		return types.NewErrBadRequest("%v", Error{
+			Code:        ErrInvalidRequest,
+			Description: "invalid MCP server",
+		})
 	}
 
 	now := time.Now()
@@ -310,11 +340,10 @@ func (h *handler) doRefreshToken(req api.Context, oauthClient v1.OAuthClient, re
 		Audience:              oauthToken.Spec.Resource,
 		IssuedAt:              now,
 		ExpiresAt:             now.Add(tokenExpiration),
-		UserID:                userID,
-		UserName:              user.Username,
-		UserEmail:             user.Email,
-		Picture:               user.IconURL,
-		UserGroups:            user.Role.Groups(),
+		UserID:                user.GetUID(),
+		UserName:              user.GetName(),
+		UserEmail:             auth.FirstExtraValue(user.GetExtra(), "email"),
+		UserGroups:            []string{types.GroupMCP, types.GroupAuthenticated},
 		AuthProviderName:      oauthToken.Spec.AuthProviderName,
 		AuthProviderNamespace: oauthToken.Spec.AuthProviderNamespace,
 		AuthProviderUserID:    oauthToken.Spec.AuthProviderUserID,
@@ -567,20 +596,6 @@ func (h *handler) doTokenExchange(req api.Context, oauthClient v1.OAuthClient, r
 	} else if mcpServerInstance != nil {
 		return types.NewErrNotFound("no token exchange for %s", resource)
 	} else if mcpID == system.ObotMCPServerName {
-		// Return a new token that represents the user, so that the Obot MCP server can make API calls to Obot on behalf of the user.
-		// Preserve the user's existing groups/roles when available from the subject token,
-		// otherwise look up the user to determine their role.
-		var userGroups []string
-		if tokenCtx != nil && len(tokenCtx.UserGroups) > 0 {
-			userGroups = tokenCtx.UserGroups
-		} else {
-			user, err := req.GatewayClient.UserByID(req.Context(), userID)
-			if err != nil {
-				return fmt.Errorf("failed to look up user for token exchange: %w", err)
-			}
-			userGroups = user.Role.Groups()
-		}
-
 		now := time.Now()
 		expiresAt := now.Add(time.Hour)
 		token, err := h.tokenService.NewToken(req.Context(), persistent.TokenContext{
@@ -588,7 +603,7 @@ func (h *handler) doTokenExchange(req api.Context, oauthClient v1.OAuthClient, r
 			IssuedAt:   now,
 			ExpiresAt:  expiresAt,
 			UserID:     userID,
-			UserGroups: userGroups,
+			UserGroups: []string{types.GroupAPI, types.GroupAuthenticated},
 			Namespace:  system.DefaultNamespace,
 		})
 		if err != nil {

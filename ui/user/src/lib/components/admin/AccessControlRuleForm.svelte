@@ -1,13 +1,15 @@
 <script lang="ts">
-	import { tooltip } from '$lib/actions/tooltip.svelte';
 	import {
 		PAGE_TRANSITION_DURATION,
 		ADMIN_SESSION_STORAGE,
 		DEFAULT_MCP_CATALOG_ID,
 		ADMIN_ALL_OPTION
 	} from '$lib/constants';
-	import { AdminService, ChatService, type MCPCatalogServer } from '$lib/services';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
+		AdminService,
+		UserService,
+		type MCPCatalogServer,
 		type AccessControlRule,
 		type AccessControlRuleManifest,
 		type AccessControlRuleResource,
@@ -15,16 +17,17 @@
 		type OrgUser,
 		type OrgGroup,
 		type MCPCatalogEntry
-	} from '$lib/services/admin/types';
-	import { getUserRegistry } from '$lib/services/chat/mcp';
+	} from '$lib/services';
+	import { getUserRegistry } from '$lib/services/user/mcp';
 	import { profile } from '$lib/stores';
 	import { goto } from '$lib/url';
 	import { getUserDisplayName } from '$lib/utils';
 	import Confirm from '../Confirm.svelte';
+	import IconButton from '../primitives/IconButton.svelte';
 	import Table from '../table/Table.svelte';
 	import SearchMcpServers from './SearchMcpServers.svelte';
 	import SearchUsers from './SearchUsers.svelte';
-	import { LoaderCircle, Plus, Trash2 } from 'lucide-svelte';
+	import { Plus, Trash2 } from '@lucide/svelte';
 	import { untrack, type Snippet } from 'svelte';
 	import { fly } from 'svelte/transition';
 
@@ -113,10 +116,10 @@
 		];
 
 		if (!usersAndGroups?.users) {
-			promises[0] = AdminService.listUsers();
+			promises[0] = UserService.listUsers();
 		}
 		if (!usersAndGroups?.groups) {
-			promises[1] = AdminService.listGroups();
+			promises[1] = UserService.listGroups();
 		}
 
 		Promise.all(promises)
@@ -164,8 +167,8 @@
 					];
 					redirect =
 						entity === 'workspace'
-							? `/mcp-servers/c/${entry.id}`
-							: `/admin/mcp-servers/c/${entry.id}`;
+							? `/mcp-catalog/c/${entry.id}`
+							: `/admin/mcp-catalog/c/${entry.id}`;
 				} else {
 					const server = mcpServersMap.get(initialAdditionId);
 					if (server) {
@@ -175,8 +178,8 @@
 						];
 						redirect =
 							entity === 'workspace'
-								? `/mcp-servers/s/${server.id}`
-								: `/admin/mcp-servers/s/${server.id}`;
+								? `/mcp-catalog/s/${server.id}`
+								: `/admin/mcp-catalog/s/${server.id}`;
 					}
 				}
 			}
@@ -290,7 +293,7 @@
 						{#if initialAccessControlRule}
 							{@const registry = getUserRegistry(initialAccessControlRule, usersMap)}
 							{#if registry}
-								<div class="dark:bg-surface2 bg-surface3 rounded-full px-3 py-1 text-xs">
+								<div class="dark:bg-base-300 bg-base-400 rounded-full px-3 py-1 text-xs">
 									{registry}
 								</div>
 							{/if}
@@ -298,22 +301,22 @@
 					{/if}
 				</div>
 				{#if !readonly}
-					<button
-						class="button-destructive flex items-center gap-1 text-xs font-normal"
-						use:tooltip={'Delete Catalog'}
+					<IconButton
+						variant="danger2"
+						tooltip={{ text: 'Delete Catalog' }}
 						onclick={() => {
 							deletingRule = true;
 						}}
 					>
 						<Trash2 class="size-4" />
-					</button>
+					</IconButton>
 				{/if}
 			</div>
 		{/if}
 
 		{#if !accessControlRule.id}
 			<div
-				class="dark:bg-surface2 dark:border-surface3 bg-background rounded-lg border border-transparent p-4"
+				class="dark:bg-base-300 dark:border-base-400 bg-base-100 rounded-lg border border-transparent p-4"
 			>
 				<div class="flex flex-col gap-6">
 					<div class="flex flex-col gap-2">
@@ -337,12 +340,12 @@
 				{#if !readonly}
 					<div class="relative flex items-center gap-4">
 						{#if loadingUsersAndGroups}
-							<button class="button-primary flex items-center gap-1 text-sm" disabled>
+							<button class="btn btn-primary flex items-center gap-1 text-sm" disabled>
 								<Plus class="size-4" /> Add User/Group
 							</button>
 						{:else}
 							<button
-								class="button-primary flex items-center gap-1 text-sm"
+								class="btn btn-primary flex items-center gap-1 text-sm"
 								onclick={() => {
 									addUserGroupDialog?.open();
 								}}
@@ -355,7 +358,7 @@
 			</div>
 			{#if loadingUsersAndGroups}
 				<div class="my-2 flex items-center justify-center">
-					<LoaderCircle class="size-6 animate-spin" />
+					<Loading class="size-6" />
 				</div>
 			{:else}
 				{@const tableData = convertSubjectsToTableData(
@@ -371,17 +374,17 @@
 				>
 					{#snippet actions(d)}
 						{#if !readonly}
-							<button
-								class="icon-button hover:text-red-500"
+							<IconButton
+								variant="danger"
 								onclick={() => {
 									accessControlRule.subjects = accessControlRule.subjects?.filter(
 										(subject) => subject.id !== d.id
 									);
 								}}
-								use:tooltip={'Delete User/Group'}
+								tooltip={{ text: 'Delete User/Group' }}
 							>
 								<Trash2 class="size-4" />
-							</button>
+							</IconButton>
 						{/if}
 					{/snippet}
 				</Table>
@@ -390,33 +393,37 @@
 
 		<div class="flex flex-col gap-2">
 			<div class="mb-2 flex items-center justify-between">
-				<h2 class="text-lg font-semibold">MCP Servers</h2>
+				<h2 class="text-lg font-semibold">Servers</h2>
 				{#if !readonly}
 					<div class="relative flex items-center gap-4">
 						<button
-							class="button-primary flex items-center gap-1 text-sm"
+							class="btn btn-primary flex items-center gap-1 text-sm"
 							onclick={() => {
 								addMcpServerDialog?.open();
 							}}
 						>
-							<Plus class="size-4" /> Add MCP Server
+							<Plus class="size-4" /> Add Server
 						</button>
 					</div>
 				{/if}
 			</div>
-			<Table data={mcpServersTableData} fields={['name']} noDataMessage="No MCP servers added.">
+			<Table
+				data={mcpServersTableData}
+				fields={['name']}
+				noDataMessage="No entries or servers added."
+			>
 				{#snippet actions(d)}
 					{#if !readonly}
-						<button
-							class="icon-button hover:text-red-500"
+						<IconButton
+							variant="danger"
 							onclick={() => {
 								accessControlRule.resources =
 									accessControlRule.resources?.filter((resource) => resource.id !== d.id) ?? [];
 							}}
-							use:tooltip={'Remove MCP Server'}
+							tooltip={{ text: 'Remove MCP Server' }}
 						>
 							<Trash2 class="size-4" />
-						</button>
+						</IconButton>
 					{/if}
 				{/snippet}
 			</Table>
@@ -424,35 +431,35 @@
 	</div>
 	{#if !readonly}
 		<div
-			class="bg-surface1 text-on-surface1 dark:bg-background sticky bottom-0 left-0 flex w-full justify-end gap-2 py-4"
+			class="bg-base-200 text-muted-content dark:bg-base-100 sticky bottom-0 left-0 flex w-full justify-end gap-2 py-4"
 			out:fly={{ x: -100, duration }}
 			in:fly={{ x: -100 }}
 		>
 			<div class="flex w-full justify-end gap-2">
 				{#if !accessControlRule.id}
 					<button
-						class="button text-sm"
+						class="btn btn-secondary btn-sm"
 						onclick={() => {
 							if (redirect) {
 								goto(redirect);
 							} else if (profile.current.hasAdminAccess?.()) {
-								goto('/admin/mcp-registries');
+								goto('/admin/mcp-access-policies');
 							} else {
-								goto('/mcp-registries');
+								goto('/mcp-access-policies');
 							}
 						}}
 					>
 						Cancel
 					</button>
 					<button
-						class="button-primary text-sm"
+						class="btn btn-primary btn-sm"
 						disabled={!validate(accessControlRule) || saving}
 						onclick={async () => {
 							if (!id) return;
 							saving = true;
 							const response =
 								entity === 'workspace'
-									? await ChatService.createWorkspaceAccessControlRule(id, accessControlRule)
+									? await UserService.createWorkspaceAccessControlRule(id, accessControlRule)
 									: await AdminService.createAccessControlRule(accessControlRule);
 							accessControlRule = response;
 							if (redirect) {
@@ -464,21 +471,21 @@
 						}}
 					>
 						{#if saving}
-							<LoaderCircle class="size-4 animate-spin" />
+							<Loading class="size-4" />
 						{:else}
 							Save
 						{/if}
 					</button>
 				{:else}
 					<button
-						class="button text-sm"
+						class="btn btn-secondary"
 						disabled={saving}
 						onclick={async () => {
 							if (!accessControlRule.id || !id) return;
 							saving = true;
 							accessControlRule =
 								entity === 'workspace'
-									? await ChatService.getWorkspaceAccessControlRule(id, accessControlRule.id)
+									? await UserService.getWorkspaceAccessControlRule(id, accessControlRule.id)
 									: await AdminService.getAccessControlRule(accessControlRule.id);
 							saving = false;
 						}}
@@ -486,14 +493,14 @@
 						Reset
 					</button>
 					<button
-						class="button-primary text-sm"
+						class="btn btn-primary"
 						disabled={!validate(accessControlRule) || saving}
 						onclick={async () => {
 							if (!accessControlRule.id || !id) return;
 							saving = true;
 							const response =
 								entity === 'workspace'
-									? await ChatService.updateWorkspaceAccessControlRule(
+									? await UserService.updateWorkspaceAccessControlRule(
 											id,
 											accessControlRule.id,
 											accessControlRule
@@ -508,7 +515,7 @@
 						}}
 					>
 						{#if saving}
-							<LoaderCircle class="size-4 animate-spin" />
+							<Loading class="size-4" />
 						{:else}
 							Update
 						{/if}
@@ -576,9 +583,9 @@
 		if (!accessControlRule.id || !id) return;
 		saving = true;
 		await (entity === 'workspace'
-			? ChatService.deleteWorkspaceAccessControlRule(id, accessControlRule.id)
+			? UserService.deleteWorkspaceAccessControlRule(id, accessControlRule.id)
 			: AdminService.deleteAccessControlRule(accessControlRule.id));
-		goto('/admin/mcp-registries');
+		goto('/admin/mcp-access-policies');
 	}}
 	oncancel={() => (deletingRule = false)}
 />

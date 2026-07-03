@@ -22,6 +22,21 @@ const (
 	defaultStartupTimeoutSeconds = 60
 )
 
+// ServerUserType specifies whether a catalog entry is single-user or multi-user.
+type ServerUserType string
+
+const (
+	// ServerUserTypeSingleUser indicates each user gets their own MCP server instance.
+	ServerUserTypeSingleUser ServerUserType = "singleUser"
+	// ServerUserTypeMultiUser indicates all users share a single MCP server.
+	ServerUserTypeMultiUser ServerUserType = "multiUser"
+)
+
+// IsSingleUser returns true if the type represents a single-user server.
+func (t ServerUserType) IsSingleUser() bool {
+	return t == ServerUserTypeSingleUser
+}
+
 // UVXRuntimeConfig represents configuration for UVX runtime (Python packages via uvx)
 type UVXRuntimeConfig struct {
 	Package               string   `json:"package"`                         // Required: Python package name
@@ -48,6 +63,7 @@ type ContainerizedRuntimeConfig struct {
 	Args                  []string `json:"args,omitempty"`                  // Optional: Container arguments
 	Port                  int      `json:"port"`                            // Required: Container port
 	Path                  string   `json:"path"`                            // Required: HTTP path for MCP endpoint
+	HealthzPath           string   `json:"healthzPath,omitempty"`           // Optional: HTTP path to check for readiness instead of probing the MCP endpoint
 	EgressDomains         []string `json:"egressDomains,omitempty"`         // Optional: Empty means allow all, otherwise allow only the listed domains when network policy enforcement is enabled
 	DenyAllEgress         *bool    `json:"denyAllEgress,omitempty"`         // Optional: Deny all egress when network policy enforcement is enabled
 	StartupTimeoutSeconds int      `json:"startupTimeoutSeconds,omitempty"` // Optional: Timeout to start and connect to the MCP server, in seconds. Defaults to 60s, max 600s.
@@ -148,10 +164,19 @@ type MCPServerCatalogEntry struct {
 	PowerUserID               string                        `json:"powerUserID,omitempty"`
 	NeedsUpdate               bool                          `json:"needsUpdate,omitempty"`
 	OAuthCredentialConfigured bool                          `json:"oauthCredentialConfigured,omitempty"`
+
+	// ConnectURL is the default URL clients can use to connect before configuring a personal server.
+	ConnectURL string `json:"connectURL,omitempty"`
+}
+
+type MCPResourceRequirements struct {
+	Requests MCPResourceRequests `json:"requests,omitempty"`
+	Limits   MCPResourceRequests `json:"limits,omitempty"`
 }
 
 type MCPServerCatalogEntryManifest struct {
 	Metadata         map[string]string `json:"metadata,omitempty"`
+	EntryKey         string            `json:"entryKey,omitempty"`
 	Name             string            `json:"name"`
 	ShortDescription string            `json:"shortDescription"`
 	Description      string            `json:"description"`
@@ -172,7 +197,13 @@ type MCPServerCatalogEntryManifest struct {
 	// MultiUserConfig is the multi-user specific configuration for this component server, if applicable.
 	MultiUserConfig *MultiUserConfig `json:"multiUserConfig,omitempty"`
 
+	// ServerUserType specifies whether this catalog entry produces single-user or multi-user servers.
+	// Valid values are "singleUser" and "multiUser". Some input paths normalize an empty value to "singleUser" for compatibility before validation.
+	ServerUserType ServerUserType `json:"serverUserType,omitempty"`
+
 	Env []MCPEnv `json:"env,omitempty"`
+
+	Resources *MCPResourceRequirements `json:"resources,omitempty"`
 }
 
 // ToolOverride defines how a single component tool is exposed by the composite server
@@ -215,12 +246,23 @@ type MCPHeader struct {
 }
 
 // MCPSecretBinding references a single key in a pre-existing Kubernetes Secret
-// in the Obot namespace (the namespace where the Obot server runs)
+// in the Obot namespace (the namespace where the Obot server runs).
 type MCPSecretBinding struct {
 	Name string `json:"name"`
 	Key  string `json:"key"`
+	// AdminAdded marks bindings selected on a deployed multi-user server by an admin.
+	// Catalog YAML must not set this; drift/diff logic uses it to ignore local admin config.
+	AdminAdded bool `json:"adminAdded,omitempty"`
 }
 
+// MCPAllowedSecretBindingTarget describes a Kubernetes Secret that admins can select for MCP secret bindings.
+type MCPAllowedSecretBindingTarget struct {
+	Name string   `json:"name"`
+	Keys []string `json:"keys"`
+}
+
+// MCPAllowedSecretBindingTargetList is a list of Kubernetes Secrets allowed for MCP secret bindings.
+type MCPAllowedSecretBindingTargetList List[MCPAllowedSecretBindingTarget]
 
 type MCPEnv struct {
 	MCPHeader `json:",inline"`
@@ -254,7 +296,8 @@ type MCPServerManifest struct {
 	// Multi-user specific configuration
 	MultiUserConfig *MultiUserConfig `json:"multiUserConfig,omitempty"`
 
-	Env []MCPEnv `json:"env,omitempty"`
+	Env       []MCPEnv                 `json:"env,omitempty"`
+	Resources *MCPResourceRequirements `json:"resources,omitempty"`
 
 	// Legacy fields that are deprecated, used only for cleaning up old servers
 	Command string      `json:"command,omitempty"`
@@ -269,19 +312,21 @@ type MCPServer struct {
 	Metadata
 	MCPServerManifest MCPServerManifest `json:"manifest"`
 
-	// Alias is a user-defined alias for the MCP server.
-	// This may only be set for single user and remote MCP servers (i.e. where `MCPCatalogID` is "").
-	Alias                   string   `json:"alias,omitempty"`
-	UserID                  string   `json:"userID"`
-	Configured              bool     `json:"configured"`
-	MissingRequiredEnvVars  []string `json:"missingRequiredEnvVars,omitempty"`
-	MissingRequiredHeaders  []string `json:"missingRequiredHeader,omitempty"`
-	MissingOAuthCredentials bool     `json:"missingOAuthCredentials,omitempty"`
-	CatalogEntryID          string   `json:"catalogEntryID"`
-	PowerUserWorkspaceID    string   `json:"powerUserWorkspaceID"`
-	MCPCatalogID            string   `json:"mcpCatalogID,omitempty"`
-	ConnectURL              string   `json:"connectURL,omitempty"`
-	NanobotAgentID          string   `json:"nanobotAgentID,omitempty"`
+	// Alias is a user-defined display label for this MCP server.
+	// For personal servers, it is user-managed. For catalog/workspace servers, it labels the shared deployment.
+	Alias                   string         `json:"alias,omitempty"`
+	UserID                  string         `json:"userID"`
+	Configured              bool           `json:"configured"`
+	MissingRequiredEnvVars  []string       `json:"missingRequiredEnvVars,omitempty"`
+	MissingRequiredHeaders  []string       `json:"missingRequiredHeader,omitempty"`
+	MissingOAuthCredentials bool           `json:"missingOAuthCredentials,omitempty"`
+	CatalogEntryID          string         `json:"catalogEntryID"`
+	PowerUserWorkspaceID    string         `json:"powerUserWorkspaceID"`
+	MCPCatalogID            string         `json:"mcpCatalogID,omitempty"`
+	ServerUserType          ServerUserType `json:"serverUserType,omitempty"`
+	// ConnectURL is the URL clients can use to connect to this MCP server.
+	ConnectURL     string `json:"connectURL,omitempty"`
+	NanobotAgentID string `json:"nanobotAgentID,omitempty"`
 
 	// NeedsUpdate indicates whether the configuration in this server's catalog entry has drift from this server's configuration.
 	NeedsUpdate bool `json:"needsUpdate,omitempty"`
@@ -328,12 +373,19 @@ type MCPServer struct {
 	CompositeName string `json:"compositeName,omitempty"`
 }
 
+// IsSingleUser returns true if this is a single-user MCP server.
+func (s MCPServer) IsSingleUser() bool {
+	return s.MCPCatalogID == "" && s.PowerUserWorkspaceID == ""
+}
+
 type OAuthMetadata struct {
-	ProtectedResourceURL        string          `json:"protectedResourceUrl,omitempty"`
-	AuthorizationServerURL      string          `json:"authorizationServerUrl,omitempty"`
-	ProtectedResourceMetadata   json.RawMessage `json:"protectedResourceMetadata,omitempty"`
-	AuthorizationServerMetadata json.RawMessage `json:"authorizationServerMetadata,omitempty"`
-	DynamicClientRegistration   bool            `json:"dynamicClientRegistration,omitempty"`
+	ProtectedResourceURL              string          `json:"protectedResourceUrl,omitempty"`
+	AuthorizationServerURL            string          `json:"authorizationServerUrl,omitempty"`
+	ProtectedResourceMetadata         json.RawMessage `json:"protectedResourceMetadata,omitempty"`
+	AuthorizationServerMetadata       json.RawMessage `json:"authorizationServerMetadata,omitempty"`
+	DynamicClientRegistration         bool            `json:"dynamicClientRegistration,omitempty"`
+	ClientRegistration                json.RawMessage `json:"clientRegistration,omitempty"`
+	ClientIDMetadataDocumentSupported bool            `json:"clientIdMetadataDocumentSupported,omitempty"`
 }
 
 type DeploymentCondition struct {
@@ -362,30 +414,6 @@ type MCPServerTool struct {
 	Enabled     bool              `json:"enabled,omitempty"`
 	Unsupported bool              `json:"unsupported,omitempty"`
 }
-
-type ProjectMCPServerManifest struct {
-	MCPID string `json:"mcpID"`
-	Alias string `json:"alias,omitempty"`
-}
-
-type ProjectMCPServer struct {
-	Metadata
-	ProjectMCPServerManifest
-	Name        string  `json:"name"`
-	Description string  `json:"description"`
-	Icon        string  `json:"icon"`
-	UserID      string  `json:"userID"`
-	Runtime     Runtime `json:"runtime,omitempty"`
-
-	// The following status fields are always copied from the MCPServer that this points to.
-	Configured              bool `json:"configured"`
-	NeedsURL                bool `json:"needsURL"`
-	NeedsUpdate             bool `json:"needsUpdate"`
-	NeedsK8sUpdate          bool `json:"needsK8sUpdate"`
-	MissingOAuthCredentials bool `json:"missingOAuthCredentials,omitempty"`
-}
-
-type ProjectMCPServerList List[ProjectMCPServer]
 
 // K8sSettingsStatus represents the K8s settings status of a deployed MCP server
 type K8sSettingsStatus struct {
@@ -430,22 +458,27 @@ func (e RuntimeValidationError) Error() string {
 }
 
 func startupTimeoutSeconds(runtime Runtime, uvxConfig *UVXRuntimeConfig, npxConfig *NPXRuntimeConfig, containerizedConfig *ContainerizedRuntimeConfig) int {
+	var timeout int
+
 	switch runtime {
 	case RuntimeUVX:
 		if uvxConfig != nil {
-			return uvxConfig.StartupTimeoutSeconds
+			timeout = uvxConfig.StartupTimeoutSeconds
 		}
 	case RuntimeNPX:
 		if npxConfig != nil {
-			return npxConfig.StartupTimeoutSeconds
+			timeout = npxConfig.StartupTimeoutSeconds
 		}
 	case RuntimeContainerized:
 		if containerizedConfig != nil {
-			return containerizedConfig.StartupTimeoutSeconds
+			timeout = containerizedConfig.StartupTimeoutSeconds
 		}
 	}
 
-	return defaultStartupTimeoutSeconds
+	if timeout == 0 {
+		timeout = defaultStartupTimeoutSeconds
+	}
+	return timeout
 }
 
 func (m MCPServerCatalogEntryManifest) RuntimeStartupTimeoutSeconds() int {
@@ -476,6 +509,8 @@ func MapCatalogEntryToServer(catalogEntry MCPServerCatalogEntryManifest, userURL
 		ToolPreview:      catalogEntry.ToolPreview,
 		Runtime:          catalogEntry.Runtime,
 		Env:              catalogEntry.Env,
+		Resources:        catalogEntry.Resources,
+		MultiUserConfig:  catalogEntry.MultiUserConfig,
 	}
 
 	// Handle runtime-specific mapping
@@ -527,6 +562,7 @@ func MapCatalogEntryToServer(catalogEntry MCPServerCatalogEntryManifest, userURL
 			Args:                  catalogEntry.ContainerizedConfig.Args,
 			Port:                  catalogEntry.ContainerizedConfig.Port,
 			Path:                  catalogEntry.ContainerizedConfig.Path,
+			HealthzPath:           catalogEntry.ContainerizedConfig.HealthzPath,
 			EgressDomains:         catalogEntry.ContainerizedConfig.EgressDomains,
 			DenyAllEgress:         catalogEntry.ContainerizedConfig.DenyAllEgress,
 			StartupTimeoutSeconds: catalogEntry.ContainerizedConfig.StartupTimeoutSeconds,
@@ -564,6 +600,7 @@ func MapCatalogEntryToServer(catalogEntry MCPServerCatalogEntryManifest, userURL
 			remoteConfig.URL = userURL
 		case catalogEntry.RemoteConfig.URLTemplate != "":
 			remoteConfig.IsTemplate = true
+			remoteConfig.URLTemplate = catalogEntry.RemoteConfig.URLTemplate
 		default:
 			return serverManifest, RuntimeValidationError{
 				Runtime: RuntimeRemote,

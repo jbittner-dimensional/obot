@@ -5,7 +5,7 @@ import (
 	"os"
 
 	"github.com/fatih/color"
-	"github.com/gptscript-ai/cmd"
+	"github.com/obot-platform/cmd"
 	"github.com/obot-platform/obot/apiclient"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/cli/internal"
@@ -43,10 +43,11 @@ func New() *cobra.Command {
 		&Server{},
 		&Login{root: root},
 		&Logout{root: root},
-		&Scan{root: root},
+		&MCP{root: root},
 		&Setup{root: root},
 		&Skills{root: root},
 		&Version{},
+		&Daemon{},
 	)
 }
 
@@ -77,6 +78,6 @@ func newClient() *apiclient.Client {
 
 	return &apiclient.Client{
 		BaseURL: baseURL,
-		Token:   os.Getenv("OBOT_TOKEN"),
+		Token:   os.Getenv(internal.TokenEnvVar),
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/gptscript-ai/go-gptscript"
 	types2 "github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
 	"github.com/obot-platform/obot/pkg/gateway/client"
@@ -21,15 +20,21 @@ import (
 
 const (
 	ObotBootstrapCookie = "obot-bootstrap"
+	bootstrapUsername   = "bootstrap"
 )
 
 type Bootstrap struct {
 	token, serverURL                  string
 	authEnabled, forceEnableBootstrap bool
 	gatewayClient                     *client.Client
+	authProviderGetter                configuredAuthProviderGetter
 }
 
-func New(ctx context.Context, serverURL string, c *client.Client, g *gptscript.GPTScript, authEnabled, forceEnableBootstrap bool) (*Bootstrap, error) {
+type configuredAuthProviderGetter interface {
+	GetConfiguredAuthProvider(context.Context) (string, error)
+}
+
+func New(ctx context.Context, serverURL string, c *client.Client, authProviderGetter configuredAuthProviderGetter, authEnabled, forceEnableBootstrap bool) (*Bootstrap, error) {
 	if !authEnabled {
 		// Auth is not enabled, so skip token generation.
 		return &Bootstrap{
@@ -37,18 +42,19 @@ func New(ctx context.Context, serverURL string, c *client.Client, g *gptscript.G
 			authEnabled:          authEnabled,
 			forceEnableBootstrap: forceEnableBootstrap,
 			gatewayClient:        c,
+			authProviderGetter:   authProviderGetter,
 		}, nil
 	}
 
 	token := os.Getenv("OBOT_BOOTSTRAP_TOKEN")
-	tokenFromCredential, exists, err := getTokenFromCredential(ctx, g)
+	tokenFromCredential, exists, err := getTokenFromCredential(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 
 	if token != "" && !exists {
 		// Save the token from the env var to the credential.
-		if err := saveTokenToCredential(ctx, token, g); err != nil {
+		if err := saveTokenToCredential(ctx, token, c); err != nil {
 			return nil, err
 		}
 	} else if token == "" {
@@ -65,7 +71,7 @@ func New(ctx context.Context, serverURL string, c *client.Client, g *gptscript.G
 
 			token = fmt.Sprintf("%x", bytes)
 
-			if err := saveTokenToCredential(ctx, token, g); err != nil {
+			if err := saveTokenToCredential(ctx, token, c); err != nil {
 				return nil, err
 			}
 		}
@@ -81,6 +87,7 @@ func New(ctx context.Context, serverURL string, c *client.Client, g *gptscript.G
 		serverURL:            serverURL,
 		forceEnableBootstrap: forceEnableBootstrap,
 		gatewayClient:        c,
+		authProviderGetter:   authProviderGetter,
 	}
 
 	bootstrapEnabled, err := b.bootstrapEnabled(ctx)
@@ -94,33 +101,32 @@ func New(ctx context.Context, serverURL string, c *client.Client, g *gptscript.G
 	return b, nil
 }
 
-func getTokenFromCredential(ctx context.Context, g *gptscript.GPTScript) (string, bool, error) {
-	tokenCredential, err := g.RevealCredential(ctx, []string{ObotBootstrapCookie}, ObotBootstrapCookie)
+func getTokenFromCredential(ctx context.Context, c *client.Client) (string, bool, error) {
+	tokenCredential, err := c.RevealCredential(ctx, []string{ObotBootstrapCookie}, ObotBootstrapCookie)
 	if err != nil {
-		if errors.As(err, &gptscript.ErrNotFound{}) {
+		if errors.As(err, &client.CredentialNotFoundError{}) {
 			return "", false, nil
 		}
 		return "", false, fmt.Errorf("failed to get bootstrap token credential: %w", err)
 	}
 
-	value, ok := tokenCredential.Env["token"]
+	value, ok := tokenCredential.Secrets["token"]
 	if !ok {
 		return "", false, nil
 	}
 	return value, true, nil
 }
 
-func saveTokenToCredential(ctx context.Context, token string, g *gptscript.GPTScript) error {
-	credential := gptscript.Credential{
-		ToolName: ObotBootstrapCookie,
-		Context:  ObotBootstrapCookie,
-		Type:     gptscript.CredentialTypeTool,
-		Env: map[string]string{
+func saveTokenToCredential(ctx context.Context, token string, c *client.Client) error {
+	credential := types.Credential{
+		Name:    ObotBootstrapCookie,
+		Context: ObotBootstrapCookie,
+		Secrets: map[string]string{
 			"token": token,
 		},
 	}
 
-	if err := g.CreateCredential(ctx, credential); err != nil {
+	if err := c.UpsertCredential(ctx, credential); err != nil {
 		return fmt.Errorf("failed to store bootstrap token credential: %w", err)
 	}
 	return nil
@@ -174,7 +180,7 @@ func (b *Bootstrap) AuthenticateRequest(req *http.Request) (*authenticator.Respo
 		User: &user.DefaultInfo{
 			Name:   "bootstrap",
 			UID:    fmt.Sprintf("%d", gatewayUser.ID),
-			Groups: []string{types2.GroupOwner, types2.GroupAdmin, types2.GroupBasic, types2.GroupAuthenticated},
+			Groups: types2.RoleOwner.Groups(),
 			Extra: map[string][]string{
 				"auth_provider_name": {"bootstrap"},
 			},
@@ -193,7 +199,7 @@ func (b *Bootstrap) Login(req api.Context) error {
 		http.Error(req.ResponseWriter, "invalid token", http.StatusUnauthorized)
 
 		if err != nil {
-			fmt.Printf("WARNING: bootstrap login failed: failed to check if admin user exists: %v\n", err)
+			fmt.Printf("WARNING: bootstrap login failed: failed to check if bootstrap is enabled: %v\n", err)
 		}
 		return nil
 	}
@@ -234,35 +240,80 @@ func (b *Bootstrap) Logout(req api.Context) error {
 }
 
 func (b *Bootstrap) IsEnabled(req api.Context) error {
-	if !b.authEnabled {
-		return req.Write(map[string]bool{"enabled": false})
-	}
-
-	bootstrapEnabled, err := b.bootstrapEnabled(req.Context())
+	setupEnabled, err := b.SetupEnabled(req.Context())
 	if err != nil {
 		return err
 	}
 
-	return req.Write(map[string]bool{"enabled": bootstrapEnabled})
+	bootstrapEnabled := setupEnabled || (b.authEnabled && b.forceEnableBootstrap)
+
+	return req.Write(map[string]bool{
+		"enabled":      bootstrapEnabled,
+		"setupEnabled": setupEnabled,
+	})
 }
 
+func (b *Bootstrap) Enabled(ctx context.Context) (bool, error) {
+	if !b.authEnabled {
+		return false, nil
+	}
+
+	return b.bootstrapEnabled(ctx)
+}
+
+func (b *Bootstrap) SetupEnabled(ctx context.Context) (bool, error) {
+	if !b.authEnabled {
+		return false, nil
+	}
+
+	return b.setupEnabled(ctx)
+}
+
+// bootstrapEnabled determines whether the bootstrap user is currently available for login.
 func (b *Bootstrap) bootstrapEnabled(ctx context.Context) (bool, error) {
 	if b.forceEnableBootstrap {
 		return true, nil
 	}
 
-	adminUsers, err := b.gatewayClient.Users(ctx, types.UserQuery{
+	return b.setupEnabled(ctx)
+}
+
+// setupEnabled determines whether bootstrap setup flow is currently available.
+// It is available while there is no configured auth provider, or until an owner
+// user exists from the currently configured auth provider.
+func (b *Bootstrap) setupEnabled(ctx context.Context) (bool, error) {
+	if b.authProviderGetter == nil {
+		return false, errors.New("configured auth provider getter is not set")
+	}
+
+	configuredAuthProvider, err := b.authProviderGetter.GetConfiguredAuthProvider(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to get configured auth provider: %w", err)
+	}
+	if configuredAuthProvider == "" {
+		return true, nil
+	}
+
+	ownerUsers, err := b.gatewayClient.Users(ctx, types.UserQuery{
 		Role: types2.RoleOwner,
 	})
 	if err != nil {
-		return false, fmt.Errorf("failed to get admin users: %w", err)
+		return false, fmt.Errorf("failed to get owner users: %w", err)
 	}
 
-	for _, u := range adminUsers {
-		if u.Username != "bootstrap" && u.Email != "" {
-			// A non-bootstrap admin user exists, so bootstrap is not enabled
+	for _, u := range ownerUsers {
+		if u.Username == bootstrapUsername || u.Email == "" {
+			continue
+		}
+
+		hasIdentity, err := b.gatewayClient.UserHasIdentityForAuthProvider(ctx, u.ID, configuredAuthProvider)
+		if err != nil {
+			return false, fmt.Errorf("failed to check owner auth provider identity: %w", err)
+		}
+		if hasIdentity {
 			return false, nil
 		}
 	}
+
 	return true, nil
 }

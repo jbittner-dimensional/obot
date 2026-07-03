@@ -1,7 +1,6 @@
 package logger
 
 import (
-	"io"
 	"maps"
 	"runtime"
 	"strings"
@@ -19,8 +18,8 @@ func SetDebug() {
 	logrus.SetLevel(logrus.DebugLevel)
 }
 
-func SetError() {
-	logrus.SetLevel(logrus.ErrorLevel)
+func IsDebug() bool {
+	return logrus.IsLevelEnabled(logrus.DebugLevel)
 }
 
 func Package() Logger {
@@ -48,10 +47,6 @@ func New(name string) Logger {
 		}
 	}
 	return NewWithFields(fields)
-}
-
-func SetOutput(out io.Writer) {
-	logrus.SetOutput(out)
 }
 
 type Logger struct {

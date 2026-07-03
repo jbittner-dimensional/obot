@@ -25,6 +25,8 @@ This model provides maximum isolation and is ideal when:
 
 Keep in mind the gateway will deploy these servers in their own environment on a hosted platform. MCP servers that expect local access to the users filesystem, run local executables, or write output to the local disk will not work as expected.
 
+By default, Obot also blocks MCP servers from connecting to `localhost` addresses, private IP addresses, or link-local addresses. Administrators can opt out with `OBOT_SERVER_DISALLOW_LOCALHOST_MCP=false`, `OBOT_SERVER_DISALLOW_PRIVATE_IPMCP=false`, or `OBOT_SERVER_DISALLOW_LINK_LOCAL_MCP=false`, but should only do so when the server is expected to reach services inside the Obot runtime environment.
+
 **Configuration**: Define parameters that users must provide when enabling the server (e.g., API keys). For each parameter, specify a user-friendly name, description, environment variable name, and whether it's required or sensitive. Values are passed as environment variables to the server process.
 
 ### Multi-user server
@@ -44,6 +46,23 @@ This approach is optimal when:
 Multi-user servers still require the user to authenticate to the gateway's configured identity provider.
 
 **Configuration**: Pre-configure any required API keys or environment variables. These values are deployed with the server instance. Users connect without being prompted for configuration and authenticate using the built-in authentication or OAuth per the MCP specification.
+
+### Multi-user catalog entry
+
+A multi-user catalog entry can be deployed as a shared multi-user server. Instead of creating one server per user when users connect, Obot creates a shared deployment from the catalog entry and then creates per-user MCP server instances for the users who connect to that deployment.
+
+Use a multi-user catalog entry when:
+
+- Administrators or Power User+ users should publish an approved multi-user server configuration before it is deployed
+- Different workspaces or catalogs need their own shared deployment from the same catalog entry
+- The shared server may need deployment-level configuration, such as a URL, shared API key, or environment variables
+- Individual users still need per-user headers or authentication after connecting to the shared deployment
+
+Multi-user catalog entries are configured with `serverUserType: multiUser`. Admin and Power User+ users can deploy them as multi-user servers.
+
+Catalog entry updates are tracked against deployed servers. When a catalog entry changes, affected deployments show an update action and a diff of the current deployed manifest versus the updated catalog entry. Applying the update refreshes the shared deployment from the catalog entry. Users may need to reconfigure their own instance if the update introduces new required per-user configuration.
+
+Multi-user catalog entries do not support the composite runtime. To build a composite server that includes a multi-user server, deploy the multi-user catalog entry first and then add that deployed server as a component of the composite server.
 
 ### Remote server
 
@@ -166,6 +185,38 @@ You will need to select the container option from the drop down. Then provide th
 - Arguments: arguments to pass to the command.
 
 You can also provide configuration through environment variables by filling in the configurations.
+
+## Kubernetes Secret Bindings
+
+MCP secret bindings let Admins select a key from an externally managed Kubernetes Secret as the value source for a multi-user MCP deployment configuration field.
+
+Secret bindings are available only when Obot is using the Kubernetes MCP runtime backend.
+
+### Required Kubernetes Secret Label
+
+Secret binding selection in the admin UI is available for multi-user MCP deployments. The Kubernetes Secret must be in the Obot server's namespace and must have the [configured allowed secret-binding label](../configuration/server-configuration.md).
+
+The label controls whether a Secret can be discovered and selected in the admin UI, and Obot also checks the label when resolving the binding at runtime. If the label is removed after an MCP server is already bound to that Secret, the binding is treated as unavailable. Required fields then appear as missing configuration until the label is restored or the binding is changed.
+
+Secrets without data keys are not shown as bindable targets.
+
+### Configure a Binding in the Admin UI
+
+#### New Catalog Entry
+1. Go to **MCP Management > MCP Catalog**.
+2. Use "Add Catalog Entry" to create a new Hosted Server (Multi-tenant)
+3. Add a configuration value or header.
+4. In **Value Source**, select **Kubernetes Secret**.
+5. Select the Secret name and key.
+6. Save the MCP server.
+
+#### Git-ops Managed Template
+1. Go to **MCP Management > MCP Catalog**.
+2. Locate a multi-user template created from a Git source
+3. Click "Connect URL" to launch a new deployment
+4. In **Value Source**, select **Kubernetes Secret**.
+5. Select the Secret name and key.
+6. Save the MCP server.
 
 ## Post-deployment management
 

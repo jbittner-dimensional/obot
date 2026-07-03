@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/api"
@@ -22,6 +21,7 @@ import (
 	"github.com/obot-platform/obot/pkg/api/server/requestinfo"
 	"github.com/obot-platform/obot/pkg/auth"
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/license"
 	"github.com/obot-platform/obot/pkg/proxy"
 	"github.com/obot-platform/obot/pkg/storage"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -33,38 +33,44 @@ import (
 var log = logger.Package()
 
 type Server struct {
-	storageClient  storage.Client
-	gatewayClient  *gclient.Client
-	gptClient      *gptscript.GPTScript
-	localK8sClient kclient.Client
-	obotNamespace  string
-	authenticator  *authn.Authenticator
-	authorizer     *authz.Authorizer
-	proxyManager   *proxy.Manager
-	auditLogger    audit.Logger
-	rateLimiter    *ratelimiter.RateLimiter
-	baseURL        string
-	registryNoAuth bool
+	storageClient           storage.Client
+	gatewayClient           *gclient.Client
+	localK8sClient          kclient.Client
+	obotNamespace           string
+	authenticator           *authn.Authenticator
+	authorizer              *authz.Authorizer
+	proxyManager            *proxy.Manager
+	auditLogger             audit.Logger
+	rateLimiter             *ratelimiter.RateLimiter
+	baseURL                 string
+	mcpOAuthScope           string
+	registryNoAuth          bool
+	providerEntitlementGate *license.ProviderEntitlementGate
 
 	mux         *http.ServeMux
 	otelHandler http.Handler
 }
 
-func NewServer(storageClient storage.Client, gatewayClient *gclient.Client, gptClient *gptscript.GPTScript, localK8sClient kclient.Client, obotNamespace string, authn *authn.Authenticator, authz *authz.Authorizer, proxyManager *proxy.Manager, auditLogger audit.Logger, rateLimiter *ratelimiter.RateLimiter, baseURL string, registryNoAuth bool) *Server {
+func NewServer(storageClient storage.Client, gatewayClient *gclient.Client, localK8sClient kclient.Client, obotNamespace string, authn *authn.Authenticator, authz *authz.Authorizer, proxyManager *proxy.Manager, auditLogger audit.Logger, rateLimiter *ratelimiter.RateLimiter, baseURL string, oauthScopesSupported []string, registryNoAuth bool, licenseProvider *license.Provider) *Server {
+	var scope string
+	if len(oauthScopesSupported) > 0 {
+		scope = fmt.Sprintf(", scope=\"%s\"", strings.Join(oauthScopesSupported, " "))
+	}
 	s := &Server{
-		storageClient:  storageClient,
-		gatewayClient:  gatewayClient,
-		gptClient:      gptClient,
-		localK8sClient: localK8sClient,
-		obotNamespace:  obotNamespace,
-		authenticator:  authn,
-		authorizer:     authz,
-		proxyManager:   proxyManager,
-		baseURL:        baseURL + "/api",
-		auditLogger:    auditLogger,
-		rateLimiter:    rateLimiter,
-		registryNoAuth: registryNoAuth,
-		mux:            http.NewServeMux(),
+		storageClient:           storageClient,
+		gatewayClient:           gatewayClient,
+		localK8sClient:          localK8sClient,
+		obotNamespace:           obotNamespace,
+		authenticator:           authn,
+		authorizer:              authz,
+		proxyManager:            proxyManager,
+		baseURL:                 baseURL + "/api",
+		mcpOAuthScope:           scope,
+		auditLogger:             auditLogger,
+		rateLimiter:             rateLimiter,
+		registryNoAuth:          registryNoAuth,
+		mux:                     http.NewServeMux(),
+		providerEntitlementGate: license.NewProviderEntitlementGate(licenseProvider, storageClient),
 	}
 	s.otelHandler = otelhttp.NewHandler(
 		s.mux,
@@ -177,55 +183,65 @@ func (s *Server) Wrap(f api.HandlerFunc) http.HandlerFunc {
 			}
 		}
 
-		if !s.authorizer.Authorize(req, user) {
-			if _, err := req.Cookie(auth.ObotAccessTokenCookie); err == nil && req.URL.Path == "/api/me" {
-				// Tell the browser to delete the obot_access_token cookie.
-				// If the user tried to access this path and was unauthorized, then something is wrong with their token.
-				http.SetCookie(rw, &http.Cookie{
-					Name:   auth.ObotAccessTokenCookie,
-					Value:  "",
-					Path:   "/",
-					MaxAge: -1,
-				})
+		var shouldLogError bool
+		err = s.providerEntitlementGate.Check(req)
+		if err == nil {
+			if !s.authorizer.Authorize(req, user) {
+				if _, err := req.Cookie(auth.ObotAccessTokenCookie); err == nil && req.URL.Path == "/api/me" {
+					// Tell the browser to delete the obot_access_token cookie.
+					// If the user tried to access this path and was unauthorized, then something is wrong with their token.
+					http.SetCookie(rw, &http.Cookie{
+						Name:   auth.ObotAccessTokenCookie,
+						Value:  "",
+						Path:   "/",
+						MaxAge: -1,
+					})
+				}
+
+				// Only set WWW-Authenticate if not in no-auth mode
+				if strings.HasPrefix(req.URL.Path, "/v0.1") && !s.registryNoAuth {
+					rw.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="MCP Registry", resource_metadata="%s/.well-known/oauth-protected-resource/v0.1/servers"`, strings.TrimSuffix(s.baseURL, "/api")))
+				}
+
+				if authenticated {
+					http.Error(rw, "forbidden", http.StatusForbidden)
+				} else {
+					http.Error(rw, "unauthorized", http.StatusUnauthorized)
+				}
+
+				return
 			}
 
-			// Only set WWW-Authenticate if not in no-auth mode
-			if strings.HasPrefix(req.URL.Path, "/v0.1") && !s.registryNoAuth {
-				rw.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="MCP Registry", resource_metadata="%s/.well-known/oauth-protected-resource/v0.1/servers"`, strings.TrimSuffix(s.baseURL, "/api")))
+			if strings.HasPrefix(req.URL.Path, "/api/") {
+				rw.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0")
+				rw.Header().Set("Pragma", "no-cache")
+				rw.Header().Set("Expires", "0")
 			}
 
-			if authenticated {
-				http.Error(rw, "forbidden", http.StatusForbidden)
-			} else {
-				http.Error(rw, "unauthorized", http.StatusUnauthorized)
-			}
-
-			return
+			err = f(api.Context{
+				ResponseWriter: rw,
+				Request:        req,
+				Storage:        s.storageClient,
+				GatewayClient:  s.gatewayClient,
+				User:           user,
+				APIBaseURL:     s.baseURL,
+				LocalK8sClient: s.localK8sClient,
+				ObotNamespace:  s.obotNamespace,
+			})
 		}
-
-		if strings.HasPrefix(req.URL.Path, "/api/") {
-			rw.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0")
-			rw.Header().Set("Pragma", "no-cache")
-			rw.Header().Set("Expires", "0")
-		}
-
-		err = f(api.Context{
-			ResponseWriter: rw,
-			Request:        req,
-			GPTClient:      s.gptClient,
-			Storage:        s.storageClient,
-			GatewayClient:  s.gatewayClient,
-			User:           user,
-			APIBaseURL:     s.baseURL,
-			LocalK8sClient: s.localK8sClient,
-			ObotNamespace:  s.obotNamespace,
-		})
 		if errHTTP := (*types.ErrHTTP)(nil); errors.As(err, &errHTTP) {
 			http.Error(rw, errHTTP.Message, errHTTP.Code)
+			shouldLogError = errHTTP.Code == http.StatusInternalServerError
 		} else if errStatus := (*apierrors.StatusError)(nil); errors.As(err, &errStatus) {
 			http.Error(rw, errStatus.Error(), int(errStatus.ErrStatus.Code))
+			shouldLogError = errStatus.ErrStatus.Code == http.StatusInternalServerError
 		} else if err != nil {
 			http.Error(rw, err.Error(), http.StatusInternalServerError)
+			shouldLogError = true
+		}
+
+		if shouldLogError {
+			log.Errorf("Error handling request for %s: %v", req.URL.Path, err)
 		}
 	}
 }

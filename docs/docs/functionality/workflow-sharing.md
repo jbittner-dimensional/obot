@@ -4,6 +4,10 @@ title: Workflow Sharing
 
 # Workflow Sharing
 
+:::note
+Workflows are an [Obot Agent](../concepts/obot-agent.md) feature, which is disabled by default for new deployments. To enable it, set the `OBOT_ENABLE_AGENTS=true` environment variable on the server. See the [configuration reference](../configuration/server-configuration.md) for details.
+:::
+
 Workflow sharing lets users publish a workflow from Obot Agent so it can be discovered and installed by other users as a reusable starting point.
 
 This feature is designed for sharing complete workflow packages, not just a single markdown file. When a workflow is published, Obot stores the workflow's `SKILL.md` plus every other file in the workflow directory.
@@ -102,18 +106,7 @@ Older versions remain downloadable by version number as long as the published wo
 
 ## Operational Requirements
 
-Workflow sharing depends on two pieces of platform configuration:
-
-- Nanobot integration must be enabled so the workflow tools are available in Obot Agent
-- Obot must have storage available for published workflow ZIP files
-
-### Nanobot Integration
-
-Workflow sharing relies on Obot's Nanobot-backed workflow tools.
-
-| Environment Variable | Description | Default |
-|---------------------|-------------|---------|
-| `OBOT_SERVER_NANOBOT_INTEGRATION` | Enables the Nanobot integration used by workflow publishing, search, and install flows. | `true` |
+Workflow sharing depends on storage being available for published workflow ZIP files.
 
 ### Published Workflow Storage
 

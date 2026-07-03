@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -281,11 +282,11 @@ func TestSkillHandlerListAllTrueScopeBypass(t *testing.T) {
 	})
 
 	t.Run("owner without all=true sees only in-scope skills", func(t *testing.T) {
-		ids := listSkills(t, testUserWithRole("user1", types.GroupOwner), "")
+		ids := listSkills(t, testUserWithRole("user1", types.GroupOwner, types.GroupAdmin), "")
 		assert.ElementsMatch(t, []string{"sk-in-scope"}, ids)
 	})
 	t.Run("owner with all=true sees all skills", func(t *testing.T) {
-		ids := listSkills(t, testUserWithRole("user1", types.GroupOwner), "?all=true")
+		ids := listSkills(t, testUserWithRole("user1", types.GroupOwner, types.GroupAdmin), "?all=true")
 		assert.ElementsMatch(t, []string{"sk-in-scope", "sk-out-scope"}, ids)
 	})
 
@@ -297,125 +298,6 @@ func TestSkillHandlerListAllTrueScopeBypass(t *testing.T) {
 		ids := listSkills(t, testUserWithRole("user1", types.GroupAuditor), "?all=true")
 		assert.ElementsMatch(t, []string{"sk-in-scope", "sk-out-scope"}, ids)
 	})
-}
-
-func TestSkillHandlerGetReturnsNotFoundWhenUnauthorized(t *testing.T) {
-	storage := newFakeStorage(t, &v1.Skill{
-		ObjectMeta: metav1.ObjectMeta{Name: "sk1", Namespace: system.DefaultNamespace},
-		Spec: v1.SkillSpec{
-			SkillManifest: types.SkillManifest{Name: "private-skill"},
-			RepoID:        "repo-1",
-		},
-		Status: v1.SkillStatus{Valid: true},
-	})
-
-	handler := NewSkillHandler(newSkillAccessRuleHelper(t))
-	req := httptest.NewRequest(http.MethodGet, "/api/skills/sk1", nil)
-	req.SetPathValue("id", "sk1")
-	rec := httptest.NewRecorder()
-
-	err := handler.Get(api.Context{
-		ResponseWriter: rec,
-		Request:        req,
-		Storage:        storage,
-		User:           testUser("user1"),
-	})
-	require.Error(t, err)
-	assert.True(t, types.IsNotFound(err))
-}
-
-func TestSkillHandlerGetACRBypass(t *testing.T) {
-	storage := newFakeStorage(t, &v1.Skill{
-		ObjectMeta: metav1.ObjectMeta{Name: "sk1", Namespace: system.DefaultNamespace},
-		Spec: v1.SkillSpec{
-			SkillManifest: types.SkillManifest{
-				Name:        "acr-bypass-skill",
-				DisplayName: "ACR Bypass Skill",
-			},
-			RepoID: "repo-1",
-		},
-		Status: v1.SkillStatus{Valid: true},
-	})
-
-	handler := NewSkillHandler(newSkillAccessRuleHelper(t))
-
-	doGet := func(t *testing.T, user kuser.Info) (int, *types.Skill) {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/api/skills/sk1", nil)
-		req.SetPathValue("id", "sk1")
-		rec := httptest.NewRecorder()
-		err := handler.Get(api.Context{
-			ResponseWriter: rec,
-			Request:        req,
-			Storage:        storage,
-			User:           user,
-		})
-		if err != nil {
-			assert.True(t, types.IsNotFound(err), "expected NotFound, got %v", err)
-			return 0, nil
-		}
-		require.NoError(t, err)
-		assert.Equal(t, http.StatusOK, rec.Code)
-		var skill types.Skill
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &skill))
-		return rec.Code, &skill
-	}
-
-	t.Run("admin bypasses ACR and gets skill", func(t *testing.T) {
-		code, skill := doGet(t, testUserWithRole("admin1", types.GroupAdmin))
-		require.Equal(t, http.StatusOK, code)
-		require.NotNil(t, skill)
-		assert.Equal(t, "sk1", skill.ID)
-		assert.Equal(t, "ACR Bypass Skill", skill.DisplayName)
-	})
-	t.Run("owner bypasses ACR and gets skill", func(t *testing.T) {
-		code, skill := doGet(t, testUserWithRole("owner1", types.GroupOwner))
-		require.Equal(t, http.StatusOK, code)
-		require.NotNil(t, skill)
-		assert.Equal(t, "sk1", skill.ID)
-	})
-	t.Run("auditor bypasses ACR and gets skill", func(t *testing.T) {
-		code, skill := doGet(t, testUserWithRole("auditor1", types.GroupAuditor))
-		require.Equal(t, http.StatusOK, code)
-		require.NotNil(t, skill)
-		assert.Equal(t, "sk1", skill.ID)
-	})
-	t.Run("basic user without ACR gets NotFound", func(t *testing.T) {
-		code, skill := doGet(t, testUser("user1"))
-		require.Equal(t, 0, code)
-		require.Nil(t, skill)
-	})
-}
-
-func TestSkillHandlerGetWithACRAccess(t *testing.T) {
-	storage := newFakeStorage(t, &v1.Skill{
-		ObjectMeta: metav1.ObjectMeta{Name: "sk1", Namespace: system.DefaultNamespace},
-		Spec: v1.SkillSpec{
-			SkillManifest: types.SkillManifest{Name: "allowed-skill"},
-			RepoID:        "repo-1",
-		},
-		Status: v1.SkillStatus{Valid: true},
-	})
-
-	handler := NewSkillHandler(newSkillAccessRuleHelper(t,
-		newSkillRule("rule1", []types.Subject{{Type: types.SubjectTypeUser, ID: "user1"}}, []types.SkillResource{{Type: types.SkillResourceTypeSkill, ID: "sk1"}}),
-	))
-
-	req := httptest.NewRequest(http.MethodGet, "/api/skills/sk1", nil)
-	req.SetPathValue("id", "sk1")
-	rec := httptest.NewRecorder()
-	err := handler.Get(api.Context{
-		ResponseWriter: rec,
-		Request:        req,
-		Storage:        storage,
-		User:           testUser("user1"),
-	})
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, rec.Code)
-	var skill types.Skill
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &skill))
-	assert.Equal(t, "sk1", skill.ID)
-	assert.Equal(t, "allowed-skill", skill.Name)
 }
 
 func TestSkillHandlerDownloadPackagesMaterializedSkill(t *testing.T) {
@@ -471,12 +353,77 @@ func TestSkillHandlerDownloadPackagesMaterializedSkill(t *testing.T) {
 	assert.Contains(t, names, "scripts/run.sh")
 }
 
+func TestSkillHandlerPreviewReturnsSkillMD(t *testing.T) {
+	want := []byte("---\nname: postgres-helper\ndescription: Preview me\n---\n\n# Instructions\n")
+	skill := &v1.Skill{
+		ObjectMeta: metav1.ObjectMeta{Name: "sk1", Namespace: system.DefaultNamespace},
+		Spec: v1.SkillSpec{
+			SkillManifest: types.SkillManifest{Name: "postgres-helper"},
+			RepoID:        "repo-1",
+			CommitSHA:     "abc123",
+			RelativePath:  "skills/postgres-helper",
+		},
+		Status: v1.SkillStatus{Valid: true},
+	}
+	storage := newFakeStorage(t, skill)
+
+	tempDir := t.TempDir()
+	require.NoError(t, os.WriteFile(tempDir+"/SKILL.md", want, 0o644))
+
+	handler := NewSkillHandler(newSkillAccessRuleHelper(t,
+		newSkillRule("rule1", []types.Subject{{Type: types.SubjectTypeUser, ID: "user1"}}, []types.SkillResource{{Type: types.SkillResourceTypeSkillRepository, ID: "repo-1"}}),
+	))
+	handler.materializeSkillSource = func(_ context.Context, got *v1.Skill) (func(), string, error) {
+		assert.Equal(t, "abc123", got.Spec.CommitSHA)
+		return func() {}, tempDir, nil
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/skills/sk1/preview", nil)
+	req.SetPathValue("id", "sk1")
+	rec := httptest.NewRecorder()
+
+	err := handler.Preview(api.Context{
+		ResponseWriter: rec,
+		Request:        req,
+		Storage:        storage,
+		User:           testUser("user1"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "text/markdown; charset=utf-8", rec.Header().Get("Content-Type"))
+	assert.Equal(t, string(want), rec.Body.String())
+}
+
 func newFakeStorage(t *testing.T, objects ...kclient.Object) kclient.WithWatch {
 	t.Helper()
 
 	builder := fake.NewClientBuilder().
 		WithScheme(storagescheme.Scheme).
 		WithObjects(objects...).
+		WithIndex(&v1.MCPServer{}, "spec.userID", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServer).Spec.UserID}
+		}).
+		WithIndex(&v1.MCPServer{}, "spec.mcpServerCatalogEntryName", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServer).Spec.MCPServerCatalogEntryName}
+		}).
+		WithIndex(&v1.MCPServer{}, "spec.template", func(obj kclient.Object) []string {
+			return []string{strconv.FormatBool(obj.(*v1.MCPServer).Spec.Template)}
+		}).
+		WithIndex(&v1.MCPServer{}, "spec.compositeName", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServer).Spec.CompositeName}
+		}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.userID", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.UserID}
+		}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.mcpServerName", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.MCPServerName}
+		}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.template", func(obj kclient.Object) []string {
+			return []string{strconv.FormatBool(obj.(*v1.MCPServerInstance).Spec.Template)}
+		}).
+		WithIndex(&v1.MCPServerInstance{}, "spec.compositeName", func(obj kclient.Object) []string {
+			return []string{obj.(*v1.MCPServerInstance).Spec.CompositeName}
+		}).
 		WithIndex(&v1.Skill{}, "spec.repoID", func(obj kclient.Object) []string {
 			skill := obj.(*v1.Skill)
 			if skill.Spec.RepoID == "" {

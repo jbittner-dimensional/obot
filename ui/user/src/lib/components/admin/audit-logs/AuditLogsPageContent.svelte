@@ -15,10 +15,10 @@
 		type AuditLogURLFilters,
 		AdminService,
 		type AuditLog,
-		ChatService
+		Group,
+		UserService
 	} from '$lib/services';
-	import { Group } from '$lib/services';
-	import { type PaginatedResponse } from '$lib/services/admin/operations';
+	import type { PaginatedResponse } from '$lib/services/http';
 	import { responsive } from '$lib/stores';
 	import profile from '$lib/stores/profile.svelte';
 	import { goto, replaceState } from '$lib/url';
@@ -26,10 +26,14 @@
 	import FiltersDrawer from '../filters-drawer/FiltersDrawer.svelte';
 	import AuditLogCalendar from './AuditLogCalendar.svelte';
 	import AuditLogsTable from './AuditLogs.svelte';
-	import { aggregateAuditLogsByBucket, type AuditLogTimelineBucketRow } from './timelineUtils';
+	import {
+		aggregateAuditLogsByBucket,
+		toAuditLogTimelineChartRow,
+		type AuditLogTimelineChartRow
+	} from './timelineUtils';
+	import { X, ChevronLeft, ChevronRight, Funnel, Captions, Plus, Settings } from '@lucide/svelte';
 	import { set, endOfDay, isBefore, subDays } from 'date-fns';
 	import { debounce } from 'es-toolkit';
-	import { X, ChevronLeft, ChevronRight, Funnel, Captions, Plus, Settings } from 'lucide-svelte';
 	import type { Snippet } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { SvelteMap } from 'svelte/reactivity';
@@ -69,7 +73,7 @@
 
 	/** When there are more than this many results, defer timeline aggregation and table data to keep UI responsive. */
 	const DEFER_THRESHOLD = 500;
-	let displayTimelineData = $state<AuditLog[] | AuditLogTimelineBucketRow[]>([]);
+	let displayTimelineData = $state<AuditLogTimelineChartRow[]>([]);
 	let displayTableData = $state<AuditLog[]>([]);
 
 	$effect(() => {
@@ -80,7 +84,7 @@
 
 		if (items.length <= threshold) {
 			displayTableData = items;
-			displayTimelineData = items;
+			displayTimelineData = items.map(toAuditLogTimelineChartRow);
 			return;
 		}
 
@@ -108,9 +112,6 @@
 	const isTimelineAggregated = $derived(
 		displayTimelineData.length > 0 && 'count' in (displayTimelineData[0] as Record<string, unknown>)
 	);
-
-	/** Timeline accepts raw logs or bucketed rows; use a shape that includes optional value keys for StackedTimeline. */
-	type TimelineChartRow = { createdAt: string; callType: string; count?: number; _secondary?: 0 };
 
 	const isReachedMax = $derived(pageIndex >= numberOfPages - 1);
 	const isReachedMin = $derived(pageIndex <= 0);
@@ -254,6 +255,12 @@
 		);
 	});
 
+	const hasFilterPills = $derived(Object.keys(pillsSearchParamFilters).length > 0);
+
+	const showAuditExportActions = $derived(
+		profile.current.groups.includes(Group.ADMIN) || profile.current.groups.includes(Group.OWNER)
+	);
+
 	// Filters to be used in the audit logs slideover
 	// Exclude filters that are set via props and not undefined
 	const auditLogsSlideoverFilters = $derived.by(() => {
@@ -310,7 +317,7 @@
 	});
 
 	afterNavigate(() => {
-		AdminService.listUsersIncludeDeleted().then((userData) => {
+		UserService.listUsersIncludeDeleted().then((userData) => {
 			for (const user of userData) {
 				users.set(user.id, user);
 			}
@@ -367,7 +374,7 @@
 	}
 
 	async function fetchAuditLogs(filters: typeof searchParamFilters) {
-		return (auditLogsResponse = await AdminService.listAuditLogs(filters));
+		return (auditLogsResponse = await UserService.listAuditLogs(filters));
 	}
 
 	function getFilterDisplayLabel(key: string) {
@@ -536,7 +543,7 @@
 		out:fade|global={{ duration: 300, delay: 500 }}
 	>
 		<div
-			class="bg-surface3/50 border-surface3 text-primary dark:text-primary flex flex-col items-center gap-4 rounded-2xl border px-16 py-8 shadow-md backdrop-blur-[1px]"
+			class="bg-base-400/50 border-base-400 text-primary dark:text-primary flex flex-col items-center gap-4 rounded-2xl border px-16 py-8 shadow-md backdrop-blur-[1px]"
 		>
 			<Loading class="size-32 stroke-1" />
 			<div class="text-2xl font-semibold">Loading logs...</div>
@@ -544,16 +551,16 @@
 	</div>
 {/if}
 
-<div class="flex flex-col justify-end gap-2">
-	<div class="flex flex-col gap-4 md:flex-row">
+<div class="flex flex-col justify-end gap-2 @container">
+	<div class="flex flex-col gap-4 @min-[768px]:flex-row">
 		<Search
-			class="dark:bg-surface1 dark:border-surface3 bg-background border border-transparent shadow-sm"
+			class="dark:bg-base-200 dark:border-base-400 bg-base-100 border border-transparent shadow-sm"
 			onChange={handleQueryChange}
 			placeholder="Search..."
 			value={query}
 		/>
 
-		<div class="flex flex-col gap-2 self-start md:self-end">
+		<div class="flex flex-col gap-2 self-start @min-[768px]:self-end">
 			<div class="flex gap-4">
 				<AuditLogCalendar
 					start={timeRangeFilters.startTime}
@@ -562,7 +569,7 @@
 				/>
 
 				<button
-					class="hover:bg-surface1 dark:bg-surface1 dark:hover:bg-surface3 dark:border-surface3 button bg-background flex w-fit items-center justify-center gap-1 rounded-lg border border-transparent shadow-sm"
+					class="btn btn-neutral h-12.5"
 					onclick={() => {
 						showFilters = true;
 						selectedAuditLog = undefined;
@@ -575,50 +582,62 @@
 			</div>
 		</div>
 	</div>
-	{#if profile.current.groups.includes(Group.ADMIN) || profile.current.groups.includes(Group.OWNER)}
-		<div class="mt-4 flex justify-end gap-2">
-			<DotDotDot class="button-primary w-fit text-sm" placement="bottom">
-				{#snippet icon()}
-					<span class="flex items-center justify-center gap-1">
-						<Plus class="size-4" /> Create Export
-					</span>
-				{/snippet}
-				<button class="menu-button" onclick={() => handleExportRequest('export')}>
-					Create One-time Export
-				</button>
-				<button class="menu-button" onclick={() => handleExportRequest('scheduled')}>
-					Create Export Schedule
-				</button>
-			</DotDotDot>
+	{#if hasFilterPills || showAuditExportActions}
+		<div
+			class="{showAuditExportActions
+				? 'mt-4'
+				: ''} flex flex-col flex-nowrap gap-4 @min-[768px]:flex-row"
+		>
+			<div class="min-w-0 grow hidden @min-[768px]:block">
+				{@render filters()}
+			</div>
+			{#if showAuditExportActions}
+				<div class="@min-[768px]:ml-auto flex shrink-0 gap-4">
+					<DotDotDot class="btn btn-block btn-primary w-fit text-sm" placement="bottom">
+						{#snippet icon()}
+							<span class="flex items-center justify-center gap-1">
+								<Plus class="size-4" /> Create Export
+							</span>
+						{/snippet}
+						<button class="menu-button" onclick={() => handleExportRequest('export')}>
+							Create One-time Export
+						</button>
+						<button class="menu-button" onclick={() => handleExportRequest('scheduled')}>
+							Create Export Schedule
+						</button>
+					</DotDotDot>
 
-			<button
-				class="hover:bg-surface1 dark:bg-surface1 dark:hover:bg-surface3 dark:border-surface3 button bg-background flex w-fit items-center justify-center gap-1 rounded-lg border border-transparent shadow-sm"
-				onclick={() => {
-					goto('/admin/audit-logs/exports');
-				}}
-			>
-				<Settings class="size-4" />
-				Manage Exports
-			</button>
+					<button
+						class="btn btn-neutral rounded-4xl"
+						onclick={() => {
+							goto('/admin/audit-logs/exports');
+						}}
+					>
+						<Settings class="size-4" />
+						Manage Exports
+					</button>
+				</div>
+			{/if}
+			<div class="min-w-0 grow block @min-[768px]:hidden">
+				{@render filters()}
+			</div>
 		</div>
 	{/if}
 </div>
 
-{@render filters()}
-
 {#if auditLogsTotalItems > 0}
 	<!-- Timeline Graph (Placeholder) -->
 	<div
-		class="dark:bg-surface2 dark:border-surface3 bg-background text-on-background rounded-lg border border-transparent shadow-sm"
+		class="dark:bg-base-300 dark:border-base-400 bg-base-100 text-muted-content rounded-lg border border-transparent shadow-sm"
 	>
-		<h3 class="mb-2 px-4 pt-4 text-lg font-medium">Timeline</h3>
+		<h3 class="mb-6 px-4 pt-4 text-xs uppercase font-medium">Timeline</h3>
 		<div class="px-4">
 			{#if displayTimelineData.length > 0}
-				<div class="text-on-surface1 flex h-40 items-center justify-center rounded-md">
+				<div class="text-muted-content flex h-40 items-center justify-center rounded-md">
 					<StackedTimeline
 						start={timeRangeFilters.startTime}
 						end={timeRangeFilters.endTime}
-						data={displayTimelineData as TimelineChartRow[]}
+						data={displayTimelineData}
 						categoryKey="callType"
 						dateKey="createdAt"
 						primaryValueKey={isTimelineAggregated ? 'count' : undefined}
@@ -627,14 +646,14 @@
 				</div>
 			{:else}
 				<div
-					class="text-on-surface1 flex h-40 items-center justify-center gap-2 rounded-md text-sm"
+					class="text-muted-content flex h-40 items-center justify-center gap-2 rounded-md text-sm"
 				>
 					<Loading class="size-5 animate-spin" />
 					<span>Preparing timeline…</span>
 				</div>
 			{/if}
 		</div>
-		<hr class="dark:border-surface3 my-4 border" />
+		<hr class="dark:border-base-400 my-4 border" />
 		<div class="flex items-center justify-between gap-2 px-4 pb-4 text-xs text-gray-600">
 			<div class="flex gap-4">
 				<div>{Intl.NumberFormat().format(remoteAuditLogs.length)} results</div>
@@ -652,7 +671,7 @@
 
 			<div class="flex gap-4">
 				<button
-					class="hover:text-on-surface1/80 active:text-on-surface1/100 flex items-center text-xs transition-colors duration-100 disabled:pointer-events-none disabled:opacity-50"
+					class="hover:text-muted-content active:text-base-content/80 flex items-center text-xs transition-colors duration-100 disabled:pointer-events-none disabled:opacity-50"
 					disabled={isReachedMin}
 					onclick={prevPage}
 				>
@@ -661,7 +680,7 @@
 				</button>
 
 				<button
-					class="hover:text-on-surface1/80 active:text-on-surface1/100 flex items-center text-xs transition-colors duration-100 disabled:pointer-events-none disabled:opacity-50"
+					class="hover:text-muted-content active:text-base-content/80 flex items-center text-xs transition-colors duration-100 disabled:pointer-events-none disabled:opacity-50"
 					disabled={isReachedMax}
 					onclick={nextPage}
 				>
@@ -679,7 +698,7 @@
 				rightSidebar?.showPopover();
 				// Fetch full audit log details with request/response bodies
 				try {
-					const fullDetails = await AdminService.getAuditLog(d.id);
+					const fullDetails = await UserService.getAuditLog(d.id);
 					selectedAuditLog = { ...fullDetails, user: d.user };
 				} catch (error) {
 					console.error('Failed to fetch audit log details:', error);
@@ -692,16 +711,16 @@
 			{emptyContent}
 		></AuditLogsTable>
 	{:else if remoteAuditLogs.length > 0}
-		<div class="text-on-surface1 flex items-center justify-center gap-2 py-12 text-sm font-light">
+		<div class="text-muted-content flex items-center justify-center gap-2 py-12 text-sm font-light">
 			<Loading class="size-5 animate-spin" />
 			<span>Preparing results…</span>
 		</div>
 	{/if}
 {:else if !showLoadingSpinner}
 	<div class="mt-12 flex w-md max-w-full flex-col items-center gap-4 self-center text-center">
-		<Captions class="text-on-surface1 size-24 opacity-50" />
-		<h4 class="text-on-surface1 text-lg font-semibold">No audit logs</h4>
-		<p class="text-on-surface1 text-sm font-light">
+		<Captions class="text-muted-content size-24 opacity-50" />
+		<h4 class="text-muted-content text-lg font-semibold">No audit logs</h4>
+		<p class="text-muted-content text-sm font-light">
 			Currently, there are no audit logs for selected range or filters. Try modifying your search
 			criteria or try again later.
 		</p>
@@ -742,14 +761,14 @@
 					end_time: timeRangeFilters.endTime?.toISOString()
 				};
 				if (filterId !== 'mcp_id') {
-					return await AdminService.listAuditLogFilterOptions(filterId, {
+					return await UserService.listAuditLogFilterOptions(filterId, {
 						...opts,
 						...timeFilters
 					});
 				}
 
 				if (mcpId) {
-					const response = await AdminService.listAuditLogFilterOptions(filterId, {
+					const response = await UserService.listAuditLogFilterOptions(filterId, {
 						...opts,
 						...timeFilters
 					});
@@ -758,7 +777,7 @@
 				}
 
 				if (!id || !mcpServerCatalogEntryName) {
-					return await AdminService.listAuditLogFilterOptions(filterId, {
+					return await UserService.listAuditLogFilterOptions(filterId, {
 						...opts,
 						...timeFilters
 					});
@@ -767,7 +786,7 @@
 				const items =
 					entity === 'catalog'
 						? await AdminService.listMCPServersForEntry(id, mcpServerCatalogEntryName)
-						: await ChatService.listWorkspaceMCPServersForEntry(id, mcpServerCatalogEntryName);
+						: await UserService.listWorkspaceMCPServersForEntry(id, mcpServerCatalogEntryName);
 
 				const options = items?.map?.((item) => item.id) ?? [];
 
@@ -833,9 +852,9 @@
 <!-- Filter Confirmation Dialog -->
 {#if showFilterConfirmDialog}
 	<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-		<div class="dark:bg-surface2 bg-background w-full max-w-2xl rounded-lg p-6 shadow-xl">
+		<div class="dark:bg-base-300 bg-base-100 w-full max-w-2xl rounded-lg p-6 shadow-xl">
 			<h3 class="mb-4 text-lg font-semibold">Apply Current Filters to Export?</h3>
-			<p class="text-on-surface1 mb-4 text-sm">
+			<p class="text-muted-content mb-4 text-sm">
 				You have active filters applied to the audit logs. Would you like to include these filters
 				in the export?
 			</p>
@@ -847,13 +866,13 @@
 					string
 				][]}
 				<div class="mb-4 rounded-md bg-gray-50 p-3 dark:bg-gray-800">
-					<h4 class="mb-2 text-xs font-medium text-gray-700 dark:text-gray-300">Active Filters:</h4>
-					<div class="text-on-surface1 space-y-1 text-xs">
+					<h4 class="mb-2 text-xs font-medium text-muted-content">Active Filters:</h4>
+					<div class="text-muted-content space-y-1 text-xs">
 						{#if query}
-							<div class="break-words"><strong>Search:</strong> {query}</div>
+							<div class="wrap-break-word"><strong>Search:</strong> {query}</div>
 						{/if}
 						{#each entries as [key, value] (key)}
-							<div class="break-words">
+							<div class="wrap-break-word">
 								<strong>{getFilterDisplayLabel(key)}:</strong>
 								{getFilterDisplayValue(key, value)}
 							</div>
@@ -863,8 +882,10 @@
 			{/if}
 
 			<div class="flex justify-end gap-3">
-				<button class="button" onclick={() => handleFilterConfirmation(false)}> No </button>
-				<button class="button-primary" onclick={() => handleFilterConfirmation(true)}>
+				<button class="btn btn-secondary" onclick={() => handleFilterConfirmation(false)}>
+					No
+				</button>
+				<button class="btn btn-primary" onclick={() => handleFilterConfirmation(true)}>
 					Yes, Include Filters
 				</button>
 			</div>

@@ -4,7 +4,7 @@ export const userRoleOptions = [
 	{
 		id: Role.BASIC,
 		label: 'Basic User',
-		description: 'Connect to MCP servers made available through registries and use Chat.'
+		description: 'Connect to MCP servers made available through access policies and use Chat.'
 	},
 	{
 		id: Role.POWERUSER,
@@ -16,7 +16,7 @@ export const userRoleOptions = [
 		id: Role.POWERUSER_PLUS,
 		label: 'Power User Plus',
 		description:
-			'In addition to power user features, users can share their custom MCP servers through their own registries.'
+			'In addition to power user features, users can share their custom MCP servers through their own access policies.'
 	},
 	{
 		id: Role.ADMIN,
@@ -43,3 +43,10 @@ export const groupRoleOptions = [
 		description: 'All group members can publish custom MCP servers for their own personal use.'
 	}
 ];
+
+export const OBOT_PLATFORM_REPO = 'https://github.com/obot-platform/';
+
+export const MCP_MULTI_TENANT_LAUNCH_TEXT =
+	'You are about to launch a new server for a multi-tenant catalog entry.';
+export const MCP_SINGLE_TENANT_LAUNCH_TEXT =
+	'You are about to launch a personal server for a single-tenant catalog entry. This will only be accessible to you.';

@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { tooltip } from '$lib/actions/tooltip.svelte';
 	import SensitiveInput from '$lib/components/SensitiveInput.svelte';
-	import { AdminService, type MCPCatalog } from '$lib/services';
-	import { Info, TriangleAlert, X } from 'lucide-svelte';
+	import { AdminService, type MCPCatalog, type MCPCatalogManifest } from '$lib/services';
+	import IconButton from '../primitives/IconButton.svelte';
+	import { Info, TriangleAlert, X } from '@lucide/svelte';
+	import { slide } from 'svelte/transition';
 
 	interface Props {
 		defaultCatalog?: MCPCatalog;
@@ -21,9 +23,13 @@
 		clearToken?: boolean;
 	}>();
 	let sourceDialog = $state<HTMLDialogElement>();
+	let tokenClearedForURLChange = $state(false);
+	let tokenExplicitlyCleared = $state(false);
 
 	export function open() {
 		sourceError = undefined;
+		tokenClearedForURLChange = false;
+		tokenExplicitlyCleared = false;
 		editingSource = {
 			index: -1,
 			value: '',
@@ -34,6 +40,8 @@
 
 	export function edit(url: string, index: number) {
 		sourceError = undefined;
+		tokenClearedForURLChange = false;
+		tokenExplicitlyCleared = false;
 		editingSource = {
 			index,
 			value: url,
@@ -45,7 +53,55 @@
 	function closeSourceDialog() {
 		editingSource = undefined;
 		sourceError = undefined;
+		tokenClearedForURLChange = false;
+		tokenExplicitlyCleared = false;
 		sourceDialog?.close();
+	}
+
+	function hasSourceURLCredential(url: string | undefined, catalog = defaultCatalog): boolean {
+		if (!url) {
+			return false;
+		}
+		const credential = catalog?.sourceURLCredentials?.[url];
+		return credential !== undefined && credential !== '';
+	}
+
+	const editingSourceURL = $derived(
+		editingSource && editingSource.index >= 0
+			? defaultCatalog?.sourceURLs?.[editingSource.index]
+			: undefined
+	);
+
+	const sourceURLChangedWithCredential = $derived(
+		Boolean(
+			editingSource &&
+			editingSource.index >= 0 &&
+			editingSourceURL &&
+			editingSource.value !== editingSourceURL &&
+			hasSourceURLCredential(editingSourceURL, defaultCatalog) &&
+			!editingSource.token
+		)
+	);
+
+	function handleSourceURLInput() {
+		if (!editingSource || editingSource.index < 0 || !editingSourceURL) {
+			return;
+		}
+
+		const urlChanged = editingSource.value !== editingSourceURL;
+		const hadCredential = hasSourceURLCredential(editingSourceURL, defaultCatalog);
+
+		if (urlChanged && hadCredential) {
+			editingSource.clearToken = true;
+			if (!tokenClearedForURLChange) {
+				editingSource.token = '';
+				tokenClearedForURLChange = true;
+			}
+		} else if (!urlChanged && tokenClearedForURLChange && !tokenExplicitlyCleared) {
+			editingSource.clearToken = false;
+			editingSource.token = '';
+			tokenClearedForURLChange = false;
+		}
 	}
 </script>
 
@@ -54,9 +110,9 @@
 		{#if editingSource}
 			<h3 class="dialog-title">
 				{editingSource.index === -1 ? 'Add Source URL' : 'Edit Source URL'}
-				<button onclick={closeSourceDialog} class="icon-button dialog-close-btn">
+				<IconButton onclick={closeSourceDialog} class="btn-sm dialog-close-btn">
 					<X class="size-5" />
-				</button>
+				</IconButton>
 			</h3>
 
 			<div class="my-4 flex flex-col gap-1">
@@ -69,12 +125,13 @@
 							disablePortal: true
 						}}
 					>
-						<Info class="text-surface3 size-3.5" />
+						<Info class="text-muted-content size-3.5" />
 					</span>
 				</label>
 				<input
 					id="catalog-source-name"
 					bind:value={editingSource.value}
+					oninput={handleSourceURLInput}
 					class="text-input-filled"
 				/>
 			</div>
@@ -90,30 +147,40 @@
 								disablePortal: true
 							}}
 						>
-							<Info class="text-surface3 size-3.5" />
+							<Info class="text-muted-content size-3.5" />
 						</span>
 					</label>
-					{#if editingSource.index >= 0 && defaultCatalog?.sourceURLCredentials?.[defaultCatalog?.sourceURLs?.[editingSource.index]] === '*' && !editingSource.clearToken}
+					{#if editingSource.index >= 0 && hasSourceURLCredential(defaultCatalog?.sourceURLs?.[editingSource.index]) && !editingSource.clearToken}
 						<button
-							class="text-xs text-red-500 hover:underline dark:text-red-400"
+							class="text-xs text-error hover:underline"
 							onclick={() => {
-								if (editingSource) editingSource.clearToken = true;
+								if (editingSource) {
+									editingSource.clearToken = true;
+									tokenExplicitlyCleared = true;
+								}
 							}}
 						>
 							Clear token
 						</button>
 					{/if}
 				</div>
-				{#if editingSource.clearToken}
-					<p class="text-surface3 text-xs">Token will be removed on save.</p>
+				{#if !editingSource.clearToken && editingSource.index >= 0 && hasSourceURLCredential(defaultCatalog?.sourceURLs?.[editingSource.index])}
+					<input
+						id="catalog-source-token"
+						type="text"
+						readonly
+						aria-readonly="true"
+						data-1p-ignore
+						value={defaultCatalog?.sourceURLCredentials?.[
+							defaultCatalog?.sourceURLs?.[editingSource.index]
+						] ?? ''}
+						class="text-sm text-muted-content w-full border-none bg-transparent p-0 outline-none focus:ring-0"
+					/>
 				{:else}
 					<SensitiveInput
 						name="catalog-source-token"
-						placeholder={editingSource.index >= 0 &&
-						defaultCatalog?.sourceURLCredentials?.[
-							defaultCatalog?.sourceURLs?.[editingSource.index]
-						] === '*'
-							? 'Token is set — enter a new value to replace it'
+						placeholder={editingSource.clearToken
+							? 'Enter a new value or leave empty to clear'
 							: ''}
 						bind:value={editingSource.token}
 					/>
@@ -121,19 +188,26 @@
 			</div>
 
 			{#if sourceError}
-				<div class="mb-4 flex flex-col gap-2 text-red-500 dark:text-red-400">
+				<div class="mb-4 flex flex-col gap-2 text-error">
 					<div class="flex items-center gap-2">
 						<TriangleAlert class="size-6 shrink-0 self-start" />
 						<p class="my-0.5 flex flex-col text-sm font-semibold">Error adding source URL:</p>
 					</div>
 					<span class="font-sm font-light break-all">{sourceError}</span>
 				</div>
+			{:else if sourceURLChangedWithCredential && !tokenExplicitlyCleared}
+				<p class="mb-4 text-xs notification-alert" in:slide={{ axis: 'y' }}>
+					The source URL has been changed. Please re-enter the personal access token tied to the
+					former URL, otherwise it will be cleared on save.
+				</p>
 			{/if}
 
 			<div class="flex w-full justify-end gap-2">
-				<button class="button" disabled={saving} onclick={closeSourceDialog}>Cancel</button>
+				<button class="btn btn-secondary" disabled={saving} onclick={closeSourceDialog}
+					>Cancel</button
+				>
 				<button
-					class="button-primary"
+					class="btn btn-primary"
 					disabled={saving}
 					onclick={async () => {
 						if (!editingSource || (!defaultCatalog && !defaultCatalogId)) {
@@ -154,45 +228,42 @@
 						sourceError = undefined;
 
 						try {
-							const updatingCatalog = { ...catalogToUse };
+							const updatingCatalog: MCPCatalogManifest = {
+								displayName: catalogToUse.displayName,
+								sourceURLs: catalogToUse.sourceURLs ?? [],
+								allowedUserIDs: catalogToUse.allowedUserIDs
+							};
+							const oldURL =
+								editingSource.index >= 0
+									? catalogToUse.sourceURLs?.[editingSource.index]
+									: undefined;
+							const newURL = editingSource.value;
 
 							if (editingSource.index === -1) {
-								updatingCatalog.sourceURLs = [
-									...(updatingCatalog.sourceURLs ?? []),
-									editingSource.value
-								];
+								updatingCatalog.sourceURLs = [...(updatingCatalog.sourceURLs ?? []), newURL];
 							} else {
-								const oldUrl = catalogToUse.sourceURLs[editingSource.index];
 								updatingCatalog.sourceURLs = [...(updatingCatalog.sourceURLs ?? [])];
-								updatingCatalog.sourceURLs[editingSource.index] = editingSource.value;
-
-								// If the URL changed and the old URL had a credential, remap the
-								// credentials key so the backend can transfer it to the new URL.
-								if (
-									oldUrl !== editingSource.value &&
-									updatingCatalog.sourceURLCredentials?.[oldUrl] === '*'
-								) {
-									updatingCatalog.sourceURLCredentials = {
-										...updatingCatalog.sourceURLCredentials,
-										[editingSource.value]: '*'
-									};
-									delete updatingCatalog.sourceURLCredentials[oldUrl];
-								}
+								updatingCatalog.sourceURLs[editingSource.index] = newURL;
 							}
 
-							// Send a credential update only when the user typed a new token or
-							// explicitly clicked "Clear token". Leaving the field empty leaves
-							// any existing credential unchanged.
-							if (editingSource.clearToken) {
-								updatingCatalog.sourceURLCredentials = {
-									...(updatingCatalog.sourceURLCredentials ?? {}),
-									[editingSource.value]: ''
-								};
+							const sourceURLCredentials: Record<string, string> = {};
+
+							if (
+								oldURL !== undefined &&
+								oldURL !== newURL &&
+								hasSourceURLCredential(oldURL, catalogToUse)
+							) {
+								sourceURLCredentials[oldURL] = '';
+							}
+
+							if (editingSource.clearToken && !editingSource.token) {
+								sourceURLCredentials[newURL] = '';
 							} else if (editingSource.token) {
-								updatingCatalog.sourceURLCredentials = {
-									...(updatingCatalog.sourceURLCredentials ?? {}),
-									[editingSource.value]: editingSource.token
-								};
+								sourceURLCredentials[newURL] = editingSource.token;
+							}
+
+							if (Object.keys(sourceURLCredentials).length > 0) {
+								updatingCatalog.sourceURLCredentials = sourceURLCredentials;
 							}
 
 							const response = await AdminService.updateMCPCatalog(

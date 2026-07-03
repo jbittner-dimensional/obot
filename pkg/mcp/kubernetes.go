@@ -9,19 +9,21 @@ import (
 	"io"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gptscript-ai/gptscript/pkg/hash"
 	"github.com/obot-platform/nah/pkg/apply"
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
+	"github.com/obot-platform/obot/pkg/imagepullsecrets"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/utils"
 	"github.com/obot-platform/obot/pkg/wait"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,13 +38,23 @@ import (
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-var olog = logger.Package()
+var (
+	olog = logger.Package()
+
+	remoteMemoryRequest       = resource.MustParse("100Mi")
+	defaultMCPMemoryRequest   = resource.MustParse("200Mi")
+	defaultAgentMemoryRequest = resource.MustParse("400Mi")
+	defaultCPURequest         = resource.MustParse("10m")
+	nanobotShimCPURequest     = resource.MustParse("5m")
+	nanobotShimMemoryRequest  = resource.MustParse("64Mi")
+)
 
 const maxDeploymentWatchRetries = 5
 
 type kubernetesBackend struct {
 	clientset                     *kubernetes.Clientset
 	client                        kclient.WithWatch
+	cachedClient                  kclient.WithWatch
 	baseImage                     string
 	remoteShimBaseImage           string
 	mcpNamespace                  string
@@ -53,7 +65,9 @@ type kubernetesBackend struct {
 	auditLogsFlushIntervalSeconds int
 	caCertSecretName              string
 	caCertSecretKey               string
+	authEnabled                   bool
 	obotClient                    kclient.Client
+	resourceMaximums              ResourceMaximums
 	deploymentCacheMu             sync.RWMutex
 	deploymentCache               map[string]*kubernetesDeploymentCacheEntry
 }
@@ -68,7 +82,7 @@ type kubernetesDeploymentCacheEntry struct {
 	podName string
 }
 
-func newKubernetesBackend(clientset *kubernetes.Clientset, client kclient.WithWatch, obotClient kclient.Client, opts Options) backend {
+func newKubernetesBackend(authEnabled bool, clientset *kubernetes.Clientset, client, cachedClient, obotClient kclient.WithWatch, opts Options, resourceMaximums ResourceMaximums) backend {
 	var serviceFQDN string
 	if opts.ServiceName != "" && opts.ServiceNamespace != "" {
 		serviceFQDN = fmt.Sprintf("%s.%s.svc.%s", opts.ServiceName, opts.ServiceNamespace, opts.MCPClusterDomain)
@@ -82,17 +96,20 @@ func newKubernetesBackend(clientset *kubernetes.Clientset, client kclient.WithWa
 	return &kubernetesBackend{
 		clientset:                     clientset,
 		client:                        client,
+		cachedClient:                  cachedClient,
 		baseImage:                     opts.MCPBaseImage,
 		remoteShimBaseImage:           opts.MCPRemoteShimBaseImage,
 		mcpNamespace:                  opts.MCPNamespace,
 		mcpClusterDomain:              opts.MCPClusterDomain,
 		serviceFQDN:                   serviceFQDN,
+		authEnabled:                   authEnabled,
 		imagePullSecrets:              opts.MCPImagePullSecrets,
 		auditLogsBatchSize:            opts.MCPAuditLogsPersistBatchSize,
 		auditLogsFlushIntervalSeconds: opts.MCPAuditLogPersistIntervalSeconds,
 		caCertSecretName:              opts.MCPCACertSecretName,
 		caCertSecretKey:               caCertSecretKey,
 		obotClient:                    obotClient,
+		resourceMaximums:              resourceMaximums,
 		deploymentCache:               map[string]*kubernetesDeploymentCacheEntry{},
 	}
 }
@@ -109,7 +126,7 @@ func (k *kubernetesBackend) deployServer(ctx context.Context, server ServerConfi
 
 func (k *kubernetesBackend) deployServerObjects(ctx context.Context, server ServerConfig, objs []kclient.Object) error {
 	// Check capacity before deploying (fail-open if capacity can't be determined)
-	if err := k.CheckCapacity(ctx); err != nil {
+	if err := k.CheckCapacity(ctx, server); err != nil {
 		return err
 	}
 
@@ -135,13 +152,13 @@ func (k *kubernetesBackend) ensureServerDeployment(ctx context.Context, server S
 		server.Components[i] = component
 	}
 
-	serverConfigHash := hash.Digest(map[string]any{"server": server, "webhooks": webhooks})
+	serverConfigHash := utils.Digest(map[string]any{"server": server, "webhooks": webhooks})
 	cachedDeployment := k.getDeploymentCache(server.MCPServerName)
 
 	shouldDeploy := cachedDeployment == nil || cachedDeployment.hash != serverConfigHash
 	if !shouldDeploy {
 		var deployment appsv1.Deployment
-		if err := k.client.Get(ctx, kclient.ObjectKey{Name: server.MCPServerName, Namespace: k.mcpNamespace}, &deployment); apierrors.IsNotFound(err) {
+		if err := k.cachedClient.Get(ctx, kclient.ObjectKey{Name: server.MCPServerName, Namespace: k.mcpNamespace}, &deployment); apierrors.IsNotFound(err) {
 			shouldDeploy = true
 		} else if err != nil {
 			return ServerConfig{}, fmt.Errorf("failed to get deployment %s: %w", server.MCPServerName, err)
@@ -176,8 +193,8 @@ func (k *kubernetesBackend) ensureServerDeployment(ctx context.Context, server S
 		podName: podName,
 	})
 
-	// For direct access to the real MCP server (when there's a shim), use a different port
-	if server.NanobotAgentName != "" {
+	// For direct access to the real server (when there's no shim), use the real container port.
+	if !server.NeedsShim() {
 		return ServerConfig{
 			URL:                  fmt.Sprintf("%s/%s", u, strings.TrimPrefix(server.ContainerPath, "/")),
 			MCPServerName:        server.MCPServerName,
@@ -220,7 +237,7 @@ func (k *kubernetesBackend) ensureServerDeployment(ctx context.Context, server S
 
 func (k *kubernetesBackend) getServerDetails(ctx context.Context, id string) (types.MCPServerDetails, error) {
 	var deployment appsv1.Deployment
-	if err := k.client.Get(ctx, kclient.ObjectKey{Name: id, Namespace: k.mcpNamespace}, &deployment); err != nil {
+	if err := k.cachedClient.Get(ctx, kclient.ObjectKey{Name: id, Namespace: k.mcpNamespace}, &deployment); err != nil {
 		if apierrors.IsNotFound(err) {
 			return types.MCPServerDetails{}, ErrServerNotRunning
 		}
@@ -233,7 +250,7 @@ func (k *kubernetesBackend) getServerDetails(ctx context.Context, id string) (ty
 		pods        corev1.PodList
 		podEvents   []corev1.Event
 	)
-	if err := k.client.List(ctx, &pods, kclient.InNamespace(k.mcpNamespace), kclient.MatchingLabels(deployment.Spec.Selector.MatchLabels)); err != nil {
+	if err := k.cachedClient.List(ctx, &pods, kclient.InNamespace(k.mcpNamespace), kclient.MatchingLabels(deployment.Spec.Selector.MatchLabels)); err != nil {
 		return types.MCPServerDetails{}, fmt.Errorf("failed to get pods: %w", err)
 	}
 
@@ -332,7 +349,7 @@ func (k *kubernetesBackend) streamServerLogs(ctx context.Context, id string) (io
 
 func (k *kubernetesBackend) transformConfig(ctx context.Context, serverConfig ServerConfig) (*ServerConfig, error) {
 	var pods corev1.PodList
-	if err := k.client.List(ctx, &pods, &kclient.ListOptions{
+	if err := k.cachedClient.List(ctx, &pods, &kclient.ListOptions{
 		Namespace: k.mcpNamespace,
 		LabelSelector: labels.SelectorFromSet(map[string]string{
 			"app": serverConfig.MCPServerName,
@@ -385,6 +402,13 @@ func (k *kubernetesBackend) shutdownServer(ctx context.Context, id string, hardS
 }
 
 func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig, webhooks []Webhook) ([]kclient.Object, error) {
+	if !k.authEnabled {
+		server.Issuer = ""
+		server.Audiences = nil
+		server.TokenExchangeClientID = ""
+		server.TokenExchangeClientSecret = ""
+	}
+
 	var (
 		command  []string
 		objs     = make([]kclient.Object, 0, 5)
@@ -405,6 +429,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 		nonDynamicFileData = make(map[string][]byte, len(server.Files))
 		headerData         = make(map[string][]byte, len(server.Headers))
 		metaEnv            = make([]string, 0, len(server.Env)+len(server.Files))
+		err                error
 	)
 
 	// Use remote shim image for remote runtimes
@@ -478,7 +503,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 	secretEnvData["NANOBOT_RUN_HEALTHZ_PATH"] = []byte("/healthz")
 
 	// JWT environment variables
-	if server.NanobotAgentName == "" {
+	if server.NeedsShim() {
 		secretEnvData["NANOBOT_RUN_OAUTH_SCOPES"] = []byte("profile")
 		secretEnvData["NANOBOT_RUN_TRUSTED_ISSUER"] = []byte(server.Issuer)
 		secretEnvData["NANOBOT_RUN_OAUTH_JWKSURL"] = []byte(k.transformObotHostname(server.JWKSEndpoint))
@@ -489,7 +514,10 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 		secretEnvData["NANOBOT_RUN_OAUTH_AUTHORIZE_URL"] = []byte(k.transformObotHostname(server.AuthorizeEndpoint))
 		secretEnvData["NANOBOT_DISABLE_HEALTH_CHECKER"] = []byte(strconv.FormatBool(server.Runtime == types.RuntimeRemote || server.Runtime == types.RuntimeComposite))
 		// API key authentication webhook URL
-		secretEnvData["NANOBOT_RUN_APIKEY_AUTH_WEBHOOK_URL"] = []byte(k.transformObotHostname(server.Issuer + "/api/api-keys/auth"))
+		if server.Issuer != "" {
+			// If the issuer is not set then authentication not on.
+			secretEnvData["NANOBOT_RUN_APIKEY_AUTH_WEBHOOK_URL"] = []byte(k.transformObotHostname(server.Issuer + "/api/api-keys/auth"))
+		}
 		secretEnvData["NANOBOT_RUN_MCPSERVER_ID"] = []byte(strings.TrimSuffix(server.MCPServerName, "-shim"))
 
 		// Nanobot-agent-backed MCP servers should not emit MCP audit logs.
@@ -498,6 +526,10 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 		secretEnvData["NANOBOT_RUN_AUDIT_LOG_BATCH_SIZE"] = []byte(strconv.Itoa(k.auditLogsBatchSize))
 		secretEnvData["NANOBOT_RUN_AUDIT_LOG_FLUSH_INTERVAL_SECONDS"] = []byte(strconv.Itoa(k.auditLogsFlushIntervalSeconds))
 		secretEnvData["NANOBOT_RUN_AUDIT_LOG_METADATA"] = []byte(server.AuditLogMetadata)
+
+		secretEnvData["NANOBOT_RUN_BLOCK_LINK_LOCAL"] = []byte("true")
+		// Explicitly not blocking loopback because the shim will communicate with the MCP server via loopback.
+		// Also, not blocking private IPs because the shim will use them to communicate with filters.
 
 		if server.Runtime == types.RuntimeRemote {
 			// non-remote runtimes will have their otel config added to the shim container below
@@ -509,20 +541,21 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 
 	// Resolved secretBinding values are merged into secretEnvData by the
 	// caller (sm.ServerToServerConfig), so any rotation naturally bumps
-	// this revision via hash.Digest(secretEnvData) — no separate term
+	// this revision via utils.Digest(secretEnvData) — no separate term
 	// needed.
-	annotations["obot-revision"] = hash.Digest(hash.Digest(secretEnvData) + hash.Digest(nonDynamicFileData) + hash.Digest(webhooks) + hash.Digest(headerData))
+	annotations["obot-revision"] = utils.Digest(utils.Digest(secretEnvData) + utils.Digest(nonDynamicFileData) + utils.Digest(webhooks) + utils.Digest(headerData))
 
 	// Fetch K8s settings
-	k8sSettings, err := k.getK8sSettings(ctx)
+	k8sSettings := k.getK8sSettings(ctx)
+
+	mcpResources := mcpContainerResourcesWithMaximums(server.Resources, server.Runtime, server.NanobotAgentName != "", k8sSettings, k.resourceMaximums)
+
+	effectiveImagePullSecrets, err := k.effectiveImagePullSecretNames(ctx)
 	if err != nil {
-		// Log error but continue with defaults
-		log.Warnf("Failed to get K8s settings, using defaults: %v", err)
-		k8sSettings = v1.K8sSettingsSpec{}
+		return nil, fmt.Errorf("failed to get effective image pull secrets: %w", err)
 	}
 
-	// Add K8s settings hash to annotations
-	annotations["obot.ai/k8s-settings-hash"] = ComputeK8sSettingsHash(k8sSettings)
+	annotations["obot.ai/k8s-settings-hash"] = ComputeK8sSettingsHash(k8sSettings, server.Resources, server.Runtime, server.NanobotAgentName != "", k.resourceMaximums, effectiveImagePullSecrets)
 
 	// Get PSA enforce level for security context decisions
 	psaLevel := GetPSAEnforceLevelFromSpec(k8sSettings)
@@ -564,7 +597,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 	containers := make([]corev1.Container, 0, 2)
 
 	if server.Runtime != types.RuntimeRemote {
-		if server.NanobotAgentName == "" {
+		if server.NeedsShim() {
 			// If this is anything other than a remote runtime, then we need to add a special shim container.
 			// The remote runtime will just be the shim and is deployed as the "real" container.
 			nanobotFileString, err := constructMCPServerNanobotYAML(
@@ -580,7 +613,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 				return nil, fmt.Errorf("failed to construct nanobot.yaml: %w", err)
 			}
 
-			annotations["nanobot-file-rev"] = hash.Digest(nanobotFileString)
+			annotations["nanobot-file-rev"] = utils.Digest(nanobotFileString)
 
 			objs = append(objs, &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -629,7 +662,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 					maps.Copy(vars, otelEnv)
 
 					// Add the hash of the OTEL env vars to the revision annotation so that changes to OTEL config trigger a redeploy.
-					annotations["obot-revision"] = hash.Digest(annotations["obot-revision"] + hash.Digest(otelEnv))
+					annotations["obot-revision"] = utils.Digest(annotations["obot-revision"] + utils.Digest(otelEnv))
 
 					return vars
 				}(),
@@ -645,6 +678,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 					Name:          portName,
 					ContainerPort: int32(shimPort),
 				}},
+				Resources:       nanobotShimContainerResources(),
 				SecurityContext: getContainerSecurityContext(psaLevel),
 				Args:            []string{"run", "--disable-ui", "--listen-address", fmt.Sprintf(":%d", shimPort), "--exclude-built-in-agents", "--config", "/config/nanobot.yaml"},
 				VolumeMounts: []corev1.VolumeMount{
@@ -718,17 +752,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 			Name:          portName,
 			ContainerPort: int32(port),
 		}},
-		// Apply resources from K8s settings with fallback to default
-		Resources: func() corev1.ResourceRequirements {
-			if k8sSettings.Resources != nil {
-				return *k8sSettings.Resources
-			}
-			return corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceMemory: resource.MustParse("400Mi"),
-				},
-			}
-		}(),
+		Resources:       mcpResources,
 		SecurityContext: getContainerSecurityContext(psaLevel),
 		Command:         command,
 		Args:            args,
@@ -833,7 +857,7 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 		var nanobotFileString []byte
 		if server.Runtime == types.RuntimeComposite {
 			nanobotFileString, err = constructMCPServerNanobotYAMLForComposite(server.Components)
-			annotations["nanobot-composite-file-rev"] = hash.Digest(nanobotFileString)
+			annotations["nanobot-composite-file-rev"] = utils.Digest(nanobotFileString)
 		} else {
 			nanobotFileString, err = constructMCPServerNanobotYAML(server.MCPServerDisplayName, server.URL, server.Command, server.Args, server.PassthroughHeaderNames, secretEnvData, headerData, webhooks)
 		}
@@ -868,18 +892,18 @@ func (k *kubernetesBackend) k8sObjects(ctx context.Context, server ServerConfig,
 		}
 	}
 
-	if len(k.imagePullSecrets) > 0 {
-		for _, secret := range k.imagePullSecrets {
-			dep.Spec.Template.Spec.ImagePullSecrets = append(dep.Spec.Template.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: secret})
-		}
+	for _, secret := range effectiveImagePullSecrets {
+		dep.Spec.Template.Spec.ImagePullSecrets = append(dep.Spec.Template.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: secret})
 	}
 
 	port80 := "http"
-	if server.NanobotAgentName != "" {
-		// For nanobot-agent-backed MCP servers, allow access via the "mcp" port.
+	if !server.NeedsShim() {
+		// For direct container-backed servers, allow access via the "mcp" port.
 		port80 = "mcp"
-		// We also need to replace since there is a PVC involved.
-		dep.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
+		if server.NanobotAgentName != "" {
+			// We also need to replace since there is a PVC involved.
+			dep.Spec.Strategy.Type = appsv1.RecreateDeploymentStrategyType
+		}
 	}
 	servicePorts := []corev1.ServicePort{
 		{
@@ -969,14 +993,15 @@ func getNewestPod(pods []corev1.Pod) (*corev1.Pod, error) {
 
 // analyzePodStatus examines a pod's status to determine if we should retry waiting for it
 // or if we should fail immediately. Returns (shouldRetry, error).
-func analyzePodStatus(pod *corev1.Pod) (bool, error) {
+func analyzePodStatus(pod *corev1.Pod, isAgent bool) (bool, error) {
 	// Check pod phase first
 	switch pod.Status.Phase {
 	case corev1.PodFailed:
 		return false, fmt.Errorf("%w: pod is in Failed phase: %s", ErrHealthCheckTimeout, pod.Status.Message)
 	case corev1.PodSucceeded:
 		// This shouldn't happen for a long-running deployment, but if it does, it's an error
-		return false, fmt.Errorf("%w: pod succeeded and exited", ErrHealthCheckTimeout)
+		// Except for agents. We use "recreate" update strategy for agents, so it's possible that the old pod exited while the new one is initializing.
+		return isAgent, fmt.Errorf("%w: pod succeeded and exited", ErrHealthCheckTimeout)
 	case corev1.PodUnknown:
 		return false, fmt.Errorf("%w: pod is in Unknown phase", ErrHealthCheckTimeout)
 	}
@@ -1044,7 +1069,7 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 		lastErr error
 	)
 	for attempt := range maxDeploymentWatchRetries {
-		_, err := wait.For(ctx, k.client, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: k.mcpNamespace}},
+		_, err := wait.For(ctx, k.cachedClient, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: k.mcpNamespace}},
 			func(dep *appsv1.Deployment) (bool, error) {
 				if dep.Generation == dep.Status.ObservedGeneration && dep.Status.UpdatedReplicas == 1 && dep.Status.ReadyReplicas == 1 && dep.Status.AvailableReplicas == 1 {
 					return true, nil
@@ -1052,7 +1077,7 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 
 				// Deployment not ready yet — check pod status for early failure detection.
 				var pods corev1.PodList
-				if listErr := k.client.List(ctx, &pods, &kclient.ListOptions{
+				if listErr := k.cachedClient.List(ctx, &pods, &kclient.ListOptions{
 					Namespace: k.mcpNamespace,
 					LabelSelector: labels.SelectorFromSet(map[string]string{
 						"app": id,
@@ -1071,7 +1096,7 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 					return false, nil // Keep waiting
 				}
 
-				shouldRetry, podErr := analyzePodStatus(newestPod)
+				shouldRetry, podErr := analyzePodStatus(newestPod, server.NanobotAgentName != "")
 				if !shouldRetry {
 					// Permanent failure - return the error with the appropriate type already wrapped
 					olog.Debugf("pod in non-retryable state: id=%s error=%v attempt=%d", id, podErr, attempt+1)
@@ -1111,7 +1136,7 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 		pods    corev1.PodList
 		podName string
 	)
-	if err = k.client.List(ctx, &pods, &kclient.ListOptions{
+	if err = k.cachedClient.List(ctx, &pods, &kclient.ListOptions{
 		Namespace: k.mcpNamespace,
 		LabelSelector: labels.SelectorFromSet(map[string]string{
 			"app": id,
@@ -1143,10 +1168,9 @@ func (k *kubernetesBackend) updatedMCPPodName(ctx context.Context, url, id strin
 		}
 	}
 
-	// For non-agents, check that the shim is healthy and ready.
-	if server.NanobotAgentName == "" {
-		// We are checking the shim, so set the runtime accordingly.
-		server.Runtime = types.RuntimeRemote
+	if server.NeedsShim() {
+		// We are checking the shim, set the healthz path accordingly.
+		server.HealthzPath = "/healthz"
 		if err = ensureServerReady(ctx, url, server); err != nil {
 			return "", fmt.Errorf("failed to ensure MCP server is ready: %w", err)
 		}
@@ -1176,21 +1200,128 @@ func (k *kubernetesBackend) deleteDeploymentCache(mcpServerName string) {
 	delete(k.deploymentCache, mcpServerName)
 }
 
+func mcpContainerResources(serverSpecificResources *corev1.ResourceRequirements, runtime types.Runtime, nanobotAgent bool, k8sSettings v1.K8sSettingsSpec) corev1.ResourceRequirements {
+	return mcpContainerResourcesWithMaximums(serverSpecificResources, runtime, nanobotAgent, k8sSettings, ResourceMaximums{})
+}
+
+func mcpContainerResourcesWithMaximums(serverSpecificResources *corev1.ResourceRequirements, runtime types.Runtime, nanobotAgent bool, k8sSettings v1.K8sSettingsSpec, maximums ResourceMaximums) corev1.ResourceRequirements {
+	defaults, implicitMemoryRequest := mcpContainerDefaultResources(runtime, nanobotAgent, k8sSettings)
+	defaults = withImplicitResourceMaximums(defaults, implicitMemoryRequest, maximums)
+	return withServerResourceOverrides(defaults, serverSpecificResources)
+}
+
+// mcpContainerDefaultResources returns the default resource block and whether
+// its memory request came from a built-in fallback. Only built-in fallbacks are
+// capped by ResourceMaximums; explicit K8s settings remain explicit and are
+// validated separately.
+func mcpContainerDefaultResources(runtime types.Runtime, nanobotAgent bool, k8sSettings v1.K8sSettingsSpec) (corev1.ResourceRequirements, bool) {
+	if runtime == types.RuntimeRemote || runtime == types.RuntimeComposite {
+		return memoryRequestResources(remoteMemoryRequest), true
+	}
+	if nanobotAgent {
+		if k8sSettings.NanobotAgentResources != nil {
+			return *k8sSettings.NanobotAgentResources, false
+		}
+		return memoryRequestResources(defaultAgentMemoryRequest), true
+	}
+	if k8sSettings.Resources != nil {
+		return *k8sSettings.Resources, false
+	}
+	return memoryRequestResources(defaultMCPMemoryRequest), true
+}
+
+// withImplicitResourceMaximums lowers only implicit default requests to the
+// configured maximums. It intentionally leaves explicit K8s settings and
+// server-specific overrides alone so over-limit explicit values fail validation
+// instead of being silently rewritten.
+func withImplicitResourceMaximums(resources corev1.ResourceRequirements, implicitMemoryRequest bool, maximums ResourceMaximums) corev1.ResourceRequirements {
+	result := *resources.DeepCopy()
+	if implicitMemoryRequest && maximums.MemoryRequest != nil {
+		if actual, ok := result.Requests[corev1.ResourceMemory]; ok && actual.Cmp(*maximums.MemoryRequest) > 0 {
+			result.Requests[corev1.ResourceMemory] = *maximums.MemoryRequest
+		}
+	}
+	return withDefaultCPURequest(result, maximums.CPURequest)
+}
+
+func EffectiveDefaultMCPResourceRequirements(k8sSettings v1.K8sSettingsSpec) corev1.ResourceRequirements {
+	return mcpContainerResources(nil, types.RuntimeNPX, false, k8sSettings)
+}
+
+func EffectiveDefaultMCPResourceRequirementsWithMaximums(k8sSettings v1.K8sSettingsSpec, maximums ResourceMaximums) corev1.ResourceRequirements {
+	return mcpContainerResourcesWithMaximums(nil, types.RuntimeNPX, false, k8sSettings, maximums)
+}
+
+func withServerResourceOverrides(defaults corev1.ResourceRequirements, overrides *corev1.ResourceRequirements) corev1.ResourceRequirements {
+	if overrides == nil || len(overrides.Requests) == 0 && len(overrides.Limits) == 0 {
+		return defaults
+	}
+
+	result := *defaults.DeepCopy()
+	if len(overrides.Requests) > 0 {
+		if result.Requests == nil {
+			result.Requests = corev1.ResourceList{}
+		}
+		maps.Copy(result.Requests, overrides.Requests)
+	}
+	if len(overrides.Limits) > 0 {
+		if result.Limits == nil {
+			result.Limits = corev1.ResourceList{}
+		}
+		maps.Copy(result.Limits, overrides.Limits)
+	}
+
+	return result
+}
+
+func memoryRequestResources(memory resource.Quantity) corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: memory,
+		},
+	}
+}
+
+func nanobotShimContainerResources() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    nanobotShimCPURequest,
+			corev1.ResourceMemory: nanobotShimMemoryRequest,
+		},
+	}
+}
+
+func withDefaultCPURequest(resources corev1.ResourceRequirements, maximum *resource.Quantity) corev1.ResourceRequirements {
+	result := *resources.DeepCopy()
+	if _, ok := result.Requests[corev1.ResourceCPU]; !ok {
+		if result.Requests == nil {
+			result.Requests = corev1.ResourceList{}
+		}
+		cpuRequest := defaultCPURequest
+		if maximum != nil && cpuRequest.Cmp(*maximum) > 0 {
+			cpuRequest = *maximum
+		}
+		result.Requests[corev1.ResourceCPU] = cpuRequest
+	}
+	return result
+}
+
 func (k *kubernetesBackend) restartServer(ctx context.Context, server ServerConfig) error {
 	id := server.MCPServerName
 	if id == "" {
 		return fmt.Errorf("MCPServerName is required to restart server")
 	}
 	// Fetch K8s settings once at the start
-	k8sSettings, err := k.getK8sSettings(ctx)
+	k8sSettings := k.getK8sSettings(ctx)
+
+	effectiveImagePullSecrets, err := k.effectiveImagePullSecretNames(ctx)
 	if err != nil {
-		// Log error but continue with defaults
-		log.Warnf("Failed to get K8s settings, using defaults: %v", err)
-		k8sSettings = v1.K8sSettingsSpec{}
+		return fmt.Errorf("failed to get effective image pull secrets: %w", err)
 	}
 
 	// Compute K8s settings hash
-	k8sSettingsHash := ComputeK8sSettingsHash(k8sSettings)
+	k8sSettingsHash := ComputeK8sSettingsHash(k8sSettings, server.Resources, server.Runtime, server.NanobotAgentName != "", k.resourceMaximums, effectiveImagePullSecrets)
+	desiredResources := mcpContainerResourcesWithMaximums(server.Resources, server.Runtime, server.NanobotAgentName != "", k8sSettings, k.resourceMaximums)
 
 	// Get PSA enforce level for security context decisions
 	psaLevel := GetPSAEnforceLevelFromSpec(k8sSettings)
@@ -1199,6 +1330,7 @@ func (k *kubernetesBackend) restartServer(ctx context.Context, server ServerConf
 	// 1. Strategic merge patch doesn't fully apply all changes (especially when combining resources and PSA settings)
 	// 2. Conflict errors (409) occur due to concurrent updates by controllers
 	const maxPatchRetries = 3
+	var lastMismatchReason string
 	for attempt := range maxPatchRetries {
 		// Always re-fetch the deployment to get the latest state
 		var deployment appsv1.Deployment
@@ -1209,8 +1341,11 @@ func (k *kubernetesBackend) restartServer(ctx context.Context, server ServerConf
 			return fmt.Errorf("failed to get deployment %s: %w", id, err)
 		}
 
-		// Check if deployment already matches the desired state
-		if k.deploymentSettingsMatch(&deployment, k8sSettings, psaLevel) {
+		var (
+			matches bool
+			reason  string
+		)
+		if matches, reason = k.deploymentSettingsMatch(&deployment, k8sSettings, psaLevel, desiredResources, effectiveImagePullSecrets); matches {
 			olog.Debugf("deployment %s matches desired K8s settings after %d patch attempt(s)", id, attempt)
 			// Settings match, now apply the hash to mark reconciliation complete
 			if err := k.patchDeploymentHash(ctx, &deployment, k8sSettingsHash); err != nil {
@@ -1223,8 +1358,11 @@ func (k *kubernetesBackend) restartServer(ctx context.Context, server ServerConf
 			return nil
 		}
 
+		lastMismatchReason = reason
+		olog.Debugf("deployment %s does not match desired K8s settings before patch attempt %d: %s", id, attempt+1, reason)
+
 		// Build and apply the patch (without hash - hash is applied only after verification)
-		if err := k.patchDeploymentWithK8sSettings(ctx, &deployment, k8sSettings, psaLevel); err != nil {
+		if err := k.patchDeploymentWithK8sSettings(ctx, &deployment, k8sSettings, psaLevel, desiredResources, effectiveImagePullSecrets); err != nil {
 			if apierrors.IsConflict(err) {
 				olog.Debugf("conflict patching deployment %s on attempt %d, retrying", id, attempt+1)
 				continue
@@ -1238,7 +1376,7 @@ func (k *kubernetesBackend) restartServer(ctx context.Context, server ServerConf
 		}
 
 		// Verify the patch was applied correctly (check settings, not hash)
-		if k.deploymentSettingsMatch(&deployment, k8sSettings, psaLevel) {
+		if matches, reason = k.deploymentSettingsMatch(&deployment, k8sSettings, psaLevel, desiredResources, effectiveImagePullSecrets); matches {
 			olog.Debugf("deployment %s patched successfully with K8s settings on attempt %d", id, attempt+1)
 			// Settings match, now apply the hash to mark reconciliation complete
 			if err := k.patchDeploymentHash(ctx, &deployment, k8sSettingsHash); err != nil {
@@ -1251,19 +1389,25 @@ func (k *kubernetesBackend) restartServer(ctx context.Context, server ServerConf
 			return nil
 		}
 
-		olog.Debugf("deployment %s K8s settings patch incomplete on attempt %d, retrying", id, attempt+1)
+		lastMismatchReason = reason
+		olog.Debugf("deployment %s K8s settings patch incomplete on attempt %d: %s", id, attempt+1, reason)
+
+		olog.Debugf("deployment %s retrying K8s settings patch after incomplete attempt %d", id, attempt+1)
 	}
 
 	// After max retries, settings still don't match. Don't update the hash so that
 	// NeedsK8sUpdate flag remains set and another reconciliation will be triggered.
 	olog.Warnf("deployment %s failed to fully reconcile K8s settings after %d attempts, hash not updated", id, maxPatchRetries)
+	if lastMismatchReason != "" {
+		return fmt.Errorf("failed to fully apply K8s settings to deployment %s after %d attempts: %s", id, maxPatchRetries, lastMismatchReason)
+	}
 	return fmt.Errorf("failed to fully apply K8s settings to deployment %s after %d attempts", id, maxPatchRetries)
 }
 
 // patchDeploymentWithK8sSettings applies the K8s settings patch to the deployment
 // Note: This does NOT update the hash annotation - that's done separately via patchDeploymentHash
 // after verification passes, ensuring the hash only reflects successfully applied settings.
-func (k *kubernetesBackend) patchDeploymentWithK8sSettings(ctx context.Context, deployment *appsv1.Deployment, k8sSettings v1.K8sSettingsSpec, psaLevel PSAEnforceLevel) error {
+func (k *kubernetesBackend) patchDeploymentWithK8sSettings(ctx context.Context, deployment *appsv1.Deployment, k8sSettings v1.K8sSettingsSpec, psaLevel PSAEnforceLevel, desiredResources corev1.ResourceRequirements, imagePullSecretNames []string) error {
 	// Build the patch with restart annotation (but not the hash - that comes after verification)
 	podAnnotations := map[string]string{
 		"kubectl.kubernetes.io/restartedAt": time.Now().Format(time.RFC3339),
@@ -1320,6 +1464,14 @@ func (k *kubernetesBackend) patchDeploymentWithK8sSettings(ctx context.Context, 
 		}
 	}
 
+	imagePullSecretNames = imagepullsecrets.CleanSecretNames(imagePullSecretNames)
+	imagePullSecretRefs := make([]map[string]any, 0, len(imagePullSecretNames)+1)
+	imagePullSecretRefs = append(imagePullSecretRefs, map[string]any{"$patch": "replace"})
+	for _, secretName := range imagePullSecretNames {
+		imagePullSecretRefs = append(imagePullSecretRefs, map[string]any{"name": secretName})
+	}
+	templateSpec["imagePullSecrets"] = imagePullSecretRefs
+
 	// Add runtimeClassName if present
 	if k8sSettings.RuntimeClassName != nil && *k8sSettings.RuntimeClassName != "" {
 		templateSpec["runtimeClassName"] = *k8sSettings.RuntimeClassName
@@ -1362,27 +1514,8 @@ func (k *kubernetesBackend) patchDeploymentWithK8sSettings(ctx context.Context, 
 		}
 	}
 
-	// Add resources to the mcp container
-	if k8sSettings.Resources != nil {
-		// Use $patch: replace to completely replace the resources field
-		resourcesMap := map[string]any{
-			"$patch": "replace",
-		}
-
-		// Set the actual resource fields that are present
-		if len(k8sSettings.Resources.Limits) > 0 {
-			resourcesMap["limits"] = k8sSettings.Resources.Limits
-		}
-		if len(k8sSettings.Resources.Requests) > 0 {
-			resourcesMap["requests"] = k8sSettings.Resources.Requests
-		}
-		mcpContainerPatch["resources"] = resourcesMap
-	} else {
-		// Use $patch: delete to remove any existing resources
-		mcpContainerPatch["resources"] = map[string]any{
-			"$patch": "delete",
-		}
-	}
+	// Use $patch: replace to completely replace the resources field.
+	mcpContainerPatch["resources"] = resourcesPatch(desiredResources)
 	containerPatches = append(containerPatches, mcpContainerPatch)
 
 	// Patch shim and webhook containers (any container that's not "mcp")
@@ -1419,47 +1552,72 @@ func (k *kubernetesBackend) patchDeploymentWithK8sSettings(ctx context.Context, 
 	return nil
 }
 
+func resourcesPatch(resources corev1.ResourceRequirements) map[string]any {
+	if len(resources.Limits) == 0 && len(resources.Requests) == 0 {
+		// If no resources, return a delete patch to remove any existing resources
+		return map[string]any{
+			"$patch": "delete",
+		}
+	}
+
+	// For non-empty resources, use replace to set the exact desired state
+	resourcesMap := map[string]any{
+		"$patch": "replace",
+	}
+	if len(resources.Limits) > 0 {
+		resourcesMap["limits"] = resources.Limits
+	}
+	if len(resources.Requests) > 0 {
+		resourcesMap["requests"] = resources.Requests
+	}
+	return resourcesMap
+}
+
 // deploymentSettingsMatch verifies that a deployment has the expected K8s settings applied
 // This checks the actual settings (PSA, resources, runtimeClassName, affinity, tolerations) but NOT the hash annotation.
 // The hash is applied separately after settings are verified to ensure it reflects actual state.
-func (k *kubernetesBackend) deploymentSettingsMatch(deployment *appsv1.Deployment, k8sSettings v1.K8sSettingsSpec, psaLevel PSAEnforceLevel) bool {
+func (k *kubernetesBackend) deploymentSettingsMatch(deployment *appsv1.Deployment, k8sSettings v1.K8sSettingsSpec, psaLevel PSAEnforceLevel, desiredResources corev1.ResourceRequirements, imagePullSecretNames []string) (bool, string) {
 	// Check PSA compliance (uses existing comprehensive check)
-	if DeploymentNeedsPSAUpdate(deployment, psaLevel) {
-		return false
+	if reason := deploymentPSAMismatchReason(deployment, psaLevel); reason != "" {
+		return false, reason
 	}
 
 	// Check resources on the mcp container
-	mcpFound := false
+	var mcpFound bool
 	for _, container := range deployment.Spec.Template.Spec.Containers {
 		if container.Name == "mcp" {
 			mcpFound = true
-			if !resourcesMatch(container.Resources, k8sSettings.Resources) {
-				return false
+			if !resourcesMatch(container.Resources, &desiredResources) {
+				return false, fmt.Sprintf("mcp container resources differ: actual=%s desired=%s", mustJSON(container.Resources), mustJSON(desiredResources))
 			}
 			break
 		}
 	}
 	// If resources are configured but no mcp container exists, settings can't match
-	if !mcpFound && k8sSettings.Resources != nil {
-		return false
+	if !mcpFound {
+		return false, "mcp container not found"
 	}
 
 	// Check runtimeClassName
 	if !runtimeClassNameMatches(deployment.Spec.Template.Spec.RuntimeClassName, k8sSettings.RuntimeClassName) {
-		return false
+		return false, fmt.Sprintf("runtimeClassName differs: actual=%q desired=%q", stringValue(deployment.Spec.Template.Spec.RuntimeClassName), stringValue(k8sSettings.RuntimeClassName))
 	}
 
 	// Check affinity
 	if !affinityMatches(deployment.Spec.Template.Spec.Affinity, k8sSettings.Affinity) {
-		return false
+		return false, fmt.Sprintf("affinity differs: actual=%s desired=%s", mustJSON(deployment.Spec.Template.Spec.Affinity), mustJSON(k8sSettings.Affinity))
 	}
 
 	// Check tolerations
 	if !tolerationsMatch(deployment.Spec.Template.Spec.Tolerations, k8sSettings.Tolerations) {
-		return false
+		return false, fmt.Sprintf("tolerations differ: actual=%s desired=%s", mustJSON(deployment.Spec.Template.Spec.Tolerations), mustJSON(k8sSettings.Tolerations))
 	}
 
-	return true
+	if !imagePullSecretsMatch(deployment.Spec.Template.Spec.ImagePullSecrets, imagePullSecretNames) {
+		return false, fmt.Sprintf("imagePullSecrets differ: actual=%s desired=%s", mustJSON(deployment.Spec.Template.Spec.ImagePullSecrets), mustJSON(imagepullsecrets.CleanSecretNames(imagePullSecretNames)))
+	}
+
+	return true, ""
 }
 
 // patchDeploymentHash applies only the K8s settings hash annotation to the deployment.
@@ -1498,19 +1656,10 @@ func (k *kubernetesBackend) patchDeploymentHash(ctx context.Context, deployment 
 }
 
 // resourcesMatch checks if the container's resources match the desired settings.
-// It performs a full bidirectional comparison: desired keys must exist in actual with
-// equal values, and actual must not contain extra keys beyond what desired specifies.
+// Desired keys must exist in actual with equal values. Extra actual keys are
+// allowed because some Kubernetes environments mutate resource requirements
+// after admission, for example GKE Autopilot adding ephemeral-storage.
 func resourcesMatch(actual corev1.ResourceRequirements, desired *corev1.ResourceRequirements) bool {
-	if desired == nil {
-		// If no desired resources, actual must also be empty.
-		// If actual still has resources, the delete patch didn't fully apply.
-		return len(actual.Limits) == 0 && len(actual.Requests) == 0
-	}
-
-	// Check limits: lengths must match and all desired values must be present and equal
-	if len(actual.Limits) != len(desired.Limits) {
-		return false
-	}
 	for resourceName, desiredQty := range desired.Limits {
 		actualQty, exists := actual.Limits[resourceName]
 		if !exists || !actualQty.Equal(desiredQty) {
@@ -1518,10 +1667,6 @@ func resourcesMatch(actual corev1.ResourceRequirements, desired *corev1.Resource
 		}
 	}
 
-	// Check requests: lengths must match and all desired values must be present and equal
-	if len(actual.Requests) != len(desired.Requests) {
-		return false
-	}
 	for resourceName, desiredQty := range desired.Requests {
 		actualQty, exists := actual.Requests[resourceName]
 		if !exists || !actualQty.Equal(desiredQty) {
@@ -1530,6 +1675,21 @@ func resourcesMatch(actual corev1.ResourceRequirements, desired *corev1.Resource
 	}
 
 	return true
+}
+
+func mustJSON(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprintf("<json error: %v>", err)
+	}
+	return string(data)
+}
+
+func stringValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }
 
 // runtimeClassNameMatches checks if the runtime class names match
@@ -1563,18 +1723,42 @@ func affinityMatches(actual *corev1.Affinity, desired *corev1.Affinity) bool {
 	return reflect.DeepEqual(actual, desired)
 }
 
-// tolerationsMatch checks if the deployment's tolerations match the desired settings
+// tolerationsMatch checks if the deployment's tolerations include the desired
+// settings. Extra actual tolerations are allowed because some Kubernetes
+// environments mutate scheduling constraints after admission.
 func tolerationsMatch(actual []corev1.Toleration, desired []corev1.Toleration) bool {
-	if len(desired) == 0 && len(actual) == 0 {
+	if len(desired) == 0 {
 		return true
 	}
-	if len(desired) == 0 {
-		return len(actual) == 0
+
+	used := make([]bool, len(actual))
+	for _, desiredToleration := range desired {
+		found := false
+		for i, actualToleration := range actual {
+			if used[i] {
+				continue
+			}
+			if reflect.DeepEqual(actualToleration, desiredToleration) {
+				used[i] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
 	}
-	if len(actual) != len(desired) {
-		return false
+
+	return true
+}
+
+func imagePullSecretsMatch(actual []corev1.LocalObjectReference, desired []string) bool {
+	actualNames := make([]string, 0, len(actual))
+	for _, ref := range actual {
+		actualNames = append(actualNames, ref.Name)
 	}
-	return reflect.DeepEqual(actual, desired)
+
+	return slices.Equal(imagepullsecrets.CleanSecretNames(actualNames), imagepullsecrets.CleanSecretNames(desired))
 }
 
 // PSAEnforceLevel represents the Pod Security Admission enforce level
@@ -1731,8 +1915,11 @@ func getPodSecurityContextPatch(psaLevel PSAEnforceLevel) map[string]any {
 	}
 }
 
-// ComputeK8sSettingsHash computes a hash of K8s settings for change detection
-func ComputeK8sSettingsHash(settings v1.K8sSettingsSpec) string {
+// ComputeK8sSettingsHash computes the hash used to decide whether an
+// MCP Deployment needs to be updated. The API/status field is still named
+// K8sSettingsHash, but managed image pull secret names are part of the same
+// v1 drift path.
+func ComputeK8sSettingsHash(settings v1.K8sSettingsSpec, serverSpecificResources *corev1.ResourceRequirements, serverRuntime types.Runtime, nanobotAgentServer bool, maximums ResourceMaximums, imagePullSecretNames []string) string {
 	var buf bytes.Buffer
 
 	// Hash affinity
@@ -1747,11 +1934,11 @@ func ComputeK8sSettingsHash(settings v1.K8sSettingsSpec) string {
 		buf.Write(tolerationsJSON)
 	}
 
-	// Hash resources
-	if settings.Resources != nil {
-		resourcesJSON, _ := json.Marshal(settings.Resources)
-		buf.Write(resourcesJSON)
-	}
+	// Resources are server specific. Hash the same effective resources that are
+	// applied to the Deployment, including ResourceMaximums capping implicit
+	// built-in defaults.
+	// Ignoring errors from JSON encoding since the inputs are well-defined structs that should always marshal successfully
+	_ = json.NewEncoder(&buf).Encode(mcpContainerResourcesWithMaximums(serverSpecificResources, serverRuntime, nanobotAgentServer, settings, maximums))
 
 	// Hash runtimeClassName
 	if settings.RuntimeClassName != nil && *settings.RuntimeClassName != "" {
@@ -1763,9 +1950,11 @@ func ComputeK8sSettingsHash(settings v1.K8sSettingsSpec) string {
 		buf.WriteString(*settings.StorageClassName)
 	}
 
-	// Hash nanobotWorkspaceSize
-	if settings.NanobotWorkspaceSize != "" {
-		buf.WriteString(settings.NanobotWorkspaceSize)
+	// Hash nanobot-only settings
+	if nanobotAgentServer {
+		if settings.NanobotWorkspaceSize != "" {
+			buf.WriteString(settings.NanobotWorkspaceSize)
+		}
 	}
 
 	// Hash Pod Security Admission settings
@@ -1774,35 +1963,73 @@ func ComputeK8sSettingsHash(settings v1.K8sSettingsSpec) string {
 		buf.Write(psaJSON)
 	}
 
+	imagePullSecretNames = imagepullsecrets.CleanSecretNames(imagePullSecretNames)
+	if len(imagePullSecretNames) > 0 {
+		imagePullSecretsJSON, _ := json.Marshal(imagePullSecretNames)
+		buf.WriteString("imagePullSecrets:")
+		buf.Write(imagePullSecretsJSON)
+	}
+
 	if buf.Len() == 0 {
 		return "none"
 	}
 
-	return hash.Digest(buf.String())
+	return utils.Digest(buf.String())
 }
 
-func (k *kubernetesBackend) getK8sSettings(ctx context.Context) (v1.K8sSettingsSpec, error) {
+// CurrentImagePullSecretNames returns the effective image pull secret names for
+// MCP Deployments. Static startup configuration takes precedence over managed
+// ImagePullSecret resources.
+func CurrentImagePullSecretNames(ctx context.Context, client kclient.Client, mcpRuntimeBackend string, staticPullSecrets []string) ([]string, error) {
+	if !IsKubernetesBackend(mcpRuntimeBackend) {
+		return nil, nil
+	}
+	return currentImagePullSecretNames(ctx, client, staticPullSecrets)
+}
+
+func currentImagePullSecretNames(ctx context.Context, client kclient.Client, staticPullSecrets []string) ([]string, error) {
+	staticNames := imagepullsecrets.EffectiveSecretNames(staticPullSecrets, nil)
+	if len(staticNames) > 0 {
+		return staticNames, nil
+	}
+
+	if client == nil {
+		return nil, nil
+	}
+
+	var managed v1.ImagePullSecretList
+	if err := client.List(ctx, &managed, &kclient.ListOptions{Namespace: system.DefaultNamespace}); err != nil {
+		return nil, fmt.Errorf("failed to list image pull secrets: %w", err)
+	}
+
+	return imagepullsecrets.EffectiveSecretNames(nil, managed.Items), nil
+}
+
+func (k *kubernetesBackend) effectiveImagePullSecretNames(ctx context.Context) ([]string, error) {
+	return currentImagePullSecretNames(ctx, k.obotClient, k.imagePullSecrets)
+}
+
+func (k *kubernetesBackend) getK8sSettings(ctx context.Context) v1.K8sSettingsSpec {
 	var settings v1.K8sSettings
-	err := k.obotClient.Get(ctx, kclient.ObjectKey{
+	if err := k.obotClient.Get(ctx, kclient.ObjectKey{
 		Namespace: system.DefaultNamespace,
 		Name:      system.K8sSettingsName,
-	}, &settings)
+	}, &settings); err != nil {
+		log.Warnf("Failed to get K8s settings, using defaults: %v", err)
+		return v1.K8sSettingsSpec{}
+	}
 
-	return settings.Spec, err
+	return settings.Spec
 }
 
-// DeploymentNeedsPSAUpdate checks if a deployment needs to be updated to be PSA compliant
-// based on the given PSA enforce level. For "privileged" level, no update is needed.
-// For "baseline" level, checks for basic privilege escalation restrictions.
-// For "restricted" level, checks for full security context requirements.
-func DeploymentNeedsPSAUpdate(deployment *appsv1.Deployment, level PSAEnforceLevel) bool {
+func deploymentPSAMismatchReason(deployment *appsv1.Deployment, level PSAEnforceLevel) string {
 	if deployment == nil {
-		return false
+		return ""
 	}
 
 	// Privileged PSA level has no requirements
 	if level == PSAPrivileged {
-		return false
+		return ""
 	}
 
 	// Check pod-level security context
@@ -1811,34 +2038,34 @@ func DeploymentNeedsPSAUpdate(deployment *appsv1.Deployment, level PSAEnforceLev
 	// For restricted level, need full pod security context
 	if level == PSARestricted {
 		if podSC == nil {
-			return true
+			return "pod securityContext is missing for restricted Pod Security Admission"
 		}
 
 		// Check runAsNonRoot (must be true for restricted PSA)
 		if podSC.RunAsNonRoot == nil || !*podSC.RunAsNonRoot {
-			return true
+			return fmt.Sprintf("pod securityContext.runAsNonRoot is not true for restricted Pod Security Admission: actual=%s", boolPtrValue(podSC.RunAsNonRoot))
 		}
 
 		// Check runAsUser (must be > 0 for restricted PSA, i.e., non-root)
 		if podSC.RunAsUser == nil || *podSC.RunAsUser == 0 {
-			return true
+			return fmt.Sprintf("pod securityContext.runAsUser is missing or root for restricted Pod Security Admission: actual=%s", int64PtrValue(podSC.RunAsUser))
 		}
 
 		// Check runAsGroup (must be set for restricted PSA)
 		if podSC.RunAsGroup == nil {
-			return true
+			return "pod securityContext.runAsGroup is missing for restricted Pod Security Admission"
 		}
 
 		// Check seccompProfile (must be RuntimeDefault or Localhost for restricted PSA)
 		if podSC.SeccompProfile == nil || podSC.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
-			return true
+			return fmt.Sprintf("pod securityContext.seccompProfile is not RuntimeDefault for restricted Pod Security Admission: actual=%s", mustJSON(podSC.SeccompProfile))
 		}
 	}
 
 	// For baseline level, require a pod-level seccompProfile with an allowed type
 	if level == PSABaseline {
 		if podSC == nil || podSC.SeccompProfile == nil {
-			return true
+			return "pod securityContext.seccompProfile is missing for baseline Pod Security Admission"
 		}
 
 		switch podSC.SeccompProfile.Type {
@@ -1846,82 +2073,85 @@ func DeploymentNeedsPSAUpdate(deployment *appsv1.Deployment, level PSAEnforceLev
 			corev1.SeccompProfileTypeLocalhost:
 			// allowed
 		default:
-			return true
+			return fmt.Sprintf("pod securityContext.seccompProfile has unsupported type for baseline Pod Security Admission: actual=%s", mustJSON(podSC.SeccompProfile))
 		}
 	}
 	// Check each container's security context
 	for _, container := range deployment.Spec.Template.Spec.Containers {
-		if containerNeedsPSAUpdate(&container, level) {
-			return true
+		if reason := containerPSAMismatchReason(&container, level); reason != "" {
+			return reason
 		}
 	}
 
-	return false
+	return ""
 }
 
-// containerNeedsPSAUpdate checks if a container needs PSA compliance updates based on the given level.
-// For "privileged" level, no update is needed.
-// For "baseline" level, checks allowPrivilegeEscalation.
-// For "restricted" level, checks all security context requirements including capabilities.drop ALL.
-func containerNeedsPSAUpdate(container *corev1.Container, level PSAEnforceLevel) bool {
+func containerPSAMismatchReason(container *corev1.Container, level PSAEnforceLevel) string {
 	// Privileged PSA level has no requirements
 	if level == PSAPrivileged {
-		return false
+		return ""
 	}
 
 	sc := container.SecurityContext
 	if sc == nil {
-		return true
+		return fmt.Sprintf("container %q securityContext is missing for %s Pod Security Admission", container.Name, level)
 	}
 
 	// Both baseline and restricted require this check
 	// Check allowPrivilegeEscalation (must be false)
 	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
-		return true
+		return fmt.Sprintf("container %q securityContext.allowPrivilegeEscalation is not false for %s Pod Security Admission: actual=%s", container.Name, level, boolPtrValue(sc.AllowPrivilegeEscalation))
 	}
 
 	// Restricted level has additional requirements
 	if level == PSARestricted {
 		// Check capabilities.drop contains ALL (required for restricted PSA)
 		if sc.Capabilities == nil {
-			return true
+			return fmt.Sprintf("container %q securityContext.capabilities is missing for restricted Pod Security Admission", container.Name)
 		}
-		hasDropAll := false
-		for _, cap := range sc.Capabilities.Drop {
-			if cap == "ALL" {
-				hasDropAll = true
-				break
-			}
-		}
-		if !hasDropAll {
-			return true
+		if !slices.Contains(sc.Capabilities.Drop, "ALL") {
+			return fmt.Sprintf("container %q securityContext.capabilities.drop does not contain ALL for restricted Pod Security Admission: actual=%s", container.Name, mustJSON(sc.Capabilities.Drop))
 		}
 		// Check runAsNonRoot (must be true for restricted PSA)
 		if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
-			return true
+			return fmt.Sprintf("container %q securityContext.runAsNonRoot is not true for restricted Pod Security Admission: actual=%s", container.Name, boolPtrValue(sc.RunAsNonRoot))
 		}
 
 		// Check runAsUser (must be > 0 for restricted PSA, i.e., non-root)
 		if sc.RunAsUser == nil || *sc.RunAsUser == 0 {
-			return true
+			return fmt.Sprintf("container %q securityContext.runAsUser is missing or root for restricted Pod Security Admission: actual=%s", container.Name, int64PtrValue(sc.RunAsUser))
 		}
 
 		// Check runAsGroup (must be set for restricted PSA)
 		if sc.RunAsGroup == nil {
-			return true
+			return fmt.Sprintf("container %q securityContext.runAsGroup is missing for restricted Pod Security Admission", container.Name)
 		}
 
 		// Check seccompProfile (must be RuntimeDefault or Localhost for restricted PSA)
 		if sc.SeccompProfile == nil {
-			return true
+			return fmt.Sprintf("container %q securityContext.seccompProfile is missing for restricted Pod Security Admission", container.Name)
 		}
 		if sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault &&
 			sc.SeccompProfile.Type != corev1.SeccompProfileTypeLocalhost {
-			return true
+			return fmt.Sprintf("container %q securityContext.seccompProfile has unsupported type for restricted Pod Security Admission: actual=%s", container.Name, mustJSON(sc.SeccompProfile))
 		}
 	}
 
-	return false
+	return ""
+}
+
+func boolPtrValue(value *bool) string {
+	if value == nil {
+		return "<nil>"
+	}
+	return strconv.FormatBool(*value)
+}
+
+func int64PtrValue(value *int64) string {
+	if value == nil {
+		return "<nil>"
+	}
+	return strconv.FormatInt(*value, 10)
 }
 
 // CheckCapacity checks if there's enough capacity to deploy a new MCP server.
@@ -1929,18 +2159,17 @@ func containerNeedsPSAUpdate(container *corev1.Container, level PSAEnforceLevel)
 // Uses fail-open strategy: if no ResourceQuota exists, allows deployment and lets Kubernetes decide.
 // Only ResourceQuota is used for precheck since node capacity checks are naive and don't account
 // for taints, affinity, other namespace workloads, or resource fragmentation.
-func (k *kubernetesBackend) CheckCapacity(ctx context.Context) error {
-	// Get the resource requests from K8s settings (defaults: 400Mi memory, 10m CPU)
-	memoryRequest := resource.MustParse("400Mi")
-	cpuRequest := resource.MustParse("10m")
-	k8sSettings, err := k.getK8sSettings(ctx)
-	if err == nil && k8sSettings.Resources != nil && k8sSettings.Resources.Requests != nil {
-		if mem, ok := k8sSettings.Resources.Requests[corev1.ResourceMemory]; ok {
-			memoryRequest = mem
-		}
-		if cpu, ok := k8sSettings.Resources.Requests[corev1.ResourceCPU]; ok {
-			cpuRequest = cpu
-		}
+func (k *kubernetesBackend) CheckCapacity(ctx context.Context, server ServerConfig) error {
+	k8sSettings := k.getK8sSettings(ctx)
+
+	memoryRequest := resource.MustParse("0")
+	cpuRequest := resource.MustParse("0")
+	resources := mcpContainerResourcesWithMaximums(server.Resources, server.Runtime, server.NanobotAgentName != "", k8sSettings, k.resourceMaximums)
+	if mem, ok := resources.Requests[corev1.ResourceMemory]; ok {
+		memoryRequest = mem
+	}
+	if cpu, ok := resources.Requests[corev1.ResourceCPU]; ok {
+		cpuRequest = cpu
 	}
 
 	// Only use ResourceQuota for precheck - it's enforced at admission time and accurate
@@ -1973,7 +2202,7 @@ func (k *kubernetesBackend) checkResourceQuotaCapacity(ctx context.Context, memo
 		memHard, hasMemHard := quota.Status.Hard[corev1.ResourceRequestsMemory]
 		memUsed, hasMemUsed := quota.Status.Used[corev1.ResourceRequestsMemory]
 
-		if hasMemHard && hasMemUsed {
+		if hasMemHard && hasMemUsed && memoryRequest.Cmp(resource.Quantity{}) > 0 {
 			available := memHard.DeepCopy()
 			available.Sub(memUsed)
 			if available.Cmp(memoryRequest) < 0 {
@@ -1985,7 +2214,7 @@ func (k *kubernetesBackend) checkResourceQuotaCapacity(ctx context.Context, memo
 		cpuHard, hasCPUHard := quota.Status.Hard[corev1.ResourceRequestsCPU]
 		cpuUsed, hasCPUUsed := quota.Status.Used[corev1.ResourceRequestsCPU]
 
-		if hasCPUHard && hasCPUUsed {
+		if hasCPUHard && hasCPUUsed && cpuRequest.Cmp(resource.Quantity{}) > 0 {
 			available := cpuHard.DeepCopy()
 			available.Sub(cpuUsed)
 			if available.Cmp(cpuRequest) < 0 {

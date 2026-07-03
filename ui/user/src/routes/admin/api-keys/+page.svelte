@@ -6,9 +6,8 @@
 	import ServersLabel from '$lib/components/api-keys/ServersLabel.svelte';
 	import Table from '$lib/components/table/Table.svelte';
 	import { PAGE_TRANSITION_DURATION } from '$lib/constants';
-	import { ApiKeysService } from '$lib/services';
-	import type { OrgUser } from '$lib/services/admin/types';
-	import type { APIKey } from '$lib/services/api-keys/types';
+	import { ApiKeysService, type OrgUser, type APIKey } from '$lib/services';
+	import { getAPIKeyCapabilityLabels } from '$lib/services/api-keys/types';
 	import { profile } from '$lib/stores';
 	import { formatTimeAgo, formatTimeUntil } from '$lib/time';
 	import { goto, getTableUrlParamsSort, setSortUrlParams } from '$lib/url';
@@ -16,7 +15,7 @@
 	import { openUrl } from '$lib/utils';
 	import ApiKeyRevealDialog from '../../keys/ApiKeyRevealDialog.svelte';
 	import CreateApiKeyForm from '../../keys/CreateApiKeyForm.svelte';
-	import { KeyRound, Plus, Trash2 } from 'lucide-svelte';
+	import { KeyRound, Plus, Trash2 } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { fly } from 'svelte/transition';
 
@@ -37,7 +36,7 @@
 			...key,
 			prefix: `ok1-${key.userId}-${key.id}-*****`,
 			userDisplay: getUserDisplayName(usersMap, String(key.userId)),
-			skillsAccessDisplay: key.canAccessSkills ? 'Enabled' : 'Disabled',
+			capabilitiesDisplay: getAPIKeyCapabilityLabels(key),
 			createdAtDisplay: formatTimeAgo(key.createdAt).relativeTime,
 			lastUsedAtDisplay: key.lastUsedAt ? formatTimeAgo(key.lastUsedAt).relativeTime : 'Never',
 			expiresAtDisplay: key.expiresAt ? formatTimeUntil(key.expiresAt).relativeTime : 'Never',
@@ -93,9 +92,9 @@
 		<div class="flex flex-col gap-4">
 			{#if allApiKeys.length === 0}
 				<div class="mt-26 flex w-md flex-col items-center gap-4 self-center text-center">
-					<KeyRound class="text-on-surface1 size-24 opacity-50" />
-					<h4 class="text-on-surface1 text-lg font-semibold">No API keys</h4>
-					<p class="text-on-surface1 text-sm font-light">
+					<KeyRound class="text-muted-content size-24 opacity-50" />
+					<h4 class="text-muted-content text-lg font-semibold">No API keys</h4>
+					<p class="text-muted-content text-sm font-light">
 						Looks like there aren't any API keys in the system yet. <br />
 						Click the "Create API Key" button above to get started.
 					</p>
@@ -109,7 +108,7 @@
 						'name',
 						'prefix',
 						'description',
-						'canAccessSkills',
+						'capabilitiesDisplay',
 						'mcpServerIds',
 						'createdAt',
 						'lastUsedAt',
@@ -120,7 +119,7 @@
 						{ title: 'Name', property: 'name' },
 						{ title: 'Key', property: 'prefix' },
 						{ title: 'Description', property: 'description' },
-						{ title: 'Skills', property: 'canAccessSkills' },
+						{ title: 'Capabilities', property: 'capabilitiesDisplay' },
 						{ title: 'Servers', property: 'mcpServerIds' },
 						{ title: 'Created', property: 'createdAt' },
 						{ title: 'Last Used', property: 'lastUsedAt' },
@@ -138,8 +137,16 @@
 					{#snippet onRenderColumn(property, d)}
 						{#if property === 'description'}
 							<span class="text-muted">{d.description || '-'}</span>
-						{:else if property === 'canAccessSkills'}
-							{d.skillsAccessDisplay}
+						{:else if property === 'capabilitiesDisplay'}
+							{#if d.capabilitiesDisplay.length}
+								<div class="flex max-w-48 flex-wrap gap-1 py-1">
+									{#each d.capabilitiesDisplay as capability (capability)}
+										<span class="badge badge-ghost badge-xs whitespace-nowrap">{capability}</span>
+									{/each}
+								</div>
+							{:else}
+								<span class="text-muted">-</span>
+							{/if}
 						{:else if property === 'mcpServerIds'}
 							<ServersLabel mcpServerIds={d.mcpServerIds} />
 						{:else if property === 'createdAt'}
@@ -157,7 +164,7 @@
 					{#snippet actions(d)}
 						{#if !isAdminReadonly}
 							<DotDotDot>
-								<button class="menu-button text-red-500" onclick={() => (deletingKey = d)}>
+								<button class="menu-button text-error" onclick={() => (deletingKey = d)}>
 									<Trash2 class="size-4" />
 									Delete
 								</button>
@@ -171,7 +178,7 @@
 
 	{#snippet rightNavActions()}
 		{#if !showCreateNew && !profile.current.isAdminReadonly?.()}
-			<button class="button-primary flex items-center gap-2 text-sm" onclick={showCreateForm}>
+			<button class="btn btn-primary flex items-center gap-2 text-sm" onclick={showCreateForm}>
 				<Plus class="size-4" />
 				Create API Key
 			</button>

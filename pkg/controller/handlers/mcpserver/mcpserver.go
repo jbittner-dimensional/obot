@@ -11,21 +11,23 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gptscript-ai/go-gptscript"
-	"github.com/gptscript-ai/gptscript/pkg/hash"
 	"github.com/obot-platform/nah/pkg/router"
 	"github.com/obot-platform/nah/pkg/untriggered"
 	nmcp "github.com/obot-platform/nanobot/pkg/mcp"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	"github.com/obot-platform/obot/pkg/utils"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -35,14 +37,17 @@ var log = logger.Package()
 const oauthMetadataSyncInterval = time.Hour
 
 type Handler struct {
-	gptClient                    *gptscript.GPTScript
+	gatewayClient                *gateway.Client
 	mcpSessionManager            *mcp.SessionManager
+	tokenStore                   mcp.GlobalTokenStore
 	networkPolicyProviderEnabled bool
 	defaultDenyAllEgress         bool
 	singleUserIdleShutdownDelay  time.Duration
 	multiUserIdleShutdownDelay   time.Duration
 	agentIdleShutdownDelay       time.Duration
 	baseURL                      string
+	mcpRuntimeBackend            string
+	mcpImagePullSecrets          []string
 }
 
 func effectiveDenyAllEgress(v *bool, domains []string, defaultWhenEmpty bool) bool {
@@ -52,16 +57,19 @@ func effectiveDenyAllEgress(v *bool, domains []string, defaultWhenEmpty bool) bo
 	return defaultWhenEmpty && len(domains) == 0
 }
 
-func New(gptClient *gptscript.GPTScript, mcpSessionManager *mcp.SessionManager, networkPolicyProviderEnabled, defaultDenyAllEgress bool, singleUserIdleShutdownDelay, multiUserIdleShutdownDelay, agentIdleShutdownDelay time.Duration, baseURL string) *Handler {
+func New(gatewayClient *gateway.Client, mcpSessionManager *mcp.SessionManager, tokenStore mcp.GlobalTokenStore, networkPolicyProviderEnabled, defaultDenyAllEgress bool, singleUserIdleShutdownDelay, multiUserIdleShutdownDelay, agentIdleShutdownDelay time.Duration, baseURL string, mcpRuntimeBackend string, mcpImagePullSecrets []string) *Handler {
 	return &Handler{
-		gptClient:                    gptClient,
+		gatewayClient:                gatewayClient,
 		mcpSessionManager:            mcpSessionManager,
+		tokenStore:                   tokenStore,
 		networkPolicyProviderEnabled: networkPolicyProviderEnabled,
 		defaultDenyAllEgress:         defaultDenyAllEgress,
 		singleUserIdleShutdownDelay:  singleUserIdleShutdownDelay,
 		multiUserIdleShutdownDelay:   multiUserIdleShutdownDelay,
 		agentIdleShutdownDelay:       agentIdleShutdownDelay,
 		baseURL:                      baseURL,
+		mcpRuntimeBackend:            mcpRuntimeBackend,
+		mcpImagePullSecrets:          mcpImagePullSecrets,
 	}
 }
 
@@ -79,7 +87,7 @@ func (h *Handler) DetectDrift(req router.Request, _ router.Response) error {
 		return err
 	}
 
-	drifted, err := configurationHasDrifted(server.Spec.Manifest, entry.Spec.Manifest, h.defaultDenyAllEgress)
+	drifted, err := ConfigurationHasDrifted(server.Spec.Manifest, entry.Spec.Manifest, h.defaultDenyAllEgress)
 	if err != nil {
 		return err
 	}
@@ -208,8 +216,8 @@ func (h *Handler) deleteMCPNetworkPolicy(req router.Request, namespace, name str
 	return nil
 }
 
-// DetectK8sSettingsDrift detects when a server needs redeployment with new K8s settings
-// Note: This handler only sets NeedsK8sUpdate based on K8sSettings hash drift.
+// DetectK8sSettingsDrift detects when a server needs redeployment with new
+// K8s settings, including managed image pull secrets.
 // PSA compliance checking is handled separately in the deployment handler since it
 // requires access to the actual Deployment object to inspect container security contexts.
 func (h *Handler) DetectK8sSettingsDrift(req router.Request, _ router.Response) error {
@@ -229,11 +237,22 @@ func (h *Handler) DetectK8sSettingsDrift(req router.Request, _ router.Response) 
 		return fmt.Errorf("failed to get K8s settings: %w", err)
 	}
 
-	// Compute current K8s settings hash
-	currentHash := mcp.ComputeK8sSettingsHash(k8sSettings.Spec)
+	imagePullSecretNames, err := mcp.CurrentImagePullSecretNames(req.Ctx, req.Client, h.mcpRuntimeBackend, h.mcpImagePullSecrets)
+	if err != nil {
+		return err
+	}
 
-	if server.Status.K8sSettingsHash != currentHash && !server.Status.NeedsK8sUpdate {
-		log.Infof("MCP server requires K8s redeploy due to settings drift: server=%s previousHash=%s newHash=%s", server.Name, server.Status.K8sSettingsHash, currentHash)
+	resources, err := mcp.CoreResourceRequirements(server.Spec.Manifest.Resources)
+	if err != nil {
+		return fmt.Errorf("failed to compute core resource requirements: %w", err)
+	}
+
+	resourceMaximums := h.mcpSessionManager.KubernetesResourceMaximums()
+	currentHash := mcp.ComputeK8sSettingsHash(k8sSettings.Spec, resources, server.Spec.Manifest.Runtime, server.Spec.NanobotAgentID != "", resourceMaximums, imagePullSecretNames)
+	shouldSetNeedsK8sUpdate := server.Status.K8sSettingsHash != currentHash && !server.Status.NeedsK8sUpdate
+
+	if shouldSetNeedsK8sUpdate {
+		log.Infof("MCP server requires K8s redeploy due to K8s settings drift: server=%s previousHash=%s newHash=%s", server.Name, server.Status.K8sSettingsHash, currentHash)
 		server.Status.NeedsK8sUpdate = true
 		return req.Client.Status().Update(req.Ctx, server)
 	}
@@ -241,7 +260,10 @@ func (h *Handler) DetectK8sSettingsDrift(req router.Request, _ router.Response) 
 	return nil
 }
 
-func configurationHasDrifted(serverManifest types.MCPServerManifest, entryManifest types.MCPServerCatalogEntryManifest, defaultDenyAllEgress bool) (bool, error) {
+// ConfigurationHasDrifted compares runtime config, env, resources, and multi-user config between a server
+// manifest and a catalog entry manifest. It handles the type difference between MCPServerManifest
+// and MCPServerCatalogEntryManifest by comparing only the fields common to both.
+func ConfigurationHasDrifted(serverManifest types.MCPServerManifest, entryManifest types.MCPServerCatalogEntryManifest, defaultDenyAllEgress bool) (bool, error) {
 	// Check if runtime types differ
 	if serverManifest.Runtime != entryManifest.Runtime {
 		return true, nil
@@ -272,8 +294,40 @@ func configurationHasDrifted(serverManifest types.MCPServerManifest, entryManife
 		return true, nil
 	}
 
-	// Check environment
-	return !utils.SlicesEqualIgnoreOrder(serverManifest.Env, entryManifest.Env), nil
+	// Check multi-user configuration
+	if multiUserConfigHasDrifted(serverManifest.MultiUserConfig, entryManifest.MultiUserConfig) {
+		return true, nil
+	}
+
+	// Check environment. Secret binding selections are deployment configuration,
+	// not source catalog drift.
+	serverEnv := withoutAdminManagedSecretBoundEnvFields(serverManifest.Env, entryManifest.Env)
+	entryEnv := withoutAdminManagedSecretBoundEnvFields(entryManifest.Env, serverManifest.Env)
+	if fieldSlicesHaveDrifted(serverEnv, entryEnv, mcpEnvMatchesCatalog) {
+		return true, nil
+	}
+
+	return resourcesHasDrifted(serverManifest.Resources, entryManifest.Resources), nil
+}
+
+func resourcesHasDrifted(serverResources, entryResources *types.MCPResourceRequirements) bool {
+	if serverResources == nil && entryResources == nil {
+		return false
+	}
+	if serverResources == nil || entryResources == nil {
+		return true
+	}
+	return !reflect.DeepEqual(serverResources, entryResources)
+}
+
+func multiUserConfigHasDrifted(serverConfig, entryConfig *types.MultiUserConfig) bool {
+	if serverConfig == nil && entryConfig == nil {
+		return false
+	}
+	if serverConfig == nil || entryConfig == nil {
+		return true
+	}
+	return fieldSlicesHaveDrifted(serverConfig.UserDefinedHeaders, entryConfig.UserDefinedHeaders, mcpHeaderMatchesCatalog)
 }
 
 // uvxConfigHasDrifted checks if UVX configuration has drifted
@@ -351,7 +405,109 @@ func remoteConfigHasDrifted(serverConfig *types.RemoteRuntimeConfig, entryConfig
 	}
 
 	// Check if headers have drifted
-	return !utils.SlicesEqualIgnoreOrder(serverConfig.Headers, entryConfig.Headers)
+	serverHeaders := withoutAdminManagedSecretBoundHeaderFields(serverConfig.Headers, entryConfig.Headers)
+	entryHeaders := withoutAdminManagedSecretBoundHeaderFields(entryConfig.Headers, serverConfig.Headers)
+	return fieldSlicesHaveDrifted(serverHeaders, entryHeaders, mcpHeaderMatchesCatalog)
+}
+
+// withoutAdminManagedSecretBoundEnvFields removes env fields that exist only on
+// serverFields because an admin selected a deployment-level secret binding.
+// Catalog-owned fields are kept so pinned catalog bindings still participate in
+// drift detection.
+func withoutAdminManagedSecretBoundEnvFields(serverFields, entryFields []types.MCPEnv) []types.MCPEnv {
+	entryKeys := make(map[string]struct{}, len(entryFields))
+	for _, field := range entryFields {
+		entryKeys[field.Key] = struct{}{}
+	}
+
+	result := make([]types.MCPEnv, 0, len(serverFields))
+	for _, field := range serverFields {
+		_, entryHasField := entryKeys[field.Key]
+		if !entryHasField && adminAddedSecretBinding(field.SecretBinding) {
+			continue
+		}
+		result = append(result, field)
+	}
+	return result
+}
+
+// withoutAdminManagedSecretBoundHeaderFields removes header fields that exist
+// only on serverFields because an admin selected a deployment-level secret
+// binding. Catalog-owned fields are kept so pinned catalog bindings still
+// participate in drift detection.
+func withoutAdminManagedSecretBoundHeaderFields(serverFields, entryFields []types.MCPHeader) []types.MCPHeader {
+	entryKeys := make(map[string]struct{}, len(entryFields))
+	for _, field := range entryFields {
+		entryKeys[field.Key] = struct{}{}
+	}
+
+	result := make([]types.MCPHeader, 0, len(serverFields))
+	for _, field := range serverFields {
+		_, entryHasField := entryKeys[field.Key]
+		if !entryHasField && adminAddedSecretBinding(field.SecretBinding) {
+			continue
+		}
+		result = append(result, field)
+	}
+	return result
+}
+
+func fieldSlicesHaveDrifted[T any](serverFields, entryFields []T, matches func(T, T) bool) bool {
+	if len(serverFields) != len(entryFields) {
+		return true
+	}
+
+	used := make([]bool, len(entryFields))
+	for _, serverField := range serverFields {
+		found := false
+		for i, entryField := range entryFields {
+			if used[i] || !matches(serverField, entryField) {
+				continue
+			}
+			used[i] = true
+			found = true
+			break
+		}
+		if !found {
+			return true
+		}
+	}
+
+	return false
+}
+
+func mcpEnvMatchesCatalog(serverField, entryField types.MCPEnv) bool {
+	if oneSidedAdminAddedSecretBinding(serverField.SecretBinding, entryField.SecretBinding) {
+		serverField.SecretBinding = nil
+		serverField.Value = entryField.Value
+	}
+	if oneSidedAdminAddedSecretBinding(entryField.SecretBinding, serverField.SecretBinding) {
+		entryField.SecretBinding = nil
+		entryField.Value = serverField.Value
+	}
+	return reflect.DeepEqual(serverField, entryField)
+}
+
+func mcpHeaderMatchesCatalog(serverField, entryField types.MCPHeader) bool {
+	if oneSidedAdminAddedSecretBinding(serverField.SecretBinding, entryField.SecretBinding) {
+		serverField.SecretBinding = nil
+		serverField.Value = entryField.Value
+	}
+	if oneSidedAdminAddedSecretBinding(entryField.SecretBinding, serverField.SecretBinding) {
+		entryField.SecretBinding = nil
+		entryField.Value = serverField.Value
+	}
+	return reflect.DeepEqual(serverField, entryField)
+}
+
+func oneSidedAdminAddedSecretBinding(left, right *types.MCPSecretBinding) bool {
+	// AdminAdded is derived metadata. Ignore it when it appears on only one side;
+	// any real binding difference on the other side remains for DeepEqual below.
+	return adminAddedSecretBinding(left) && !adminAddedSecretBinding(right)
+}
+
+func adminAddedSecretBinding(binding *types.MCPSecretBinding) bool {
+	return binding != nil && binding.AdminAdded
 }
 
 // compositeConfigHasDrifted checks if the composite configuration has drifted
@@ -387,12 +543,12 @@ func compositeConfigHasDrifted(serverConfig *types.CompositeRuntimeConfig, entry
 		}
 
 		// Compare tool overrides
-		if hash.Digest(serverComponent.ToolOverrides) != hash.Digest(entryComponent.ToolOverrides) {
+		if utils.Digest(serverComponent.ToolOverrides) != utils.Digest(entryComponent.ToolOverrides) {
 			return true, nil
 		}
 
 		// Compare manifests
-		drifted, err := configurationHasDrifted(serverComponent.Manifest, entryComponent.Manifest, defaultDenyAllEgress)
+		drifted, err := ConfigurationHasDrifted(serverComponent.Manifest, entryComponent.Manifest, defaultDenyAllEgress)
 		if err != nil || drifted {
 			return drifted, err
 		}
@@ -404,7 +560,7 @@ func compositeConfigHasDrifted(serverConfig *types.CompositeRuntimeConfig, entry
 // EnsureMCPServerInstanceUserCount ensures that mcp server instance user count for multi-user MCP servers is up to date.
 func (*Handler) EnsureMCPServerInstanceUserCount(req router.Request, _ router.Response) error {
 	server := req.Object.(*v1.MCPServer)
-	if server.Spec.MCPCatalogID == "" && server.Spec.PowerUserWorkspaceID == "" {
+	if server.Spec.IsSingleUser() {
 		// Server is not multi-user, ensure we're not tracking the instance user count
 		if server.Status.MCPServerInstanceUserCount == nil {
 			return nil
@@ -517,12 +673,12 @@ func (h *Handler) EnsureMCPServerSecretInfo(req router.Request, _ router.Respons
 	}
 
 	if server.Status.AuditLogTokenHash != "" {
-		cred, err := h.gptClient.RevealCredential(req.Ctx, []string{server.Name}, server.Name)
+		cred, err := h.gatewayClient.RevealCredential(req.Ctx, []string{server.Name}, server.Name)
 		if err != nil {
 			return fmt.Errorf("failed to get credential: %w", err)
 		}
 
-		if server.Status.AuditLogTokenHash != hash.Digest(cred.Env["AUDIT_LOG_TOKEN"]) {
+		if server.Status.AuditLogTokenHash != utils.Digest(cred.Secrets["AUDIT_LOG_TOKEN"]) {
 			log.Infof("Audit log token drift detected for MCP server, rotating credential: server=%s", server.Name)
 			// Reset the audit log token hash to reset the credential.
 			server.Status.AuditLogTokenHash = ""
@@ -543,11 +699,10 @@ func (h *Handler) EnsureMCPServerSecretInfo(req router.Request, _ router.Respons
 
 	auditLogToken := strings.ToLower(rand.Text() + rand.Text())
 
-	if err := h.gptClient.CreateCredential(req.Ctx, gptscript.Credential{
-		Context:  server.Name,
-		ToolName: server.Name,
-		Type:     gptscript.CredentialTypeTool,
-		Env: map[string]string{
+	if err := h.gatewayClient.UpsertCredential(req.Ctx, gatewaytypes.Credential{
+		Context: server.Name,
+		Name:    server.Name,
+		Secrets: map[string]string{
 			"TOKEN_EXCHANGE_CLIENT_ID":     fmt.Sprintf("%s:%s", req.Namespace, clientID),
 			"TOKEN_EXCHANGE_CLIENT_SECRET": clientSecret,
 			"AUDIT_LOG_TOKEN":              auditLogToken,
@@ -575,7 +730,7 @@ func (h *Handler) EnsureMCPServerSecretInfo(req router.Request, _ router.Respons
 		return fmt.Errorf("failed to create OAuth client: %w", err)
 	}
 
-	server.Status.AuditLogTokenHash = hash.Digest(auditLogToken)
+	server.Status.AuditLogTokenHash = utils.Digest(auditLogToken)
 	log.Infof("Provisioned OAuth exchange credentials for MCP server: server=%s oauthClient=%s", server.Name, oauthClient.Name)
 
 	return nil
@@ -714,7 +869,7 @@ func (h *Handler) EnsureCompositeComponents(req router.Request, _ router.Respons
 					return fmt.Errorf("failed to get multi-user server %s: %w", component.MCPServerID, err)
 				}
 
-				if hash.Digest(existingInstance.Spec.MultiUserConfig) != hash.Digest(multiUserServer.Spec.Manifest.MultiUserConfig) {
+				if utils.Digest(existingInstance.Spec.MultiUserConfig) != utils.Digest(multiUserServer.Spec.Manifest.MultiUserConfig) {
 					existingInstance.Spec.MultiUserConfig = multiUserServer.Spec.Manifest.MultiUserConfig
 					if err := req.Client.Update(req.Ctx, &existingInstance); err != nil {
 						return fmt.Errorf("failed to update instance for multi-user component: %w", err)
@@ -748,7 +903,7 @@ func (h *Handler) EnsureCompositeComponents(req router.Request, _ router.Respons
 				return fmt.Errorf("failed to create new component server: %w", err)
 			}
 			log.Infof("Created component MCP server for composite server: composite=%s catalogEntry=%s", compositeServer.Name, component.CatalogEntryID)
-		} else if hash.Digest(existingServer.Spec.Manifest) != hash.Digest(component.Manifest) {
+		} else if utils.Digest(existingServer.Spec.Manifest) != utils.Digest(component.Manifest) {
 			log.Infof("Updating component MCP server manifest for composite server: composite=%s componentServer=%s", compositeServer.Name, existingServer.Name)
 			// Ensure the server is shut down before updating it
 			if err := h.mcpSessionManager.ShutdownServer(req.Ctx, existingServer.Name); err != nil {
@@ -791,7 +946,7 @@ func (h *Handler) EnsureCompositeComponents(req router.Request, _ router.Respons
 
 	// All of the component MCP servers should now match the manifest of the composite.
 	// Update the status hash to reflect the observed state.
-	if manifestHash := hash.Digest(manifest); compositeServer.Status.ObservedCompositeManifestHash != manifestHash {
+	if manifestHash := utils.Digest(manifest); compositeServer.Status.ObservedCompositeManifestHash != manifestHash {
 		compositeServer.Status.ObservedCompositeManifestHash = manifestHash
 		log.Infof("Updated observed composite manifest hash: composite=%s hash=%s", compositeServer.Name, manifestHash)
 		if err := req.Client.Status().Update(req.Ctx, compositeServer); err != nil {
@@ -853,49 +1008,79 @@ func (h *Handler) SyncOAuthMetadata(req router.Request, _ router.Response) error
 		return setOAuthMetadata(req, server, new(v1.OAuthMetadata), nil)
 	}
 
+	blockingConfig := h.mcpSessionManager.RemoteMCPURLValidationConfig()
+
+	if err := mcp.ValidateRemoteMCPURL(req.Ctx, server.Spec.Manifest.RemoteConfig.URL, blockingConfig); err != nil {
+		// If the URL doesn't pass validation, then don't do anything so that we sync as soon as the configuration is updated.
+		log.Infof("Remote MCP URL validation failed, not checking OAuth metadata: server=%s error=%v", server.Name, err)
+		return nil
+	}
+
 	if !shouldSyncOAuthMetadata(server, time.Now()) {
 		return nil
 	}
 
 	var credCtxs []string
-	if server.Spec.MCPCatalogID != "" {
+	if server.Spec.IsCatalogServer() {
 		credCtxs = []string{fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name)}
-	} else if server.Spec.PowerUserWorkspaceID != "" {
+	} else if server.Spec.IsPowerUserWorkspaceServer() {
 		credCtxs = []string{fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name)}
 	} else {
-		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name))
+		credCtxs = []string{fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name)}
 	}
-
-	cred, err := h.gptClient.RevealCredential(req.Ctx, credCtxs, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	cred, err := h.gatewayClient.RevealCredential(req.Ctx, credCtxs, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to reveal credential: %w", err)
 	}
 
-	serverConfig, missingConfig, err := mcp.ServerToServerConfig(*server, server.ValidConnectURLs(h.baseURL), h.baseURL, server.Spec.UserID, server.Name, server.Status.MCPCatalogID, cred.Env, nil)
+	serverConfig, missingConfig, err := mcp.ServerToServerConfig(*server, server.ValidConnectURLs(h.baseURL), h.baseURL, server.Spec.UserID, server.Name, server.Status.MCPCatalogID, cred.Secrets, nil)
 	if err != nil {
 		return fmt.Errorf("failed to convert MCP server to server config: %w", err)
 	} else if len(missingConfig) > 0 {
 		return nil
 	}
 
-	metadata, err := nmcp.GetOAuthMetadata(req.Ctx, nmcp.Server{
+	metadata, err := nmcp.GetOAuthMetadataWithBlockingConfig(req.Ctx, nmcp.Server{
 		BaseURL: serverConfig.URL,
 		Headers: serverConfigHeaders(serverConfig),
-	})
+	}, "Obot Test MCP OAuth Client", system.MCPOAuthCallbackURL(h.baseURL),
+		!blockingConfig.AllowLocalhostMCP, !blockingConfig.AllowPrivateIPMCP, !blockingConfig.AllowLinkLocalMCP,
+	)
 	if err != nil {
 		return fmt.Errorf("failed to get OAuth metadata: %w", err)
 	}
 
 	statusMetadata := &v1.OAuthMetadata{
-		ProtectedResourceURL:        metadata.ProtectedResourceMetadataURL,
-		AuthorizationServerURL:      metadata.AuthorizationServerMetadataURL,
-		ProtectedResourceMetadata:   metadata.ProtectedResourceMetadata,
-		AuthorizationServerMetadata: metadata.AuthorizationServerMetadata,
-		DynamicClientRegistration:   metadata.DynamicClientRegistration,
+		ProtectedResourceURL:              metadata.ProtectedResourceMetadataURL,
+		AuthorizationServerURL:            metadata.AuthorizationServerMetadataURL,
+		ProtectedResourceMetadata:         runtime.RawExtension{Raw: metadata.ProtectedResourceMetadata},
+		AuthorizationServerMetadata:       runtime.RawExtension{Raw: metadata.AuthorizationServerMetadata},
+		ClientRegistration:                runtime.RawExtension{Raw: metadata.ClientRegistration},
+		DynamicClientRegistration:         metadata.DynamicClientRegistration,
+		ClientIDMetadataDocumentSupported: metadata.ClientIDMetadataDocumentSupported,
 	}
 
 	syncTime := metav1.Now()
 	return setOAuthMetadata(req, server, statusMetadata, &syncTime)
+}
+
+func (h *Handler) SyncThirdPartyAuthStatus(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Spec.Manifest.Runtime != types.RuntimeRemote || server.Spec.Manifest.RemoteConfig == nil {
+		return nil
+	}
+
+	token, err := h.gatewayClient.GetMCPOAuthToken(req.Ctx, server.Spec.UserID, server.Name, server.Spec.Manifest.RemoteConfig.URL)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	if hasAuthed := (token != nil && token.AccessToken != ""); server.Status.UserHasAuthenticated != hasAuthed {
+		server.Status.UserHasAuthenticated = hasAuthed
+		return req.Client.Status().Update(req.Ctx, server)
+	}
+
+	return nil
 }
 
 func shouldSyncOAuthMetadata(server *v1.MCPServer, now time.Time) bool {
@@ -957,7 +1142,7 @@ func (h *Handler) ShutdownIdleServers(req router.Request, resp router.Response) 
 		idleInterval = h.singleUserIdleShutdownDelay
 		if mcpServer.Spec.NanobotAgentID != "" {
 			idleInterval = h.agentIdleShutdownDelay
-		} else if mcpServer.Spec.MCPCatalogID != "" || mcpServer.Spec.PowerUserWorkspaceID != "" {
+		} else if !mcpServer.Spec.IsSingleUser() {
 			idleInterval = h.multiUserIdleShutdownDelay
 		}
 	}

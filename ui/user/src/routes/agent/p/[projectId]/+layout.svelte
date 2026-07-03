@@ -15,7 +15,7 @@
 	import ImpersonateBanner from '../../ImpersonateBanner.svelte';
 	import MobileDock from '../../MobileDock.svelte';
 	import ProjectSidebar from '../../ProjectSidebar.svelte';
-	import { Menu, MessageCirclePlus, X } from 'lucide-svelte';
+	import { Menu, MessageCirclePlus, X } from '@lucide/svelte';
 	import { setContext, untrack } from 'svelte';
 	import { onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
@@ -311,12 +311,11 @@
 	layoutContext={nanobotLayout}
 	classes={{
 		container: 'px-0 py-0 md:px-0',
-		childrenContainer: `max-w-full ${impersonating ? 'h-[calc(100dvh-8rem)]' : 'h-[calc(100dvh-4rem)]'}`,
+		childrenContainer: 'max-w-full h-[calc(100dvh-4rem)]',
 		collapsedSidebarHeaderContent: 'pb-0',
 		sidebar: 'pt-0 px-0',
 		sidebarRoot: 'bg-base-200',
-		noSidebarTitle: 'md:text-xl text-base',
-		navbar: impersonating ? 'top-15' : 'top-0'
+		noSidebarTitle: 'md:text-xl text-base'
 	}}
 	showBackButton={responsive.isMobile
 		? showBackButton && !layout.quickBarAccessOpen

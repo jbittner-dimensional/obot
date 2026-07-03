@@ -11,11 +11,15 @@
 		version,
 		mcpServersAndEntries,
 		defaultModelAliases,
-		timePreference
+		userDeviceSettings,
+		license,
+		accessibleModels,
+		appNotification
 	} from '$lib/stores';
 	import '../app.css';
 	import type { PageData } from './$types';
 	import { apply, isSupported } from '@oddbird/popover-polyfill/fn';
+	import 'devicon/devicon.min.css';
 	import { untrack } from 'svelte';
 
 	interface Props {
@@ -43,12 +47,22 @@
 			version.initialize(data.version);
 		}
 
+		if (data.appNotification) {
+			appNotification.initialize(data.appNotification);
+		}
+
+		license.initialize(data.license);
+
 		if (data.defaultModelAliases) {
 			untrack(() => defaultModelAliases.initialize(data.defaultModelAliases));
 		}
 
+		if (data.models) {
+			untrack(() => accessibleModels.initialize(data.models));
+		}
+
 		if (browser) {
-			timePreference.initialize();
+			userDeviceSettings.initialize();
 		}
 	});
 
@@ -60,8 +74,10 @@
 		const html = document.querySelector('html');
 		if (darkMode.isDark) {
 			html?.classList.add('dark');
+			html?.setAttribute('data-theme', 'nanobotdark');
 		} else {
 			html?.classList.remove('dark');
+			html?.setAttribute('data-theme', 'nanobotlight');
 		}
 
 		// Hide the initial loader
@@ -71,9 +87,12 @@
 
 	$effect(() => {
 		const pathname = page.url.pathname;
-		const isMcpServersRoute = pathname === '/mcp-servers' || pathname === '/admin/mcp-servers';
+		const isMcpCatalogRoute =
+			pathname === '/mcp-catalog' ||
+			pathname === '/admin/mcp-catalog' ||
+			pathname === '/mcp-servers';
 		if (profile.current.loaded) {
-			untrack(() => mcpServersAndEntries.initialize(isMcpServersRoute));
+			untrack(() => mcpServersAndEntries.initialize(isMcpCatalogRoute));
 		}
 	});
 </script>

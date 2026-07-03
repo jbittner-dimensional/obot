@@ -1,6 +1,29 @@
 package types
 
-import "testing"
+import (
+	"testing"
+)
+
+func TestMapCatalogEntryToServerCopiesResources(t *testing.T) {
+	resources := &MCPResourceRequirements{
+		Requests: MCPResourceRequests{Memory: "512Mi"},
+		Limits:   MCPResourceRequests{CPU: "1"},
+	}
+	catalogEntry := MCPServerCatalogEntryManifest{
+		Name:      "Test UVX Server",
+		Runtime:   RuntimeUVX,
+		Resources: resources,
+		UVXConfig: &UVXRuntimeConfig{Package: "test-package"},
+	}
+
+	result, err := MapCatalogEntryToServer(catalogEntry, "", false)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if result.Resources != resources {
+		t.Fatalf("Resources were not copied from catalog entry")
+	}
+}
 
 func TestMapCatalogEntryToServer_UVX(t *testing.T) {
 	catalogEntry := MCPServerCatalogEntryManifest{
@@ -93,6 +116,7 @@ func TestMapCatalogEntryToServer_Containerized(t *testing.T) {
 			Image:         "test/mcp-server:latest",
 			Port:          8080,
 			Path:          "/mcp",
+			HealthzPath:   "/healthz",
 			EgressDomains: []string{},
 			DenyAllEgress: new(true),
 		},
@@ -123,6 +147,10 @@ func TestMapCatalogEntryToServer_Containerized(t *testing.T) {
 		t.Errorf("Expected path '/mcp', got '%s'", result.ContainerizedConfig.Path)
 	}
 
+	if result.ContainerizedConfig.HealthzPath != "/healthz" {
+		t.Errorf("Expected healthzPath '/healthz', got '%s'", result.ContainerizedConfig.HealthzPath)
+	}
+
 	if len(result.ContainerizedConfig.EgressDomains) != 0 {
 		t.Errorf("Expected egressDomains [], got %v", result.ContainerizedConfig.EgressDomains)
 	}
@@ -132,24 +160,76 @@ func TestMapCatalogEntryToServer_Containerized(t *testing.T) {
 	}
 }
 
-func TestMapCatalogEntryToServer_StartupTimeout(t *testing.T) {
-	t.Run("copies nested startup timeout", func(t *testing.T) {
-		result, err := MapCatalogEntryToServer(MCPServerCatalogEntryManifest{
-			Runtime: RuntimeContainerized,
-			ContainerizedConfig: &ContainerizedRuntimeConfig{
-				Image:                 "test/mcp-server:latest",
-				Port:                  8080,
-				Path:                  "/mcp",
-				StartupTimeoutSeconds: 120,
-			},
-		}, "", false)
-		if err != nil {
-			t.Fatalf("Expected no error, got: %v", err)
-		}
-		if result.ContainerizedConfig.StartupTimeoutSeconds != 120 {
-			t.Errorf("Expected startup timeout 120, got %d", result.ContainerizedConfig.StartupTimeoutSeconds)
-		}
-	})
+func TestStartupTimeoutSeconds(t *testing.T) {
+	tests := []struct {
+		name     string
+		runtime  Runtime
+		uvx      *UVXRuntimeConfig
+		npx      *NPXRuntimeConfig
+		cont     *ContainerizedRuntimeConfig
+		expected int
+	}{
+		{
+			name:     "uvx nil config returns default",
+			runtime:  RuntimeUVX,
+			expected: defaultStartupTimeoutSeconds,
+		},
+		{
+			name:     "npx nil config returns default",
+			runtime:  RuntimeNPX,
+			expected: defaultStartupTimeoutSeconds,
+		},
+		{
+			name:     "containerized nil config returns default",
+			runtime:  RuntimeContainerized,
+			expected: defaultStartupTimeoutSeconds,
+		},
+		{
+			name:     "uvx zero StartupTimeoutSeconds returns default",
+			runtime:  RuntimeUVX,
+			uvx:      &UVXRuntimeConfig{Package: "pkg", StartupTimeoutSeconds: 0},
+			expected: defaultStartupTimeoutSeconds,
+		},
+		{
+			name:     "npx zero StartupTimeoutSeconds returns default",
+			runtime:  RuntimeNPX,
+			npx:      &NPXRuntimeConfig{Package: "pkg", StartupTimeoutSeconds: 0},
+			expected: defaultStartupTimeoutSeconds,
+		},
+		{
+			name:     "containerized zero StartupTimeoutSeconds returns default",
+			runtime:  RuntimeContainerized,
+			cont:     &ContainerizedRuntimeConfig{Image: "img", StartupTimeoutSeconds: 0},
+			expected: defaultStartupTimeoutSeconds,
+		},
+		{
+			name:     "uvx custom StartupTimeoutSeconds returned",
+			runtime:  RuntimeUVX,
+			uvx:      &UVXRuntimeConfig{Package: "pkg", StartupTimeoutSeconds: 120},
+			expected: 120,
+		},
+		{
+			name:     "npx custom StartupTimeoutSeconds returned",
+			runtime:  RuntimeNPX,
+			npx:      &NPXRuntimeConfig{Package: "pkg", StartupTimeoutSeconds: 30},
+			expected: 30,
+		},
+		{
+			name:     "containerized custom StartupTimeoutSeconds returned",
+			runtime:  RuntimeContainerized,
+			cont:     &ContainerizedRuntimeConfig{Image: "img", StartupTimeoutSeconds: 90},
+			expected: 90,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := startupTimeoutSeconds(tt.runtime, tt.uvx, tt.npx, tt.cont)
+			if got != tt.expected {
+				t.Errorf("expected %d, got %d", tt.expected, got)
+			}
+		})
+	}
 }
 
 func TestMapCatalogEntryToServer_RemoteFixedURL(t *testing.T) {
@@ -206,6 +286,39 @@ func TestMapCatalogEntryToServer_RemoteHostname(t *testing.T) {
 
 	if result.RemoteConfig.URL != userURL {
 		t.Errorf("Expected URL '%s', got '%s'", userURL, result.RemoteConfig.URL)
+	}
+}
+
+func TestMapCatalogEntryToServer_RemoteURLTemplate(t *testing.T) {
+	const template = "https://${WORKSPACE}.example.com/mcp/${SPACE_ID}"
+	catalogEntry := MCPServerCatalogEntryManifest{
+		Name:        "Test Remote Server",
+		Description: "Test remote server description",
+		Runtime:     RuntimeRemote,
+		RemoteConfig: &RemoteCatalogConfig{
+			URLTemplate: template,
+		},
+	}
+
+	result, err := MapCatalogEntryToServer(catalogEntry, "", false)
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if result.RemoteConfig == nil {
+		t.Fatal("Expected RemoteConfig to be populated")
+	}
+
+	if !result.RemoteConfig.IsTemplate {
+		t.Fatal("Expected remote config to be marked as template")
+	}
+
+	if result.RemoteConfig.URLTemplate != template {
+		t.Errorf("Expected URL template %q, got %q", template, result.RemoteConfig.URLTemplate)
+	}
+
+	if result.RemoteConfig.URL != "" {
+		t.Errorf("Expected URL to remain empty until configured, got %q", result.RemoteConfig.URL)
 	}
 }
 
@@ -487,6 +600,75 @@ func TestValidateURLMatchesHostname(t *testing.T) {
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 				return
+			}
+		})
+	}
+}
+
+func TestServerUserType_IsSingleUser(t *testing.T) {
+	tests := []struct {
+		name       string
+		serverType ServerUserType
+		want       bool
+	}{
+		{
+			name:       "empty returns false",
+			serverType: "",
+			want:       false,
+		},
+		{
+			name:       "explicit singleUser",
+			serverType: ServerUserTypeSingleUser,
+			want:       true,
+		},
+		{
+			name:       "multiUser returns false",
+			serverType: ServerUserTypeMultiUser,
+			want:       false,
+		},
+		{
+			name:       "unknown value returns false",
+			serverType: ServerUserType("unknown"),
+			want:       false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.serverType.IsSingleUser(); got != tt.want {
+				t.Errorf("ServerUserType(%q).IsSingleUser() = %v, want %v", tt.serverType, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMCPServer_IsSingleUser(t *testing.T) {
+	tests := []struct {
+		name   string
+		server MCPServer
+		want   bool
+	}{
+		{
+			name:   "no catalog/workspace: single-user",
+			server: MCPServer{MCPCatalogID: "", PowerUserWorkspaceID: ""},
+			want:   true,
+		},
+		{
+			name:   "catalog set: multi-user",
+			server: MCPServer{MCPCatalogID: "default"},
+			want:   false,
+		},
+		{
+			name:   "workspace set: multi-user",
+			server: MCPServer{PowerUserWorkspaceID: "ws-1"},
+			want:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.server.IsSingleUser(); got != tt.want {
+				t.Errorf("MCPServer.IsSingleUser() = %v, want %v", got, tt.want)
 			}
 		})
 	}

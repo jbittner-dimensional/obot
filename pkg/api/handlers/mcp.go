@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -13,16 +14,17 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/gptscript-ai/go-gptscript"
-	"github.com/gptscript-ai/gptscript/pkg/hash"
+	nahbackend "github.com/obot-platform/nah/pkg/backend"
 	nmcp "github.com/obot-platform/nanobot/pkg/mcp"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	"github.com/obot-platform/obot/pkg/api"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
-	"github.com/obot-platform/obot/pkg/projects"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/utils"
 	"github.com/obot-platform/obot/pkg/validation"
 	"github.com/obot-platform/obot/pkg/wait"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,7 +37,10 @@ import (
 
 var envVarRegex = regexp.MustCompile(`\${([^}]+)}`)
 
-const requestTimeUpdateInterval = 15 * time.Minute
+const (
+	requestTimeUpdateInterval = 15 * time.Minute
+	configURLKey              = "__url"
+)
 
 // MCPOAuthChecker will check the OAuth status for an MCP server. This interface breaks an import cycle.
 type MCPOAuthChecker interface {
@@ -43,21 +48,66 @@ type MCPOAuthChecker interface {
 }
 
 type MCPHandler struct {
-	mcpSessionManager *mcp.SessionManager
-	mcpOAuthChecker   MCPOAuthChecker
-	acrHelper         *accesscontrolrule.Helper
-	mcpBackend        string
-	serverURL         string
+	mcpSessionManager         *mcp.SessionManager
+	mcpOAuthChecker           MCPOAuthChecker
+	acrHelper                 *accesscontrolrule.Helper
+	controllerBackend         nahbackend.Trigger
+	mcpImagePullSecrets       []string
+	mcpRuntimeBackend         string
+	serverURL                 string
+	secretBindingAllowedLabel string
+
+	// shutdownMCPServer is only injected for testing
+	shutdownMCPServer func(string) error
 }
 
-func NewMCPHandler(mcpLoader *mcp.SessionManager, acrHelper *accesscontrolrule.Helper, mcpOAuthChecker MCPOAuthChecker, mcpBackend, serverURL string) *MCPHandler {
+func NewMCPHandler(mcpLoader *mcp.SessionManager, acrHelper *accesscontrolrule.Helper, mcpOAuthChecker MCPOAuthChecker, controllerBackend nahbackend.Trigger, mcpImagePullSecrets []string, serverURL, secretBindingAllowedLabel string) *MCPHandler {
 	return &MCPHandler{
-		mcpSessionManager: mcpLoader,
-		mcpOAuthChecker:   mcpOAuthChecker,
-		acrHelper:         acrHelper,
-		mcpBackend:        mcpBackend,
-		serverURL:         serverURL,
+		mcpSessionManager:         mcpLoader,
+		mcpOAuthChecker:           mcpOAuthChecker,
+		acrHelper:                 acrHelper,
+		controllerBackend:         controllerBackend,
+		mcpImagePullSecrets:       mcpImagePullSecrets,
+		mcpRuntimeBackend:         mcpLoader.MCPRuntimeBackend(),
+		serverURL:                 serverURL,
+		secretBindingAllowedLabel: secretBindingAllowedLabel,
 	}
+}
+
+func validationOptions(remoteValidationConfig mcp.RemoteMCPURLValidationConfig) validation.Options {
+	return validation.Options{
+		RemoteMCPURLValidationConfig: remoteValidationConfig,
+	}
+}
+
+// ValidationOptionsWithResourceMaximums builds MCP manifest validation options from the active MCP session manager.
+func ValidationOptionsWithResourceMaximums(sessionManager *mcp.SessionManager) validation.Options {
+	if sessionManager == nil {
+		return validation.Options{}
+	}
+	options := validationOptions(sessionManager.RemoteMCPURLValidationConfig())
+	options.ResourceMaximums = sessionManager.KubernetesResourceMaximums()
+	return options
+}
+
+func (m *MCPHandler) currentImagePullSecretNames(req api.Context) ([]string, error) {
+	return mcp.CurrentImagePullSecretNames(req.Context(), req.Storage, m.mcpRuntimeBackend, m.mcpImagePullSecrets)
+}
+
+func (m *MCPHandler) currentK8sSettingsHash(req api.Context, settings v1.K8sSettingsSpec, mcpServer v1.MCPServer) (string, error) {
+	imagePullSecretNames, err := m.currentImagePullSecretNames(req)
+	if err != nil {
+		return "", err
+	}
+	return m.currentK8sSettingsHashWithImagePullSecrets(settings, mcpServer, imagePullSecretNames)
+}
+
+func (m *MCPHandler) currentK8sSettingsHashWithImagePullSecrets(settings v1.K8sSettingsSpec, mcpServer v1.MCPServer, imagePullSecretNames []string) (string, error) {
+	resources, err := mcp.CoreResourceRequirements(mcpServer.Spec.Manifest.Resources)
+	if err != nil {
+		return "", fmt.Errorf("failed to compute core resource requirements: %w", err)
+	}
+	return mcp.ComputeK8sSettingsHash(settings, resources, mcpServer.Spec.Manifest.Runtime, mcpServer.Spec.NanobotAgentID != "", m.mcpSessionManager.KubernetesResourceMaximums(), imagePullSecretNames), nil
 }
 
 func (m *MCPHandler) GetEntryFromAllSources(req api.Context) error {
@@ -74,26 +124,11 @@ func (m *MCPHandler) GetEntryFromAllSources(req api.Context) error {
 	if entry.Spec.MCPCatalogName != system.DefaultCatalog && entry.Spec.PowerUserWorkspaceID == "" {
 		return types.NewErrNotFound("MCP catalog entry not found")
 	}
-
-	// Authorization check.
-	var (
-		hasAccess bool
-		err       error
-	)
-
-	if entry.Spec.MCPCatalogName != "" {
-		hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInCatalog(req.User, entry.Name, entry.Spec.MCPCatalogName)
-	} else if entry.Spec.PowerUserWorkspaceID != "" {
-		hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInWorkspace(req.Context(), req.User, entry.Name, entry.Spec.PowerUserWorkspaceID)
-	}
-	if err != nil {
-		return err
-	}
-	if !hasAccess {
-		return types.NewErrForbidden("user is not authorized to access this catalog entry")
+	if HideMultiUserCatalogEntry(req, entry) {
+		return types.NewErrNotFound("MCP catalog entry not found")
 	}
 
-	return req.Write(ConvertMCPServerCatalogEntryWithWorkspace(entry, entry.Spec.PowerUserWorkspaceID, ""))
+	return req.Write(ConvertMCPServerCatalogEntryWithWorkspace(entry, entry.Spec.PowerUserWorkspaceID, "", m.serverURL))
 }
 
 func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
@@ -103,7 +138,7 @@ func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
 	}
 
 	convertEntry := func(entry v1.MCPServerCatalogEntry) types.MCPServerCatalogEntry {
-		return ConvertMCPServerCatalogEntryWithWorkspace(entry, entry.Spec.PowerUserWorkspaceID, "")
+		return ConvertMCPServerCatalogEntryWithWorkspace(entry, entry.Spec.PowerUserWorkspaceID, "", m.serverURL)
 	}
 
 	// Allow admins/auditors to bypass ACR filtering with ?all=true
@@ -118,6 +153,10 @@ func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
 	// Apply ACR filtering for regular users and for admins without ?all=true
 	var entries []types.MCPServerCatalogEntry
 	for _, entry := range list.Items {
+		if HideMultiUserCatalogEntry(req, entry) {
+			continue
+		}
+
 		var (
 			err       error
 			hasAccess bool
@@ -149,11 +188,17 @@ func (m *MCPHandler) ListEntriesFromAllSources(req api.Context) error {
 	return req.Write(types.MCPServerCatalogEntryList{Items: entries})
 }
 
-func ConvertMCPServerCatalogEntry(entry v1.MCPServerCatalogEntry) types.MCPServerCatalogEntry {
-	return ConvertMCPServerCatalogEntryWithWorkspace(entry, "", "")
+// HideMultiUserCatalogEntry determines whether a user should be able to see a catalog entry based on
+// its single-user or multi-user type.
+func HideMultiUserCatalogEntry(req api.Context, entry v1.MCPServerCatalogEntry) bool {
+	return !req.UserIsPowerUserPlus() && !entry.Spec.Manifest.ServerUserType.IsSingleUser()
 }
 
-func ConvertMCPServerCatalogEntryWithWorkspace(entry v1.MCPServerCatalogEntry, powerUserWorkspaceID, powerUserID string) types.MCPServerCatalogEntry {
+func ConvertMCPServerCatalogEntry(entry v1.MCPServerCatalogEntry, serverURL string) types.MCPServerCatalogEntry {
+	return ConvertMCPServerCatalogEntryWithWorkspace(entry, "", "", serverURL)
+}
+
+func ConvertMCPServerCatalogEntryWithWorkspace(entry v1.MCPServerCatalogEntry, powerUserWorkspaceID, powerUserID, serverURL string) types.MCPServerCatalogEntry {
 	// Add extracted env vars directly to the entry
 	addExtractedEnvVarsToCatalogEntry(&entry)
 
@@ -170,7 +215,18 @@ func ConvertMCPServerCatalogEntryWithWorkspace(entry v1.MCPServerCatalogEntry, p
 		PowerUserID:               powerUserID,
 		NeedsUpdate:               entry.Status.NeedsUpdate,
 		OAuthCredentialConfigured: entry.Status.OAuthCredentialConfigured,
+		ConnectURL:                defaultCatalogEntryConnectURL(serverURL, entry),
 	}
+}
+
+func defaultCatalogEntryConnectURL(serverURL string, entry v1.MCPServerCatalogEntry) string {
+	if serverURL == "" {
+		return ""
+	}
+	if entry.Spec.Manifest.ServerUserType == types.ServerUserTypeMultiUser {
+		return ""
+	}
+	return system.MCPConnectURL(serverURL, entry.Name)
 }
 
 func (m *MCPHandler) ListServer(req api.Context) error {
@@ -189,14 +245,13 @@ func (m *MCPHandler) ListServer(req api.Context) error {
 	} else {
 		// List servers scoped to the user.
 		fieldSelector = kclient.MatchingFields{
-			"spec.userID":     req.User.GetUID(),
-			"spec.threadName": "",
+			"spec.userID": req.User.GetUID(),
 		}
 	}
 
 	var servers v1.MCPServerList
 	if err := req.List(&servers, fieldSelector); err != nil {
-		return nil
+		return fmt.Errorf("failed to list MCP servers: %w", err)
 	}
 
 	credCtxs := make([]string, 0, len(servers.Items))
@@ -214,7 +269,7 @@ func (m *MCPHandler) ListServer(req api.Context) error {
 		}
 	}
 
-	creds, err := req.GPTClient.ListCredentials(req.Context(), gptscript.ListCredentialsOptions{
+	creds, err := req.GatewayClient.ListCredentials(req.Context(), gateway.ListCredentialsOptions{
 		CredentialContexts: credCtxs,
 	})
 	if err != nil {
@@ -223,12 +278,12 @@ func (m *MCPHandler) ListServer(req api.Context) error {
 
 	credMap := make(map[string]map[string]string, len(creds))
 	for _, cred := range creds {
-		if _, ok := credMap[cred.ToolName]; !ok {
-			c, err := req.GPTClient.RevealCredential(req.Context(), []string{cred.Context}, cred.ToolName)
-			if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		if _, ok := credMap[cred.Name]; !ok {
+			c, err := req.GatewayClient.RevealCredential(req.Context(), []string{cred.Context}, cred.Name)
+			if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 				return fmt.Errorf("failed to find credential: %w", err)
 			}
-			credMap[cred.ToolName] = c.Env
+			credMap[cred.Name] = c.Secrets
 		}
 	}
 
@@ -255,12 +310,12 @@ func (m *MCPHandler) ListServer(req api.Context) error {
 			hasAccess = true
 		} else {
 			// Apply ACR filtering for regular users and for admins without ?all=true
-			if server.Spec.MCPCatalogID != "" {
+			if server.Spec.IsCatalogServer() {
 				hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInCatalog(req.User, server.Name, server.Spec.MCPCatalogID)
 				if err != nil {
 					return fmt.Errorf("failed to check access: %w", err)
 				}
-			} else if server.Spec.PowerUserWorkspaceID != "" {
+			} else if server.Spec.IsPowerUserWorkspaceServer() {
 				hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInWorkspace(req.Context(), req.User, server.Name, server.Spec.PowerUserWorkspaceID)
 				if err != nil {
 					return fmt.Errorf("failed to check access: %w", err)
@@ -282,13 +337,13 @@ func (m *MCPHandler) ListServer(req api.Context) error {
 
 		var components []types.MCPServer
 		if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-			components, err = resolveCompositeComponents(req, server)
+			components, err = resolveCompositeComponents(req, server, m.secretBindingAllowedLabel)
 			if err != nil {
 				log.Warnf("failed to resolve composite components for server %s: %v", server.Name, err)
 				return err
 			}
 		}
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name])
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name], m.secretBindingAllowedLabel)
 		if err != nil {
 			return fmt.Errorf("failed to resolve secret bindings for server %s: %w", server.Name, err)
 		}
@@ -326,29 +381,15 @@ func (m *MCPHandler) GetServer(req api.Context) error {
 		credCtxs = []string{fmt.Sprintf("%s-%s", catalogID, server.Name)}
 	} else if workspaceID != "" {
 		credCtxs = []string{fmt.Sprintf("%s-%s", workspaceID, server.Name)}
-	} else if req.PathValue("project_id") != "" {
-		project, err := getProjectThread(req)
-		if err != nil {
-			return err
-		}
-
-		credCtxs = []string{
-			fmt.Sprintf("%s-%s", project.Name, server.Name),
-		}
-		if project.IsSharedProject() {
-			// Add default credentials shared by the agent for this MCP server if available.
-			credCtxs = append(credCtxs, fmt.Sprintf("%s-%s-shared", server.Spec.ThreadName, server.Name))
-		}
 	} else {
 		credCtxs = []string{fmt.Sprintf("%s-%s", req.User.GetUID(), server.Name)}
 	}
 
-	cred, err := req.GPTClient.RevealCredential(req.Context(), credCtxs, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), credCtxs, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	}
-
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -360,7 +401,7 @@ func (m *MCPHandler) GetServer(req api.Context) error {
 
 	var components []types.MCPServer
 	if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-		components, err = resolveCompositeComponents(req, server)
+		components, err = resolveCompositeComponents(req, server, m.secretBindingAllowedLabel)
 		if err != nil {
 			log.Warnf("failed to resolve composite components for server %s: %v", server.Name, err)
 			return err
@@ -439,8 +480,8 @@ type compositeDeletionDependency struct {
 
 // listCompositeDeletionDependencies lists the composite MCP servers and catalog entries that depend on the given multi-user server.
 func listCompositeDeletionDependencies(req api.Context, server v1.MCPServer) ([]compositeDeletionDependency, error) {
-	if server.Spec.MCPServerCatalogEntryName != "" {
-		// Not a multi-user server, skip dependency check
+	if server.Spec.IsSingleUser() {
+		// Single-user servers cannot be composite components; skip dependency check.
 		return nil, nil
 	}
 
@@ -516,7 +557,7 @@ func (m *MCPHandler) LaunchServer(req api.Context) error {
 	catalogID := req.PathValue("catalog_id")
 	workspaceID := req.PathValue("workspace_id")
 
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
 		return err
 	}
@@ -555,7 +596,7 @@ func (m *MCPHandler) LaunchServer(req api.Context) error {
 				continue
 			}
 
-			config, err := serverConfigForAction(req, component)
+			config, _, err := serverConfigForAction(req, component, m.secretBindingAllowedLabel, false)
 			if err != nil {
 				return fmt.Errorf("failed to get config for component server %s: %w", component.Name, err)
 			}
@@ -568,7 +609,7 @@ func (m *MCPHandler) LaunchServer(req api.Context) error {
 			}
 			if err != nil {
 				if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-					return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("Component MCP server %s is not healthy, check configuration for errors", component.Name))
+					return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("Component MCP server %s is not healthy, check configuration for errors: %v", component.Name, err))
 				}
 				if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 					return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("No response from component MCP server %s, check configuration for errors", component.Name))
@@ -595,7 +636,7 @@ func (m *MCPHandler) LaunchServer(req api.Context) error {
 	}
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -616,7 +657,7 @@ func (m *MCPHandler) CheckOAuth(req api.Context) error {
 	catalogID := req.PathValue("catalog_id")
 	workspaceID := req.PathValue("workspace_id")
 
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
 		return err
 	}
@@ -645,7 +686,7 @@ func (m *MCPHandler) GetOAuthURL(req api.Context) error {
 	catalogID := req.PathValue("catalog_id")
 	workspaceID := req.PathValue("workspace_id")
 
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
 		return err
 	}
@@ -666,10 +707,10 @@ func (m *MCPHandler) GetOAuthURL(req api.Context) error {
 }
 
 func (m *MCPHandler) GetTools(req api.Context) error {
-	server, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager)
+	server, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager, m.secretBindingAllowedLabel)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -684,27 +725,10 @@ func (m *MCPHandler) GetTools(req api.Context) error {
 		return types.NewErrHTTP(http.StatusFailedDependency, "MCP server does not support tools")
 	}
 
-	var allowedTools []string
-	if server.Spec.ThreadName != "" {
-		thread, err := getThreadForScope(req)
-		if err != nil {
-			return err
-		}
-
-		thread, err = projects.GetFirst(req.Context(), req.Storage, thread, func(project *v1.Thread) (bool, error) {
-			return project.Spec.Manifest.AllowedMCPTools[server.Name] != nil, nil
-		})
-		if err != nil {
-			return fmt.Errorf("failed to get project: %w", err)
-		}
-
-		allowedTools = thread.Spec.Manifest.AllowedMCPTools[server.Name]
-	}
-
-	tools, err := toolsForServer(req.Context(), m.mcpSessionManager, server, serverConfig, allowedTools)
+	tools, err := toolsForServer(req.Context(), m.mcpSessionManager, server, serverConfig)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -718,150 +742,11 @@ func (m *MCPHandler) GetTools(req api.Context) error {
 	return req.Write(tools)
 }
 
-func (m *MCPHandler) SetTools(req api.Context) error {
-	thread, err := getThreadForScope(req)
-	if err != nil {
-		return err
-	}
-
-	var mcpServer v1.MCPServer
-	if err = req.Get(&mcpServer, req.PathValue("mcp_server_id")); err != nil {
-		return err
-	}
-
-	var tools []string
-	if err = req.Read(&tools); err != nil {
-		return err
-	}
-
-	project, err := getProjectThread(req)
-	if err != nil {
-		return err
-	}
-
-	credCtxs := []string{
-		fmt.Sprintf("%s-%s", project.Name, mcpServer.Name),
-	}
-	if project.IsSharedProject() {
-		// Add default credentials shared by the agent for this MCP server if available.
-		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s-shared", mcpServer.Spec.ThreadName, mcpServer.Name))
-	}
-
-	cred, err := req.GPTClient.RevealCredential(req.Context(), credCtxs, mcpServer.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
-		return fmt.Errorf("failed to find credential: %w", err)
-	}
-
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, mcpServer.Spec.Manifest.Env, mcpServer.Spec.Manifest.RemoteConfig, cred.Env)
-	if err != nil {
-		return fmt.Errorf("failed to resolve secret bindings: %w", err)
-	}
-
-	catalogName := mcpServer.Spec.MCPCatalogID
-	if catalogName == "" {
-		catalogName = mcpServer.Status.MCPCatalogID
-	}
-	if catalogName == "" {
-		// For multi-user servers in a workspace, use the workspace ID as the catalog name
-		catalogName = mcpServer.Spec.PowerUserWorkspaceID
-	}
-	// Look up catalog entry for catalog name if needed
-	if mcpServer.Spec.MCPServerCatalogEntryName != "" {
-		var entry v1.MCPServerCatalogEntry
-		if err := req.Get(&entry, mcpServer.Spec.MCPServerCatalogEntryName); err != nil {
-			return fmt.Errorf("failed to get MCP server catalog entry: %w", err)
-		}
-		if catalogName == "" {
-			catalogName = entry.Spec.MCPCatalogName
-		}
-		if catalogName == "" {
-			catalogName = entry.Spec.PowerUserWorkspaceID
-		}
-	}
-
-	tokenExchangeCred, err := req.GPTClient.RevealCredential(req.Context(), []string{mcpServer.Name}, mcpServer.Name)
-	if err != nil {
-		return fmt.Errorf("failed to find token exchange credential: %w", err)
-	}
-
-	baseURL := strings.TrimSuffix(req.APIBaseURL, "/api")
-	var (
-		serverConfig         mcp.ServerConfig
-		missingRequiredNames []string
-	)
-	if mcpServer.Spec.Manifest.Runtime == types.RuntimeComposite {
-		var componentServers v1.MCPServerList
-		if err = req.List(&componentServers,
-			kclient.InNamespace(mcpServer.Namespace),
-			kclient.MatchingFields{"spec.compositeName": mcpServer.Name},
-		); err != nil {
-			return fmt.Errorf("failed to list component servers: %w", err)
-		}
-
-		var componentInstances v1.MCPServerInstanceList
-		if err = req.List(&componentInstances,
-			kclient.InNamespace(mcpServer.Namespace),
-			kclient.MatchingFields{"spec.compositeName": mcpServer.Name},
-		); err != nil {
-			return fmt.Errorf("failed to list component servers instances: %w", err)
-		}
-
-		serverConfig, missingRequiredNames, err = mcp.CompositeServerToServerConfig(mcpServer, componentServers.Items, componentInstances.Items, mcpServer.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), project.Name, catalogName, mergedEnv, tokenExchangeCred.Env)
-	} else {
-		serverConfig, missingRequiredNames, err = mcp.ServerToServerConfig(mcpServer, mcpServer.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), project.Name, catalogName, mergedEnv, tokenExchangeCred.Env)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to get server config: %w", err)
-	}
-
-	if len(missingRequiredNames) > 0 {
-		return types.NewErrBadRequest("MCP server %s is missing required parameters: %s", mcpServer.Name, strings.Join(missingRequiredNames, ", "))
-	}
-
-	mcpTools, err := toolsForServer(req.Context(), m.mcpSessionManager, mcpServer, serverConfig, tools)
-	if err != nil {
-		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
-		}
-		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
-		}
-		if nse := (*mcp.ErrNotSupportedByBackend)(nil); errors.As(err, &nse) {
-			return types.NewErrHTTP(http.StatusBadRequest, nse.Error())
-		}
-		return fmt.Errorf("failed to render tools: %w", err)
-	}
-
-	if thread.Spec.Manifest.AllowedMCPTools == nil {
-		thread.Spec.Manifest.AllowedMCPTools = make(map[string][]string)
-	}
-
-	if slices.Contains(tools, "*") {
-		thread.Spec.Manifest.AllowedMCPTools[mcpServer.Name] = []string{"*"}
-	} else {
-		for _, t := range tools {
-			if !slices.ContainsFunc(mcpTools, func(tool types.MCPServerTool) bool {
-				return tool.ID == t
-			}) {
-				return types.NewErrBadRequest("tool %q is not a recognized tool for MCP server %q", t, mcpServer.Name)
-			}
-		}
-
-		thread.Spec.Manifest.AllowedMCPTools[mcpServer.Name] = tools
-	}
-
-	if err = req.Update(thread); err != nil {
-		return fmt.Errorf("failed to update thread: %w", err)
-	}
-
-	return nil
-}
-
 func (m *MCPHandler) GetResources(req api.Context) error {
-	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager)
+	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager, m.secretBindingAllowedLabel)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -879,7 +764,7 @@ func (m *MCPHandler) GetResources(req api.Context) error {
 	resources, err := m.mcpSessionManager.ListResources(req.Context(), serverConfig)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -902,10 +787,10 @@ func (m *MCPHandler) GetResources(req api.Context) error {
 }
 
 func (m *MCPHandler) ReadResource(req api.Context) error {
-	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager)
+	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager, m.secretBindingAllowedLabel)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -943,10 +828,10 @@ func (m *MCPHandler) ReadResource(req api.Context) error {
 }
 
 func (m *MCPHandler) GetPrompts(req api.Context) error {
-	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager)
+	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager, m.secretBindingAllowedLabel)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -964,7 +849,7 @@ func (m *MCPHandler) GetPrompts(req api.Context) error {
 	prompts, err := m.mcpSessionManager.ListPrompts(req.Context(), serverConfig)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -987,10 +872,10 @@ func (m *MCPHandler) GetPrompts(req api.Context) error {
 }
 
 func (m *MCPHandler) GetPrompt(req api.Context) error {
-	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager)
+	_, serverConfig, caps, err := serverForActionWithCapabilities(req, m.mcpSessionManager, m.secretBindingAllowedLabel)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -1013,7 +898,7 @@ func (m *MCPHandler) GetPrompt(req api.Context) error {
 	messages, description, err := m.mcpSessionManager.GetPrompt(req.Context(), serverConfig, req.PathValue("prompt_name"), args)
 	if err != nil {
 		if errors.Is(err, mcp.ErrHealthCheckFailed) || errors.Is(err, mcp.ErrHealthCheckTimeout) {
-			return types.NewErrHTTP(http.StatusServiceUnavailable, "MCP server is not healthy, check configuration for errors")
+			return types.NewErrHTTP(http.StatusServiceUnavailable, fmt.Sprintf("MCP server is not healthy, check configuration for errors: %v", err))
 		}
 		if errors.Is(err, nmcp.ErrNoResult) || strings.HasSuffix(err.Error(), nmcp.ErrNoResult.Error()) {
 			return types.NewErrHTTP(http.StatusServiceUnavailable, "No response from MCP server, check configuration for errors")
@@ -1037,7 +922,7 @@ func (m *MCPHandler) GetPrompt(req api.Context) error {
 	})
 }
 
-func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer, v1.MCPServerInstance, error) {
+func mcpServerOrInstanceFromConnectURL(req api.Context, id, secretBindingAllowedLabel string, validationOptions validation.Options) (v1.MCPServer, v1.MCPServerInstance, error) {
 	switch {
 	case system.IsMCPServerInstanceID(id):
 		var instance v1.MCPServerInstance
@@ -1048,7 +933,7 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 			return v1.MCPServer{}, v1.MCPServerInstance{}, err
 		}
 
-		if server.Spec.MCPCatalogID != "" || server.Spec.PowerUserWorkspaceID != "" {
+		if !server.Spec.IsSingleUser() {
 			// This is a multi-user MCP server, and user is trying to connect to it.
 			// List the MCP server instances, sort by creation time, and take the first one.
 			var instances v1.MCPServerInstanceList
@@ -1063,15 +948,6 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 				return v1.MCPServer{}, v1.MCPServerInstance{}, err
 			}
 			if len(instances.Items) == 0 {
-				// Check that the multi-user server doesn't have any required configuration.
-				if server.Spec.Manifest.MultiUserConfig != nil {
-					for _, header := range server.Spec.Manifest.MultiUserConfig.UserDefinedHeaders {
-						if header.Required {
-							return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an instance for the multi-user MCP server %s", id)
-						}
-					}
-				}
-
 				// If none exist, then create one for the user.
 				instance := v1.MCPServerInstance{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1079,9 +955,12 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 						Namespace:    server.Namespace,
 					},
 					Spec: v1.MCPServerInstanceSpec{
-						MCPServerName:  id,
-						MCPCatalogName: server.Spec.MCPCatalogID,
-						UserID:         req.User.GetUID(),
+						MCPServerName:             id,
+						MCPCatalogName:            server.Spec.MCPCatalogID,
+						MCPServerCatalogEntryName: server.Spec.MCPServerCatalogEntryName,
+						PowerUserWorkspaceID:      server.Spec.PowerUserWorkspaceID,
+						UserID:                    req.User.GetUID(),
+						MultiUserConfig:           server.Spec.Manifest.MultiUserConfig,
 					},
 				}
 				if err := req.Create(&instance); err != nil {
@@ -1106,6 +985,7 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 		if err := req.Get(&entry, id); err != nil {
 			return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("catalog entry %s not found", id)
 		}
+		addExtractedEnvVarsToCatalogEntry(&entry)
 
 		// List the MCP servers for the user and take the first one.
 		var servers v1.MCPServerList
@@ -1120,34 +1000,23 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 			return v1.MCPServer{}, v1.MCPServerInstance{}, err
 		}
 		if len(servers.Items) == 0 {
-			// If the user has not configured an MCP server for the catalog entry, and the catalog entry does not have any required configuration, then create an server for the user.
-			if entry.Spec.Manifest.Runtime == types.RuntimeComposite {
-				// For now launching composite servers by connecting to a catalog entry ID is not supported.
-				return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an MCP server for composite catalog entry %s", id)
+			// If the user has not configured an MCP server for the catalog entry, create a server for the user.
+			missingAdminConfig, err := entryMissingAdminConfig(req.Context(), req.LocalK8sClient, req.ObotNamespace, entry, secretBindingAllowedLabel)
+			if err != nil {
+				return v1.MCPServer{}, v1.MCPServerInstance{}, fmt.Errorf("failed to determine required admin configuration for catalog entry %s: %w", id, err)
 			}
-
-			for _, env := range entry.Spec.Manifest.Env {
-				if env.Required {
-					return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an MCP server for catalog entry %s", id)
-				}
-			}
-
-			if entry.Spec.Manifest.Runtime == types.RuntimeRemote {
-				if entry.Spec.Manifest.RemoteConfig.FixedURL == "" {
-					return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an MCP server for catalog entry %s", id)
-				}
-
-				for _, h := range entry.Spec.Manifest.RemoteConfig.Headers {
-					if h.Required {
-						return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an MCP server for catalog entry %s", id)
-					}
-				}
+			if err := missingAdminConfig.err(id); err != nil {
+				return v1.MCPServer{}, v1.MCPServerInstance{}, err
 			}
 
 			// Convert the catalog entry manifest to a server manifest. Treat the user as non-admin always.
-			manifest, err := serverManifestFromCatalogEntryManifest(false, false, entry.Spec.Manifest, types.MCPServerManifest{})
+			allowMissingURL := catalogEntryRequiresUserURL(entry.Spec.Manifest)
+			manifest, err := serverManifestFromCatalogEntryManifest(false, allowMissingURL, entry.Spec.Manifest, types.MCPServerManifest{})
 			if err != nil {
-				return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an MCP server for catalog entry %s", id)
+				return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrBadRequest("catalog entry %s cannot be connected because it could not be converted to an MCP server: %v", id, err)
+			}
+			if err := validation.ValidateServerManifest(req.Context(), manifest, false, validationOptions); err != nil {
+				return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrBadRequest("catalog entry %s cannot be connected because its MCP server manifest is invalid: %v", id, err)
 			}
 
 			// Create a new MCP server for the user.
@@ -1161,10 +1030,24 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 					UnsupportedTools:          entry.Spec.UnsupportedTools,
 					MCPServerCatalogEntryName: id,
 					UserID:                    req.User.GetUID(),
+					NeedsURL:                  allowMissingURL && (manifest.RemoteConfig == nil || manifest.RemoteConfig.URL == ""),
 				},
 			}
 			if err := req.Create(&server); err != nil {
-				return v1.MCPServer{}, v1.MCPServerInstance{}, types.NewErrNotFound("user has not configured an MCP server for catalog entry %s", id)
+				return v1.MCPServer{}, v1.MCPServerInstance{}, fmt.Errorf("failed to create MCP server for catalog entry %s: %w", id, err)
+			}
+
+			// The composite's component servers are created asynchronously by the controller
+			// (EnsureCompositeComponents). The connect path builds the nanobot config by listing
+			// components synchronously, so wait for the controller to reconcile them before
+			// returning to avoid baking a config with missing components.
+			if server.Spec.Manifest.Runtime == types.RuntimeComposite &&
+				server.Spec.Manifest.CompositeConfig != nil &&
+				len(server.Spec.Manifest.CompositeConfig.ComponentServers) > 0 {
+				server, err = waitForCompositeReady(req, server, 30*time.Second)
+				if err != nil {
+					return v1.MCPServer{}, v1.MCPServerInstance{}, fmt.Errorf("failed to wait for composite server to be ready: %w", err)
+				}
 			}
 
 			servers.Items = append(servers.Items, server)
@@ -1174,14 +1057,178 @@ func mcpServerOrInstanceFromConnectURL(req api.Context, id string) (v1.MCPServer
 			return a.CreationTimestamp.Compare(b.CreationTimestamp.Time)
 		})
 
-		return servers.Items[0], v1.MCPServerInstance{}, nil
+		server := servers.Items[0]
+		if syncConnectServerRemoteConfigFromCatalogEntry(&server, entry) {
+			if err := req.Update(&server); err != nil {
+				return v1.MCPServer{}, v1.MCPServerInstance{}, fmt.Errorf("failed to update MCP server configuration from catalog entry %s: %w", id, err)
+			}
+		}
+
+		return server, v1.MCPServerInstance{}, nil
 	}
+}
+
+type missingCatalogEntryAdminConfig struct {
+	SecretBoundFields []string
+	StaticOAuth       bool
+}
+
+func (m missingCatalogEntryAdminConfig) err(entryID string) error {
+	var parts []string
+	if len(m.SecretBoundFields) > 0 {
+		parts = append(parts, fmt.Sprintf("required Kubernetes Secret bindings are missing or empty for %s", strings.Join(m.SecretBoundFields, ", ")))
+	}
+	if m.StaticOAuth {
+		parts = append(parts, "required static OAuth credentials have not been configured")
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return types.NewErrBadRequest("catalog entry %s cannot be connected because %s", entryID, strings.Join(parts, "; "))
+}
+
+func entryMissingAdminConfig(ctx context.Context, client kclient.Client, obotNamespace string, entry v1.MCPServerCatalogEntry, secretBindingAllowedLabel string) (missingCatalogEntryAdminConfig, error) {
+	missing := missingCatalogEntryAdminConfig{
+		StaticOAuth: entryRequiresStaticOAuthCreds(entry),
+	}
+
+	type manifestRef struct {
+		prefix   string
+		manifest types.MCPServerCatalogEntryManifest
+	}
+
+	m := entry.Spec.Manifest
+	manifests := []manifestRef{{manifest: m}}
+	if m.Runtime == types.RuntimeComposite {
+		if m.CompositeConfig == nil {
+			return missing, nil
+		}
+		manifests = nil
+		for _, comp := range m.CompositeConfig.ComponentServers {
+			if comp.MCPServerID != "" {
+				continue
+			}
+			manifests = append(manifests, manifestRef{
+				prefix:   comp.ComponentID(),
+				manifest: comp.Manifest,
+			})
+		}
+	}
+
+	for _, ref := range manifests {
+		cm := ref.manifest
+		var remote *types.RemoteRuntimeConfig
+		if cm.RemoteConfig != nil {
+			remote = &types.RemoteRuntimeConfig{Headers: cm.RemoteConfig.Headers}
+		}
+
+		resolved, err := mcp.MergeBoundCreds(ctx, client, obotNamespace, cm.Env, remote, nil, secretBindingAllowedLabel)
+		if err != nil {
+			return missing, err
+		}
+
+		for _, e := range cm.Env {
+			if e.Required && e.SecretBinding != nil {
+				if _, ok := resolved[e.Key]; !ok {
+					missing.SecretBoundFields = append(missing.SecretBoundFields, secretBoundFieldLabel(ref.prefix, "env", e.MCPHeader))
+				}
+			}
+		}
+
+		if cm.RemoteConfig != nil {
+			for _, h := range cm.RemoteConfig.Headers {
+				if h.Required && h.SecretBinding != nil {
+					if _, ok := resolved[h.Key]; !ok {
+						missing.SecretBoundFields = append(missing.SecretBoundFields, secretBoundFieldLabel(ref.prefix, "header", h))
+					}
+				}
+			}
+		}
+	}
+
+	return missing, nil
+}
+
+func secretBoundFieldLabel(prefix, kind string, h types.MCPHeader) string {
+	key := h.Key
+	if key == "" {
+		key = h.Name
+	}
+	if key == "" {
+		key = "<unknown>"
+	}
+	if prefix != "" {
+		return fmt.Sprintf("component %s %s %s", prefix, kind, key)
+	}
+	return fmt.Sprintf("%s %s", kind, key)
+}
+
+func catalogEntryRequiresUserURL(manifest types.MCPServerCatalogEntryManifest) bool {
+	if manifest.Runtime == types.RuntimeRemote &&
+		manifest.RemoteConfig != nil &&
+		(manifest.RemoteConfig.Hostname != "" || manifest.RemoteConfig.URLTemplate != "") {
+		return true
+	}
+	if manifest.Runtime != types.RuntimeComposite || manifest.CompositeConfig == nil {
+		return false
+	}
+	for _, component := range manifest.CompositeConfig.ComponentServers {
+		if component.MCPServerID != "" {
+			continue
+		}
+		if catalogEntryRequiresUserURL(component.Manifest) {
+			return true
+		}
+	}
+	return false
+}
+
+func syncConnectServerRemoteConfigFromCatalogEntry(server *v1.MCPServer, entry v1.MCPServerCatalogEntry) bool {
+	if server.Spec.Manifest.Runtime != types.RuntimeRemote || entry.Spec.Manifest.Runtime != types.RuntimeRemote || entry.Spec.Manifest.RemoteConfig == nil {
+		return false
+	}
+
+	before := utils.Digest(server.Spec)
+	entryRemote := entry.Spec.Manifest.RemoteConfig
+	if server.Spec.Manifest.RemoteConfig == nil {
+		server.Spec.Manifest.RemoteConfig = new(types.RemoteRuntimeConfig)
+	}
+	serverRemote := server.Spec.Manifest.RemoteConfig
+
+	serverRemote.Headers = entryRemote.Headers
+	serverRemote.StaticOAuthRequired = entryRemote.StaticOAuthRequired
+	switch {
+	case entryRemote.Hostname != "":
+		serverRemote.Hostname = entryRemote.Hostname
+		serverRemote.IsTemplate = false
+		serverRemote.URLTemplate = ""
+		if serverRemote.URL == "" {
+			server.Spec.NeedsURL = true
+		} else if err := types.ValidateURLHostname(serverRemote.URL, entryRemote.Hostname); err != nil {
+			server.Spec.NeedsURL = true
+			server.Spec.PreviousURL = serverRemote.URL
+			serverRemote.URL = ""
+		} else {
+			server.Spec.NeedsURL = false
+			server.Spec.PreviousURL = ""
+		}
+	case entryRemote.URLTemplate != "":
+		serverRemote.IsTemplate = true
+		serverRemote.URLTemplate = entryRemote.URLTemplate
+		serverRemote.Hostname = ""
+		server.Spec.NeedsURL = serverRemote.URL == ""
+		if !server.Spec.NeedsURL {
+			server.Spec.PreviousURL = ""
+		}
+	}
+
+	return before != utils.Digest(server.Spec)
 }
 
 // MCPIDAndAudienceFromConnectURL returns the MCP server or instance name and audience based on the provided connect URL.
 // The connect URL could have an MCP server ID, server instance ID, or MCP catalog entry ID.
-func MCPIDAndAudienceFromConnectURL(req api.Context, id string) (string, string, error) {
-	server, instance, err := mcpServerOrInstanceFromConnectURL(req, id)
+func MCPIDAndAudienceFromConnectURL(req api.Context, id, secretBindingAllowedLabel string, validationOptions validation.Options) (string, string, error) {
+	server, instance, err := mcpServerOrInstanceFromConnectURL(req, id, secretBindingAllowedLabel, validationOptions)
 	if err != nil {
 		return "", "", err
 	}
@@ -1196,32 +1243,44 @@ func MCPIDAndAudienceFromConnectURL(req api.Context, id string) (string, string,
 	}
 }
 
-func ServerForActionWithConnectID(req api.Context, id string) (string, v1.MCPServer, mcp.ServerConfig, error) {
-	server, instance, err := mcpServerOrInstanceFromConnectURL(req, id)
+func ServerForActionWithConnectID(req api.Context, id, secretBindingAllowedLabel string, validationOptions validation.Options) (string, v1.MCPServer, mcp.ServerConfig, error) {
+	id, server, config, _, err := serverForActionWithConnectID(req, id, secretBindingAllowedLabel, false, validationOptions)
+	return id, server, config, err
+}
+
+func ServerForActionWithConnectIDAllowMissingConfig(req api.Context, id, secretBindingAllowedLabel string, validationOptions validation.Options) (string, v1.MCPServer, mcp.ServerConfig, []string, error) {
+	return serverForActionWithConnectID(req, id, secretBindingAllowedLabel, true, validationOptions)
+}
+
+func serverForActionWithConnectID(req api.Context, id, secretBindingAllowedLabel string, allowMissingConfig bool, validationOptions validation.Options) (string, v1.MCPServer, mcp.ServerConfig, []string, error) {
+	server, instance, err := mcpServerOrInstanceFromConnectURL(req, id, secretBindingAllowedLabel, validationOptions)
 	if err != nil {
-		return "", v1.MCPServer{}, mcp.ServerConfig{}, err
+		return "", v1.MCPServer{}, mcp.ServerConfig{}, nil, err
 	}
 
 	switch {
 	case instance.Name != "":
-		server, config, err := serverFromMCPServerInstance(req, instance)
-		return instance.Name, server, config, err
+		server, config, missingConfig, err := serverFromMCPServerInstance(req, instance, secretBindingAllowedLabel, allowMissingConfig)
+		return instance.Name, server, config, missingConfig, err
 	case server.Name != "":
-		config, err := serverConfigForAction(req, server)
-		return server.Name, server, config, err
+		config, missingConfig, err := serverConfigForAction(req, server, secretBindingAllowedLabel, allowMissingConfig)
+		return server.Name, server, config, missingConfig, err
 	default:
-		return "", v1.MCPServer{}, mcp.ServerConfig{}, fmt.Errorf("unknown MCP server ID %s", id)
+		return "", v1.MCPServer{}, mcp.ServerConfig{}, nil, fmt.Errorf("unknown MCP server ID %s", id)
 	}
 }
 
-func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance) (v1.MCPServer, mcp.ServerConfig, error) {
+func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance, secretBindingAllowedLabel string, allowMissingConfig bool) (v1.MCPServer, mcp.ServerConfig, []string, error) {
 	var server v1.MCPServer
 	if err := req.Get(&server, instance.Spec.MCPServerName); err != nil {
-		return server, mcp.ServerConfig{}, err
+		return server, mcp.ServerConfig{}, nil, err
 	}
 
 	if server.Spec.NeedsURL {
-		return server, mcp.ServerConfig{}, fmt.Errorf("mcp server %s needs to update its URL", server.Name)
+		if allowMissingConfig {
+			return server, mcp.ServerConfig{}, []string{"URL"}, nil
+		}
+		return server, mcp.ServerConfig{}, nil, fmt.Errorf("mcp server %s needs to update its URL", server.Name)
 	}
 
 	addExtractedEnvVars(&server)
@@ -1238,9 +1297,9 @@ func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance)
 		scope = instance.Spec.UserID
 	}
 
-	cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
-		return server, mcp.ServerConfig{}, fmt.Errorf("failed to find credential: %w", err)
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
+		return server, mcp.ServerConfig{}, nil, fmt.Errorf("failed to find credential: %w", err)
 	}
 
 	catalogName := server.Spec.MCPCatalogID
@@ -1255,7 +1314,7 @@ func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance)
 	if server.Spec.MCPServerCatalogEntryName != "" {
 		var entry v1.MCPServerCatalogEntry
 		if err := req.Get(&entry, server.Spec.MCPServerCatalogEntryName); err != nil {
-			return server, mcp.ServerConfig{}, fmt.Errorf("failed to get MCP server catalog entry: %w", err)
+			return server, mcp.ServerConfig{}, nil, fmt.Errorf("failed to get MCP server catalog entry: %w", err)
 		}
 		if catalogName == "" {
 			catalogName = entry.Spec.MCPCatalogName
@@ -1265,25 +1324,25 @@ func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance)
 		}
 	}
 
-	tokenExchangeCred, err := req.GPTClient.RevealCredential(req.Context(), []string{server.Name}, server.Name)
+	tokenExchangeCred, err := req.GatewayClient.RevealCredential(req.Context(), []string{server.Name}, server.Name)
 	if err != nil {
-		return server, mcp.ServerConfig{}, fmt.Errorf("failed to find token exchange credential: %w", err)
+		return server, mcp.ServerConfig{}, nil, fmt.Errorf("failed to find token exchange credential: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, secretBindingAllowedLabel)
 	if err != nil {
-		return server, mcp.ServerConfig{}, fmt.Errorf("failed to resolve secret bindings: %w", err)
+		return server, mcp.ServerConfig{}, nil, fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
 
 	baseURL := strings.TrimSuffix(req.APIBaseURL, "/api")
-	serverConfig, missingConfig, err := mcp.ServerToServerConfig(server, instance.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), scope, catalogName, mergedEnv, tokenExchangeCred.Env)
+	serverConfig, missingConfig, err := mcp.ServerToServerConfig(server, instance.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), scope, catalogName, mergedEnv, tokenExchangeCred.Secrets)
 	if err != nil {
-		return server, mcp.ServerConfig{}, err
+		return server, mcp.ServerConfig{}, nil, err
 	}
 
 	instanceCredEnv, err := mcpServerInstanceCredEnv(req, instance)
 	if err != nil {
-		return server, mcp.ServerConfig{}, err
+		return server, mcp.ServerConfig{}, nil, err
 	}
 
 	var missingInstanceConfig []string
@@ -1291,7 +1350,10 @@ func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance)
 	missingConfig = append(missingConfig, missingInstanceConfig...)
 
 	if len(missingConfig) > 0 {
-		return server, mcp.ServerConfig{}, types.NewErrBadRequest("missing required config: %s", strings.Join(missingConfig, ", "))
+		if allowMissingConfig {
+			return server, serverConfig, missingConfig, nil
+		}
+		return server, mcp.ServerConfig{}, missingConfig, types.NewErrBadRequest("missing required config: %s", strings.Join(missingConfig, ", "))
 	}
 
 	// Best effort to update the last request time.
@@ -1303,16 +1365,16 @@ func serverFromMCPServerInstance(req api.Context, instance v1.MCPServerInstance)
 		}
 	}
 
-	return server, serverConfig, nil
+	return server, serverConfig, nil, nil
 }
 
-func ServerForAction(req api.Context, id string) (v1.MCPServer, mcp.ServerConfig, error) {
+func ServerForAction(req api.Context, id, secretBindingAllowedLabel string) (v1.MCPServer, mcp.ServerConfig, error) {
 	var server v1.MCPServer
 	if err := req.Get(&server, id); err != nil {
 		return server, mcp.ServerConfig{}, err
 	}
 
-	serverConfig, err := serverConfigForAction(req, server)
+	serverConfig, _, err := serverConfigForAction(req, server, secretBindingAllowedLabel, false)
 	return server, serverConfig, err
 }
 
@@ -1320,9 +1382,12 @@ func ServerForAction(req api.Context, id string) (v1.MCPServer, mcp.ServerConfig
 // For composite servers, it uses the tokenService to create an ephemeral token and constructs
 // a remote MCP server config pointing to the gateway. For non-composite servers, it retrieves
 // credentials and builds the appropriate server configuration.
-func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConfig, error) {
+func serverConfigForAction(req api.Context, server v1.MCPServer, secretBindingAllowedLabel string, allowMissingConfig bool) (mcp.ServerConfig, []string, error) {
 	if server.Spec.NeedsURL {
-		return mcp.ServerConfig{}, types.NewErrBadRequest("mcp server %s needs to update its URL", server.Name)
+		if allowMissingConfig {
+			return mcp.ServerConfig{}, []string{"URL"}, nil
+		}
+		return mcp.ServerConfig{}, nil, types.NewErrBadRequest("mcp server %s needs to update its URL", server.Name)
 	}
 
 	var (
@@ -1335,21 +1400,6 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 	} else if server.Spec.PowerUserWorkspaceID != "" {
 		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name))
 		scope = server.Spec.PowerUserWorkspaceID
-	} else if server.Spec.ThreadName != "" {
-		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.ThreadName, server.Name))
-
-		if req.PathValue("project_id") != "" {
-			project, err := getProjectThread(req)
-			if err != nil {
-				return mcp.ServerConfig{}, err
-			}
-
-			if project.IsSharedProject() {
-				credCtxs = append(credCtxs, fmt.Sprintf("%s-%s-shared", server.Spec.ThreadName, server.Name))
-			}
-		}
-
-		scope = server.Spec.ThreadName
 	} else {
 		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name))
 		scope = server.Spec.UserID
@@ -1358,14 +1408,14 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 	// Add extracted env vars to the server definition
 	addExtractedEnvVars(&server)
 
-	cred, err := req.GPTClient.RevealCredential(req.Context(), credCtxs, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
-		return mcp.ServerConfig{}, fmt.Errorf("failed to find credential: %w", err)
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), credCtxs, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
+		return mcp.ServerConfig{}, nil, fmt.Errorf("failed to find credential: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, secretBindingAllowedLabel)
 	if err != nil {
-		return mcp.ServerConfig{}, fmt.Errorf("failed to resolve secret bindings: %w", err)
+		return mcp.ServerConfig{}, nil, fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
 
 	catalogName := server.Spec.MCPCatalogID
@@ -1395,12 +1445,12 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 				catalogName = system.DefaultCatalog
 			}
 		} else {
-			return mcp.ServerConfig{}, fmt.Errorf("failed to get MCP server catalog entry: %w", err)
+			return mcp.ServerConfig{}, nil, fmt.Errorf("failed to get MCP server catalog entry: %w", err)
 		}
 	}
 
 	var (
-		tokenExchangeCred gptscript.Credential
+		tokenExchangeCred gatewaytypes.Credential
 		tokenCredErr      error
 	)
 	if err = retry.OnError(kwait.Backoff{
@@ -1409,12 +1459,12 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 		Factor:   2.0,
 		Jitter:   0.1,
 	}, func(err error) bool {
-		return errors.As(err, &gptscript.ErrNotFound{})
+		return errors.As(err, &gateway.CredentialNotFoundError{})
 	}, func() error {
-		tokenExchangeCred, tokenCredErr = req.GPTClient.RevealCredential(req.Context(), []string{server.Name}, server.Name)
+		tokenExchangeCred, tokenCredErr = req.GatewayClient.RevealCredential(req.Context(), []string{server.Name}, server.Name)
 		return tokenCredErr
 	}); err != nil {
-		return mcp.ServerConfig{}, fmt.Errorf("failed to find token exchange credential: %w", tokenCredErr)
+		return mcp.ServerConfig{}, nil, fmt.Errorf("failed to find token exchange credential: %w", tokenCredErr)
 	}
 
 	baseURL := strings.TrimSuffix(req.APIBaseURL, "/api")
@@ -1428,7 +1478,7 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 			kclient.InNamespace(server.Namespace),
 			kclient.MatchingFields{"spec.compositeName": server.Name},
 		); err != nil {
-			return mcp.ServerConfig{}, fmt.Errorf("failed to list component servers: %w", err)
+			return mcp.ServerConfig{}, nil, fmt.Errorf("failed to list component servers: %w", err)
 		}
 
 		var componentInstances v1.MCPServerInstanceList
@@ -1436,19 +1486,27 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 			kclient.InNamespace(server.Namespace),
 			kclient.MatchingFields{"spec.compositeName": server.Name},
 		); err != nil {
-			return mcp.ServerConfig{}, fmt.Errorf("failed to list component servers instances: %w", err)
+			return mcp.ServerConfig{}, nil, fmt.Errorf("failed to list component servers instances: %w", err)
 		}
 
-		serverConfig, missingConfig, err = mcp.CompositeServerToServerConfig(server, componentServers.Items, componentInstances.Items, server.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), scope, catalogName, mergedEnv, tokenExchangeCred.Env)
+		serverConfig, missingConfig, err = mcp.CompositeServerToServerConfig(server, componentServers.Items, componentInstances.Items, server.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), scope, catalogName, mergedEnv, tokenExchangeCred.Secrets)
+		componentMissingConfig, componentErr := compositeComponentsMissingConfig(req, secretBindingAllowedLabel, componentServers.Items, componentInstances.Items)
+		if componentErr != nil {
+			return mcp.ServerConfig{}, nil, componentErr
+		}
+		missingConfig = append(missingConfig, componentMissingConfig...)
 	} else {
-		serverConfig, missingConfig, err = mcp.ServerToServerConfig(server, server.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), scope, catalogName, mergedEnv, tokenExchangeCred.Env)
+		serverConfig, missingConfig, err = mcp.ServerToServerConfig(server, server.ValidConnectURLs(baseURL), baseURL, req.User.GetUID(), scope, catalogName, mergedEnv, tokenExchangeCred.Secrets)
 	}
 	if err != nil {
-		return mcp.ServerConfig{}, err
+		return mcp.ServerConfig{}, nil, err
 	}
 
 	if len(missingConfig) > 0 {
-		return mcp.ServerConfig{}, types.NewErrBadRequest("missing required config: %s", strings.Join(missingConfig, ", "))
+		if allowMissingConfig {
+			return serverConfig, missingConfig, nil
+		}
+		return mcp.ServerConfig{}, missingConfig, types.NewErrBadRequest("missing required config: %s", strings.Join(missingConfig, ", "))
 	}
 
 	// Best effort to update the last request time.
@@ -1460,21 +1518,58 @@ func serverConfigForAction(req api.Context, server v1.MCPServer) (mcp.ServerConf
 		}
 	}
 
-	return serverConfig, nil
+	return serverConfig, nil, nil
 }
 
-func serverForAction(req api.Context) (v1.MCPServer, mcp.ServerConfig, error) {
+func compositeComponentsMissingConfig(req api.Context, secretBindingAllowedLabel string, componentServers []v1.MCPServer, componentInstances []v1.MCPServerInstance) ([]string, error) {
+	var missingConfig []string
+	for _, component := range componentServers {
+		_, componentMissingConfig, err := serverConfigForAction(req, component, secretBindingAllowedLabel, true)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get config for component server %s: %w", component.Name, err)
+		}
+		for _, missing := range componentMissingConfig {
+			missingConfig = append(missingConfig, fmt.Sprintf("%s: %s", component.Spec.MCPServerCatalogEntryName, missing))
+		}
+	}
+
+	for _, instance := range componentInstances {
+		_, _, instanceMissingConfig, err := serverFromMCPServerInstance(req, instance, secretBindingAllowedLabel, true)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get config for component server instance %s: %w", instance.Name, err)
+		}
+		for _, missing := range instanceMissingConfig {
+			missingConfig = append(missingConfig, fmt.Sprintf("%s: %s", instance.Spec.MCPServerName, missing))
+		}
+	}
+
+	return missingConfig, nil
+}
+
+// validateServerScope checks that the catalog_id or workspace_id in the request URL matches the server.
+// This prevents catalog- or workspace-scoped routes from operating on servers in a different scope.
+func validateServerScope(req api.Context, server v1.MCPServer) error {
+	if catalogID := req.PathValue("catalog_id"); catalogID != "" && server.Spec.MCPCatalogID != catalogID {
+		return types.NewErrNotFound("MCP server %s not found", server.Name)
+	}
+	if workspaceID := req.PathValue("workspace_id"); workspaceID != "" && server.Spec.PowerUserWorkspaceID != workspaceID {
+		return types.NewErrNotFound("MCP server %s not found", server.Name)
+	}
+	return nil
+}
+
+func serverForAction(req api.Context, secretBindingAllowedLabel string) (v1.MCPServer, mcp.ServerConfig, error) {
 	var server v1.MCPServer
 	if err := req.Get(&server, req.PathValue("mcp_server_id")); err != nil {
 		return server, mcp.ServerConfig{}, err
 	}
 
-	serverConfig, err := serverConfigForAction(req, server)
+	serverConfig, _, err := serverConfigForAction(req, server, secretBindingAllowedLabel, false)
 	return server, serverConfig, err
 }
 
-func serverForActionWithCapabilities(req api.Context, mcpSessionManager *mcp.SessionManager) (v1.MCPServer, mcp.ServerConfig, nmcp.ServerCapabilities, error) {
-	server, serverConfig, err := serverForAction(req)
+func serverForActionWithCapabilities(req api.Context, mcpSessionManager *mcp.SessionManager, secretBindingAllowedLabel string) (v1.MCPServer, mcp.ServerConfig, nmcp.ServerCapabilities, error) {
+	server, serverConfig, err := serverForAction(req, secretBindingAllowedLabel)
 	if err != nil {
 		return server, serverConfig, nmcp.ServerCapabilities{}, err
 	}
@@ -1502,6 +1597,7 @@ func serverManifestFromCatalogEntryManifest(
 			Metadata:         entry.Metadata,
 			Runtime:          types.RuntimeComposite,
 			ToolPreview:      entry.ToolPreview,
+			Resources:        entry.Resources,
 			CompositeConfig: &types.CompositeRuntimeConfig{
 				ComponentServers: make([]types.ComponentServer, 0, len(entry.CompositeConfig.ComponentServers)),
 			},
@@ -1581,7 +1677,7 @@ func serverManifestFromCatalogEntryManifest(
 		}
 
 		var err error
-		result, err = types.MapCatalogEntryToServer(entry, userURL, false)
+		result, err = types.MapCatalogEntryToServer(entry, userURL, disableHostnameValidation)
 		if err != nil {
 			return types.MCPServerManifest{}, err
 		}
@@ -1592,7 +1688,7 @@ func serverManifestFromCatalogEntryManifest(
 		result = mergeMCPServerManifests(result, input)
 	}
 
-	return result, nil
+	return *result.DeepCopy(), nil
 }
 
 func mergeMCPServerManifests(existing, override types.MCPServerManifest) types.MCPServerManifest {
@@ -1610,6 +1706,9 @@ func mergeMCPServerManifests(existing, override types.MCPServerManifest) types.M
 	}
 	if len(override.Env) > 0 {
 		existing.Env = override.Env
+	}
+	if override.Resources != nil {
+		existing.Resources = override.Resources
 	}
 	if override.Runtime != "" {
 		existing.Runtime = override.Runtime
@@ -1640,6 +1739,137 @@ func mergeMCPServerManifests(existing, override types.MCPServerManifest) types.M
 	}
 
 	return existing
+}
+
+// applySecretBindingOverlay copies admin-selected secret bindings from the request
+// onto matching template fields while preserving the template-owned runtime shape.
+func applySecretBindingOverlay(manifest types.MCPServerManifest, overlay types.MCPServerManifest) types.MCPServerManifest {
+	bindingsByEnv := secretBindingsByEnv(overlay.Env, false)
+	for i := range manifest.Env {
+		if binding := bindingsByEnv[manifest.Env[i].Key]; binding != nil {
+			manifest.Env[i].SecretBinding = binding
+			manifest.Env[i].Value = ""
+		}
+	}
+
+	if manifest.RemoteConfig != nil && overlay.RemoteConfig != nil {
+		bindingsByHeader := secretBindingsByHeader(overlay.RemoteConfig.Headers, false)
+		for i := range manifest.RemoteConfig.Headers {
+			if binding := bindingsByHeader[manifest.RemoteConfig.Headers[i].Key]; binding != nil {
+				manifest.RemoteConfig.Headers[i].SecretBinding = binding
+				manifest.RemoteConfig.Headers[i].Value = ""
+			}
+		}
+	}
+
+	return manifest
+}
+
+func rejectCatalogSecretBindingOverrides(manifest types.MCPServerManifest, source *types.MCPServerCatalogEntryManifest, requirePinnedFields bool) *types.ErrHTTP {
+	if source == nil {
+		return nil
+	}
+
+	// Include nil bindings so a present field with no binding is treated as an
+	// attempt to clear a catalog-owned binding. Omitted fields are allowed only
+	// for partial deploy-time overlays, not full update payloads.
+	manifestBindingsByEnv := secretBindingsByEnv(manifest.Env, true)
+	for _, field := range source.Env {
+		if field.SecretBinding == nil {
+			continue
+		}
+		binding, ok := manifestBindingsByEnv[field.Key]
+		if !ok {
+			if requirePinnedFields {
+				return types.NewErrBadRequest("env %q: cannot omit catalog entry secretBinding", field.Key)
+			}
+			continue
+		}
+		if !sameSecretBinding(field.SecretBinding, binding) {
+			return types.NewErrBadRequest("env %q: cannot override catalog entry secretBinding", field.Key)
+		}
+	}
+
+	if source.RemoteConfig == nil || manifest.RemoteConfig == nil {
+		return nil
+	}
+	// Include nil bindings so a present field with no binding is treated as an
+	// attempt to clear a catalog-owned binding. Omitted fields are allowed only
+	// for partial deploy-time overlays, not full update payloads.
+	manifestBindingsByHeader := secretBindingsByHeader(manifest.RemoteConfig.Headers, true)
+	for _, field := range source.RemoteConfig.Headers {
+		if field.SecretBinding == nil {
+			continue
+		}
+		binding, ok := manifestBindingsByHeader[field.Key]
+		if !ok {
+			if requirePinnedFields {
+				return types.NewErrBadRequest("header %q: cannot omit catalog entry secretBinding", field.Key)
+			}
+			continue
+		}
+		if !sameSecretBinding(field.SecretBinding, binding) {
+			return types.NewErrBadRequest("header %q: cannot override catalog entry secretBinding", field.Key)
+		}
+	}
+
+	return nil
+}
+
+// markAdminAddedSecretBindings derives server-owned AdminAdded metadata from the
+// source catalog entry instead of trusting values supplied by UI or API clients.
+func markAdminAddedSecretBindings(manifest *types.MCPServerManifest, source *types.MCPServerCatalogEntryManifest) {
+	var sourceEnv map[string]*types.MCPSecretBinding
+	var sourceHeaders map[string]*types.MCPSecretBinding
+	if source != nil {
+		sourceEnv = secretBindingsByEnv(source.Env, false)
+		if source.RemoteConfig != nil {
+			sourceHeaders = secretBindingsByHeader(source.RemoteConfig.Headers, false)
+		}
+	}
+	for i := range manifest.Env {
+		markAdminAddedSecretBinding(manifest.Env[i].SecretBinding, sourceEnv[manifest.Env[i].Key])
+	}
+	if manifest.RemoteConfig != nil {
+		for i := range manifest.RemoteConfig.Headers {
+			header := manifest.RemoteConfig.Headers[i]
+			markAdminAddedSecretBinding(header.SecretBinding, sourceHeaders[header.Key])
+		}
+	}
+}
+
+func markAdminAddedSecretBinding(binding, sourceBinding *types.MCPSecretBinding) {
+	if binding == nil {
+		return
+	}
+	binding.AdminAdded = !sameSecretBinding(sourceBinding, binding)
+}
+
+func secretBindingsByEnv(fields []types.MCPEnv, includeNil bool) map[string]*types.MCPSecretBinding {
+	bindings := make(map[string]*types.MCPSecretBinding, len(fields))
+	for _, field := range fields {
+		if includeNil || field.SecretBinding != nil {
+			bindings[field.Key] = field.SecretBinding
+		}
+	}
+	return bindings
+}
+
+func secretBindingsByHeader(fields []types.MCPHeader, includeNil bool) map[string]*types.MCPSecretBinding {
+	bindings := make(map[string]*types.MCPSecretBinding, len(fields))
+	for _, field := range fields {
+		if includeNil || field.SecretBinding != nil {
+			bindings[field.Key] = field.SecretBinding
+		}
+	}
+	return bindings
+}
+
+func sameSecretBinding(a, b *types.MCPSecretBinding) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Name == b.Name && a.Key == b.Key
 }
 
 func (m *MCPHandler) CreateServer(req api.Context) error {
@@ -1685,28 +1915,47 @@ func (m *MCPHandler) CreateServer(req api.Context) error {
 	}
 
 	var gitManagedEntry bool
+	var sourceCatalogEntryManifest *types.MCPServerCatalogEntryManifest
 	if input.CatalogEntryID != "" {
 		var catalogEntry v1.MCPServerCatalogEntry
 		if err := req.Get(&catalogEntry, input.CatalogEntryID); err != nil {
 			return err
 		}
+		sourceCatalogEntryManifest = catalogEntry.Spec.Manifest.DeepCopy()
 
-		var (
-			err       error
-			hasAccess bool
-		)
-
-		if catalogEntry.Spec.MCPCatalogName != "" {
-			hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInCatalog(req.User, catalogEntry.Name, catalogEntry.Spec.MCPCatalogName)
-		} else if catalogEntry.Spec.PowerUserWorkspaceID != "" {
-			hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInWorkspace(req.Context(), req.User, catalogEntry.Name, catalogEntry.Spec.PowerUserWorkspaceID)
+		// Validate that the catalog entry type is compatible with the route used.
+		if err := validation.ValidateCatalogEntryForRoute(catalogEntry.Spec.Manifest, catalogID, workspaceID); err != nil {
+			return types.NewErrBadRequest("%v", err)
 		}
-		if err != nil {
+
+		// Verify the entry is visible from this route scope. Workspace routes can deploy
+		// global catalog entries, so this intentionally uses visibility validation.
+		if err := validateEntryVisibleFromScope(catalogEntry, catalogID, workspaceID); err != nil {
 			return err
 		}
 
-		if !hasAccess {
-			return types.NewErrForbidden("user does not have access to MCP server catalog entry")
+		// POST /api/mcp-catalogs/{catalog_id}/servers is admin-only and skips per-entry ACR.
+		// POST /api/mcp-servers and POST /api/workspaces/{workspace_id}/servers must check ACR
+		// because the catalog entry ID comes from the request body and authz middleware cannot
+		// validate per-entry permissions.
+		if catalogID == "" {
+			var (
+				err       error
+				hasAccess bool
+			)
+
+			if catalogEntry.Spec.MCPCatalogName != "" {
+				hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInCatalog(req.User, catalogEntry.Name, catalogEntry.Spec.MCPCatalogName)
+			} else if catalogEntry.Spec.PowerUserWorkspaceID != "" {
+				hasAccess, err = m.acrHelper.UserHasAccessToMCPServerCatalogEntryInWorkspace(req.Context(), req.User, catalogEntry.Name, catalogEntry.Spec.PowerUserWorkspaceID)
+			}
+			if err != nil {
+				return err
+			}
+
+			if !hasAccess {
+				return types.NewErrForbidden("user does not have access to MCP server catalog entry")
+			}
 		}
 
 		// Block server creation if OAuth is required but not configured
@@ -1714,9 +1963,18 @@ func (m *MCPHandler) CreateServer(req api.Context) error {
 			return types.NewErrBadRequest("catalog entry requires OAuth configuration by an administrator before it can be used")
 		}
 
-		manifest, err := serverManifestFromCatalogEntryManifest(req.UserIsAdmin(), false, catalogEntry.Spec.Manifest, input.MCPServerManifest)
+		// For multi-user catalog entries, preserve the catalog entry's runtime shape.
+		// Admins may override single-user catalog entry config.
+		isAdminOverride := req.UserIsAdmin() && catalogEntry.Spec.Manifest.ServerUserType.IsSingleUser()
+		manifest, err := serverManifestFromCatalogEntryManifest(isAdminOverride, false, catalogEntry.Spec.Manifest, input.MCPServerManifest)
 		if err != nil {
 			return err
+		}
+		if req.UserIsAdmin() && catalogID != "" && !catalogEntry.Spec.Manifest.ServerUserType.IsSingleUser() {
+			if err := rejectCatalogSecretBindingOverrides(input.MCPServerManifest, &catalogEntry.Spec.Manifest, false); err != nil {
+				return err
+			}
+			manifest = applySecretBindingOverlay(manifest, input.MCPServerManifest)
 		}
 
 		server.Spec.Manifest = manifest
@@ -1730,13 +1988,16 @@ func (m *MCPHandler) CreateServer(req api.Context) error {
 		return types.NewErrBadRequest("catalogEntryID is required")
 	}
 
-	if err := validation.ValidateServerManifest(server.Spec.Manifest, server.Spec.MCPCatalogID != "" || server.Spec.PowerUserWorkspaceID != ""); err != nil {
+	if err := validation.ValidateServerManifest(req.Context(), server.Spec.Manifest, !server.Spec.IsSingleUser(), ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
 		return types.NewErrBadRequest("validation failed: %v", err)
 	}
-	if err := validation.ValidateSecretBindings(server.Spec.Manifest, gitManagedEntry, m.mcpBackend); err != nil {
+	adminManagedSecretBindings := req.UserIsAdmin() && server.Spec.IsCatalogServer()
+	if adminManagedSecretBindings {
+		markAdminAddedSecretBindings(&server.Spec.Manifest, sourceCatalogEntryManifest)
+	}
+	if err := validation.ValidateSecretBindings(server.Spec.Manifest, gitManagedEntry, adminManagedSecretBindings, m.mcpRuntimeBackend); err != nil {
 		return types.NewErrBadRequest("validation failed: %v", err)
 	}
-
 	addExtractedEnvVars(&server)
 	// Run after extraction so auto-created Required=true entries cover any
 	// template references the user did not pre-declare. This still catches the
@@ -1750,21 +2011,21 @@ func (m *MCPHandler) CreateServer(req api.Context) error {
 	}
 
 	var (
-		cred gptscript.Credential
+		cred gatewaytypes.Credential
 		err  error
 	)
 	if catalogID != "" {
-		cred, err = req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", catalogID, server.Name)}, server.Name)
+		cred, err = req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", catalogID, server.Name)}, server.Name)
 	} else if workspaceID != "" {
-		cred, err = req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", workspaceID, server.Name)}, server.Name)
+		cred, err = req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", workspaceID, server.Name)}, server.Name)
 	} else {
-		cred, err = req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", req.User.GetUID(), server.Name)}, server.Name)
+		cred, err = req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", req.User.GetUID(), server.Name)}, server.Name)
 	}
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -1808,46 +2069,48 @@ func (m *MCPHandler) UpdateServer(req api.Context) error {
 	}
 
 	// Shutdown any server that is using the default credentials.
-	var cred gptscript.Credential
+	var cred gatewaytypes.Credential
 	if catalogID != "" {
-		cred, err = req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", catalogID, existing.Name)}, existing.Name)
+		cred, err = req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", catalogID, existing.Name)}, existing.Name)
 	} else if workspaceID != "" {
-		cred, err = req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", workspaceID, existing.Name)}, existing.Name)
+		cred, err = req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", workspaceID, existing.Name)}, existing.Name)
 	} else {
-		cred, err = req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", req.User.GetUID(), existing.Name)}, existing.Name)
+		cred, err = req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", req.User.GetUID(), existing.Name)}, existing.Name)
 	}
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	}
 
-	// Shutdown the server, even if there is no credential
-	if catalogID != "" {
-		err = m.removeMCPServer(req.Context(), existing)
-	} else if workspaceID != "" {
-		err = m.removeMCPServer(req.Context(), existing)
-	} else {
-		err = m.removeMCPServer(req.Context(), existing)
-	}
-	if err != nil {
-		return err
-	}
-
-	if err := validation.ValidateServerManifest(updated, existing.Spec.MCPCatalogID != "" || existing.Spec.PowerUserWorkspaceID != ""); err != nil {
+	if err := validation.ValidateServerManifest(req.Context(), updated, !existing.Spec.IsSingleUser(), ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
 		return types.NewErrBadRequest("validation failed: %v", err)
 	}
 
 	var gitManagedEntry bool
+	var sourceCatalogEntryManifest *types.MCPServerCatalogEntryManifest
 	if existing.Spec.MCPServerCatalogEntryName != "" {
 		var catalogEntry v1.MCPServerCatalogEntry
 		if err := req.Get(&catalogEntry, existing.Spec.MCPServerCatalogEntryName); err == nil {
 			gitManagedEntry = catalogEntry.IsGitManaged()
+			sourceCatalogEntryManifest = catalogEntry.Spec.Manifest.DeepCopy()
 		}
 	}
-	if err := validation.ValidateSecretBindings(updated, gitManagedEntry, m.mcpBackend); err != nil {
+	adminManagedSecretBindings := req.UserIsAdmin() && existing.Spec.IsCatalogServer()
+	if adminManagedSecretBindings {
+		if err := rejectCatalogSecretBindingOverrides(updated, sourceCatalogEntryManifest, true); err != nil {
+			return err
+		}
+		markAdminAddedSecretBindings(&updated, sourceCatalogEntryManifest)
+	}
+	if err := validation.ValidateSecretBindings(updated, gitManagedEntry, adminManagedSecretBindings, m.mcpRuntimeBackend); err != nil {
 		return types.NewErrBadRequest("validation failed: %v", err)
 	}
 	if err := validation.ValidateTemplateReferences(updated); err != nil {
 		return types.NewErrBadRequest("validation failed: %v", err)
+	}
+
+	// Shutdown the server only after the candidate configuration is known to be valid.
+	if err := m.removeMCPServer(req.Context(), existing); err != nil {
+		return err
 	}
 
 	// Use retry.RetryOnConflict because controllers (e.g. DetectK8sSettingsDrift,
@@ -1876,7 +2139,7 @@ func (m *MCPHandler) UpdateServer(req api.Context) error {
 		return fmt.Errorf("failed to generate slug: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, existing.Spec.Manifest.Env, existing.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, existing.Spec.Manifest.Env, existing.Spec.Manifest.RemoteConfig, cred.Secrets, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -1886,16 +2149,18 @@ func (m *MCPHandler) UpdateServer(req api.Context) error {
 
 func (m *MCPHandler) UpdateServerAlias(req api.Context) error {
 	var (
-		id     = req.PathValue("mcp_server_id")
-		server v1.MCPServer
+		id          = req.PathValue("mcp_server_id")
+		catalogID   = req.PathValue("catalog_id")
+		workspaceID = req.PathValue("workspace_id")
+		server      v1.MCPServer
 	)
 
 	if err := req.Get(&server, id); err != nil {
 		return err
 	}
 
-	if server.Spec.MCPCatalogID != "" {
-		return types.NewErrBadRequest("cannot update alias for a multi-user MCP server")
+	if server.Spec.MCPCatalogID != catalogID || server.Spec.PowerUserWorkspaceID != workspaceID {
+		return types.NewErrNotFound("MCP server not found")
 	}
 
 	var input struct {
@@ -1958,6 +2223,17 @@ func (m *MCPHandler) ConfigureServer(req api.Context) error {
 			return fmt.Errorf("failed to get catalog entry %s: %w", mcpServer.Spec.MCPServerCatalogEntryName, err)
 		}
 
+		var updateServer bool
+		if url := envVars[configURLKey]; url != "" {
+			if err := updateMCPServerURLFromCatalogEntry(req.Context(), &mcpServer, catalogEntry, url, ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
+				return err
+			}
+
+			// The URL is part of user configuration, but it is stored on the MCPServer spec rather than in credentials.
+			delete(envVars, configURLKey)
+			updateServer = true
+		}
+
 		// Check if the catalog entry has a URL template for remote runtime
 		// Templates use ${VARIABLE_NAME} syntax for variable substitution
 		// Example: "https://${DATABRICKS_WORKSPACE_URL}/api/2.0/mcp/genie/${DATABRICKS_GENIE_SPACE_ID}"
@@ -1976,13 +2252,18 @@ func (m *MCPHandler) ConfigureServer(req api.Context) error {
 			}
 			mcpServer.Spec.Manifest.RemoteConfig.URL = finalURL
 
-			if err := validation.ValidateServerManifest(mcpServer.Spec.Manifest, mcpServer.Spec.MCPCatalogID != "" || mcpServer.Spec.PowerUserWorkspaceID != ""); err != nil {
+			if err := validation.ValidateServerManifest(req.Context(), mcpServer.Spec.Manifest, !mcpServer.Spec.IsSingleUser(), ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
 				return types.NewErrBadRequest("validation failed: %v", err)
 			}
 
-			// Save the updated server
+			updateServer = updateServer || mcpServer.Spec.NeedsURL || mcpServer.Spec.Manifest.RemoteConfig.URL != ""
+			mcpServer.Spec.NeedsURL = false
+			mcpServer.Spec.PreviousURL = ""
+		}
+
+		if updateServer {
 			if err := req.Update(&mcpServer); err != nil {
-				return fmt.Errorf("failed to update server with processed URL: %w", err)
+				return fmt.Errorf("failed to update server configuration: %w", err)
 			}
 		}
 	}
@@ -1997,21 +2278,20 @@ func (m *MCPHandler) ConfigureServer(req api.Context) error {
 	}
 
 	// Allow for updating credentials. The only way to update a credential is to delete the existing one and recreate it.
-	if err := m.removeMCPServerAndCred(req.Context(), req.GPTClient, mcpServer, []string{credCtx}); err != nil {
+	if err := m.removeMCPServerAndCred(req.Context(), req.GatewayClient, mcpServer, []string{credCtx}); err != nil {
 		return err
 	}
 
 	sanitizeConfig(envVars, mcpServer.Spec.Manifest)
 
-	if err := req.GPTClient.CreateCredential(req.Context(), gptscript.Credential{
-		Context:  credCtx,
-		ToolName: mcpServer.Name,
-		Type:     gptscript.CredentialTypeTool,
-		Env:      envVars,
+	if err := req.GatewayClient.UpsertCredential(req.Context(), gatewaytypes.Credential{
+		Context: credCtx,
+		Name:    mcpServer.Name,
+		Secrets: envVars,
 	}); err != nil {
 		return fmt.Errorf("failed to create credential: %w", err)
 	}
-	if err := kickMCPServerControllers(req, &mcpServer); err != nil {
+	if err := m.triggerMCPServerControllers(req.Context(), mcpServer.Name); err != nil {
 		return fmt.Errorf("failed to trigger MCP server reconciliation: %w", err)
 	}
 
@@ -2020,7 +2300,7 @@ func (m *MCPHandler) ConfigureServer(req api.Context) error {
 		return fmt.Errorf("failed to generate slug: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, mcpServer.Spec.Manifest.Env, mcpServer.Spec.Manifest.RemoteConfig, envVars)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, mcpServer.Spec.Manifest.Env, mcpServer.Spec.Manifest.RemoteConfig, envVars, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -2045,7 +2325,7 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 	}
 
 	// Wait for the composite server's child MCP servers and instances to match it's current runtime configuration.
-	compositeServer, err := m.waitForCompositeReady(req, compositeServer, 5*time.Second)
+	compositeServer, err := waitForCompositeReady(req, compositeServer, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("failed to wait for composite server to be ready for configuration: %w", err)
 	}
@@ -2060,7 +2340,7 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 	}
 
 	// Build an index of existing servers and their credential contexts
-	// This lets us get/set the GPTScript credential for each server
+	// This lets us get/set the credential for each server
 	existingServers := make(map[string]v1.MCPServer, len(componentServers.Items))
 	for _, server := range componentServers.Items {
 		if id := server.Spec.MCPServerCatalogEntryName; id != "" {
@@ -2085,8 +2365,8 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 
 	var (
 		manifestChanged   bool
-		oldManifestHash   = hash.Digest(compositeServer.Spec.Manifest)
-		componentCreds    = make(map[string]gptscript.Credential, len(existingServers))
+		oldManifestHash   = utils.Digest(compositeServer.Spec.Manifest)
+		componentCreds    = make(map[string]gatewaytypes.Credential, len(existingServers))
 		componentInstance = make(map[string]v1.MCPServerInstance, len(existingInstances))
 	)
 	for i, component := range compositeServer.Spec.Manifest.CompositeConfig.ComponentServers {
@@ -2109,11 +2389,10 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 		}
 
 		if instance, instanceExists := existingInstances[componentID]; instanceExists && !component.Disabled {
-			componentCreds[componentID] = gptscript.Credential{
-				Context:  MCPServerInstanceCredentialContext(instance),
-				ToolName: instance.Name,
-				Type:     gptscript.CredentialTypeTool,
-				Env:      config.Config,
+			componentCreds[componentID] = gatewaytypes.Credential{
+				Context: MCPServerInstanceCredentialContext(instance),
+				Name:    instance.Name,
+				Secrets: config.Config,
 			}
 			componentInstance[componentID] = instance
 		}
@@ -2130,14 +2409,24 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 					remoteConfig.URL = finalURL
 				} else if remoteConfig.Hostname != "" {
 					remoteConfig.URL = config.URL
+					if remoteConfig.URL != "" && !strings.HasPrefix(remoteConfig.URL, "http") {
+						remoteConfig.URL = "https://" + remoteConfig.URL
+					}
 				}
 
 				if remoteConfig.URL != originalURL {
 					// Capture and validate the changes
 					component.Manifest.RemoteConfig = remoteConfig
-					if err := validation.ValidateServerManifest(component.Manifest, false); err != nil {
+					if err := validation.ValidateServerManifest(req.Context(), component.Manifest, false, ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
 						return fmt.Errorf("failed to validate server manifest %w", err)
 					}
+					server.Spec.Manifest = component.Manifest
+					server.Spec.NeedsURL = false
+					server.Spec.PreviousURL = ""
+					if err := req.Update(&server); err != nil {
+						return fmt.Errorf("failed to update component server URL configuration: %w", err)
+					}
+					existingServers[componentID] = server
 
 					// Mark the composite manifest as changed
 					manifestChanged = true
@@ -2145,11 +2434,10 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 			}
 
 			// Capture the updated credential
-			componentCreds[componentID] = gptscript.Credential{
-				Context:  fmt.Sprintf("%s-%s", req.User.GetUID(), server.Name),
-				ToolName: server.Name,
-				Type:     gptscript.CredentialTypeTool,
-				Env:      config.Config,
+			componentCreds[componentID] = gatewaytypes.Credential{
+				Context: fmt.Sprintf("%s-%s", req.User.GetUID(), server.Name),
+				Name:    server.Name,
+				Secrets: config.Config,
 			}
 		}
 
@@ -2163,14 +2451,14 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 	for id, cred := range componentCreds {
 		id, cred := id, cred // Rescope variables for closure
 		g.Go(func() error {
-			modified, err := ensureCredential(ctx, req.GPTClient, cred)
+			modified, err := ensureCredential(ctx, req.GatewayClient, cred)
 			if err != nil {
 				return fmt.Errorf("failed to ensure credential for component %s: %w", id, err)
 			}
 
 			if modified {
 				if instance, ok := componentInstance[id]; ok {
-					_, serverConfig, err := serverFromMCPServerInstance(req, instance)
+					_, serverConfig, _, err := serverFromMCPServerInstance(req, instance, m.secretBindingAllowedLabel, false)
 					if err == nil {
 						// Best effort
 						if err = m.mcpSessionManager.CloseClient(ctx, serverConfig, "default"); err != nil {
@@ -2193,7 +2481,7 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 	}
 	for id := range componentCreds {
 		if server, ok := existingServers[id]; ok {
-			if err := kickMCPServerControllers(req, &server); err != nil {
+			if err := m.triggerMCPServerControllers(req.Context(), server.Name); err != nil {
 				return fmt.Errorf("failed to trigger component MCP server reconciliation: %w", err)
 			}
 		}
@@ -2207,14 +2495,14 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 		}
 
 		// Wait for the update to be applied across all component servers
-		compositeServer, err = m.waitForCompositeReady(req, compositeServer, 30)
+		compositeServer, err = waitForCompositeReady(req, compositeServer, 30*time.Second)
 		if err != nil {
 			return fmt.Errorf("failed to wait for composite server to be ready for configuration: %w", err)
 		}
 	}
 
 	// Re-resolve the latest components to pick up latest config
-	components, err := resolveCompositeComponents(req, compositeServer)
+	components, err := resolveCompositeComponents(req, compositeServer, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve component servers: %w", err)
 	}
@@ -2224,20 +2512,19 @@ func (m *MCPHandler) configureCompositeServer(req api.Context, compositeServer v
 		return fmt.Errorf("failed to generate slug: %w", err)
 	}
 
-	return req.Write(ConvertMCPServer(compositeServer, nil, m.serverURL, slug, components...))
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, compositeServer.Spec.Manifest.Env, compositeServer.Spec.Manifest.RemoteConfig, nil, m.secretBindingAllowedLabel)
+	if err != nil {
+		return fmt.Errorf("failed to resolve secret bindings: %w", err)
+	}
+
+	return req.Write(ConvertMCPServer(compositeServer, mergedEnv, m.serverURL, slug, components...))
 }
 
-func kickMCPServerControllers(req api.Context, server *v1.MCPServer) error {
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		if err := req.Get(server, server.Name); err != nil {
-			return err
-		}
-		if server.Annotations == nil {
-			server.Annotations = make(map[string]string, 1)
-		}
-		server.Annotations["obot.obot.ai/configured-at"] = metav1.Now().Format(time.RFC3339)
-		return req.Update(server)
-	})
+func (m *MCPHandler) triggerMCPServerControllers(ctx context.Context, serverName string) error {
+	if m.controllerBackend == nil {
+		return fmt.Errorf("MCP server controller backend is not configured")
+	}
+	return m.controllerBackend.Trigger(ctx, v1.SchemeGroupVersion.WithKind("MCPServer"), serverName, 0)
 }
 
 func sanitizeConfig(config map[string]string, manifest types.MCPServerManifest) {
@@ -2268,6 +2555,16 @@ func sanitizeConfig(config map[string]string, manifest types.MCPServerManifest) 
 			delete(config, key)
 		}
 	}
+}
+
+func sanitizedConfigCopy(config map[string]string, manifest types.MCPServerManifest) map[string]string {
+	if config == nil {
+		return nil
+	}
+	result := make(map[string]string, len(config))
+	maps.Copy(result, config)
+	sanitizeConfig(result, manifest)
+	return result
 }
 
 // applyURLTemplate applies a URL template with environment variables
@@ -2316,7 +2613,7 @@ func (m *MCPHandler) DeconfigureServer(req api.Context) error {
 		credCtx = fmt.Sprintf("%s-%s", req.User.GetUID(), mcpServer.Name)
 	}
 
-	if err := m.removeMCPServerAndCred(req.Context(), req.GPTClient, mcpServer, []string{credCtx}); err != nil {
+	if err := m.removeMCPServerAndCred(req.Context(), req.GatewayClient, mcpServer, []string{credCtx}); err != nil {
 		return err
 	}
 
@@ -2340,7 +2637,7 @@ func (m *MCPHandler) deconfigureCompositeServer(req api.Context, compositeServer
 	for _, component := range componentServers.Items {
 		addExtractedEnvVars(&component)
 
-		if err := m.removeMCPServerAndCred(req.Context(), req.GPTClient, component, []string{fmt.Sprintf("%s-%s", req.User.GetUID(), component.Name)}); err != nil {
+		if err := m.removeMCPServerAndCred(req.Context(), req.GatewayClient, component, []string{fmt.Sprintf("%s-%s", req.User.GetUID(), component.Name)}); err != nil {
 			return err
 		}
 	}
@@ -2354,10 +2651,10 @@ func (m *MCPHandler) deconfigureCompositeServer(req api.Context, compositeServer
 		return fmt.Errorf("failed to list component instances: %w", err)
 	}
 	for _, instance := range componentInstances.Items {
-		if err := DeleteCredentialIfExists(req.Context(), req.GPTClient, []string{MCPServerInstanceCredentialContext(instance)}, instance.Name); err != nil {
+		if err := DeleteCredentialIfExists(req.Context(), req.GatewayClient, []string{MCPServerInstanceCredentialContext(instance)}, instance.Name); err != nil {
 			return fmt.Errorf("failed to delete component instance configuration %s: %w", instance.Name, err)
 		}
-		_, serverConfig, err := serverFromMCPServerInstance(req, instance)
+		_, serverConfig, _, err := serverFromMCPServerInstance(req, instance, m.secretBindingAllowedLabel, false)
 		if err == nil {
 			// Best effort
 			if err = m.mcpSessionManager.CloseClient(req.Context(), serverConfig, "default"); err != nil {
@@ -2372,7 +2669,7 @@ func (m *MCPHandler) deconfigureCompositeServer(req api.Context, compositeServer
 		scope   = req.User.GetUID()
 		credCtx = fmt.Sprintf("%s-%s", scope, compositeServer.Name)
 	)
-	if err := m.removeMCPServerAndCred(req.Context(), req.GPTClient, compositeServer, []string{credCtx}); err != nil {
+	if err := m.removeMCPServerAndCred(req.Context(), req.GatewayClient, compositeServer, []string{credCtx}); err != nil {
 		return err
 	}
 
@@ -2415,11 +2712,11 @@ func (m *MCPHandler) Reveal(req api.Context) error {
 	}
 
 	// Non-composite: return flat env
-	cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, mcpServer.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, mcpServer.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	} else if err == nil {
-		return req.Write(cred.Env)
+		return req.Write(sanitizedConfigCopy(cred.Secrets, mcpServer.Spec.Manifest))
 	}
 
 	return types.NewErrNotFound("no credential found for %q", mcpServer.Name)
@@ -2466,17 +2763,17 @@ func (m *MCPHandler) revealCompositeServer(req api.Context, compositeServer v1.M
 
 	// For each component, reveal its credential context and URL
 	for _, component := range componentServers.Items {
-		cred, err := req.GPTClient.RevealCredential(
+		cred, err := req.GatewayClient.RevealCredential(
 			req.Context(),
 			[]string{fmt.Sprintf("%s-%s", req.User.GetUID(), component.Name)},
 			component.Name,
 		)
-		if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 			return fmt.Errorf("failed to find credential for component %s: %w", component.Name, err)
 		}
 
 		cfg := map[string]string{}
-		for k, v := range cred.Env {
+		for k, v := range sanitizedConfigCopy(cred.Secrets, component.Spec.Manifest) {
 			if v != "" {
 				cfg[k] = v
 			}
@@ -2496,18 +2793,18 @@ func (m *MCPHandler) revealCompositeServer(req api.Context, compositeServer v1.M
 	}
 
 	for _, instance := range componentInstances.Items {
-		cred, err := req.GPTClient.RevealCredential(
+		cred, err := req.GatewayClient.RevealCredential(
 			req.Context(),
 			[]string{MCPServerInstanceCredentialContext(instance)},
 			instance.Name,
 		)
-		if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 			return fmt.Errorf("failed to find credential for component instance %s: %w", instance.Name, err)
 		}
 
 		mcpServerID := instance.Spec.MCPServerName
 		result[mcpServerID] = componentConfig{
-			Config:   cred.Env,
+			Config:   cred.Secrets,
 			Disabled: disabledComponents[mcpServerID],
 		}
 	}
@@ -2526,7 +2823,7 @@ func (m *MCPHandler) revealCompositeServer(req api.Context, compositeServer v1.M
 	return req.Write(map[string]any{"componentConfigs": result})
 }
 
-func toolsForServer(ctx context.Context, mcpSessionManager *mcp.SessionManager, server v1.MCPServer, serverConfig mcp.ServerConfig, allowedTools []string) ([]types.MCPServerTool, error) {
+func toolsForServer(ctx context.Context, mcpSessionManager *mcp.SessionManager, server v1.MCPServer, serverConfig mcp.ServerConfig) ([]types.MCPServerTool, error) {
 	gTools, err := mcpSessionManager.ListTools(ctx, serverConfig)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -2540,10 +2837,13 @@ func toolsForServer(ctx context.Context, mcpSessionManager *mcp.SessionManager, 
 		return nil, err
 	}
 
-	return mcp.ConvertTools(gTools, allowedTools, server.Spec.UnsupportedTools)
+	return mcp.ConvertTools(gTools, server.Spec.UnsupportedTools)
 }
 
 func (m *MCPHandler) removeMCPServer(ctx context.Context, mcpServer v1.MCPServer) error {
+	if m.shutdownMCPServer != nil {
+		return m.shutdownMCPServer(mcpServer.Name)
+	}
 	if err := m.mcpSessionManager.ShutdownServer(ctx, mcpServer.Name); err != nil {
 		return fmt.Errorf("failed to shutdown server: %w", err)
 	}
@@ -2551,9 +2851,9 @@ func (m *MCPHandler) removeMCPServer(ctx context.Context, mcpServer v1.MCPServer
 	return nil
 }
 
-func (m *MCPHandler) removeMCPServerAndCred(ctx context.Context, gptClient *gptscript.GPTScript, mcpServer v1.MCPServer, credCtx []string) error {
+func (m *MCPHandler) removeMCPServerAndCred(ctx context.Context, gatewayClient *gateway.Client, mcpServer v1.MCPServer, credCtx []string) error {
 	// Delete credential if it exists
-	if err := DeleteCredentialIfExists(ctx, gptClient, credCtx, mcpServer.Name); err != nil {
+	if err := DeleteCredentialIfExists(ctx, gatewayClient, credCtx, mcpServer.Name); err != nil {
 		return err
 	}
 
@@ -2636,50 +2936,64 @@ func addExtractedEnvVars(server *v1.MCPServer) {
 
 // addExtractedEnvVarsToCatalogEntry extracts and adds environment variables to the catalog entry manifest
 func addExtractedEnvVarsToCatalogEntry(entry *v1.MCPServerCatalogEntry) {
+	addExtractedEnvVarsToCatalogEntryManifest(&entry.Spec.Manifest)
+}
+
+func addExtractedEnvVarsToCatalogEntryManifest(manifest *types.MCPServerCatalogEntryManifest) {
+	if manifest == nil {
+		return
+	}
+	if manifest.Runtime == types.RuntimeComposite && manifest.CompositeConfig != nil {
+		for i := range manifest.CompositeConfig.ComponentServers {
+			addExtractedEnvVarsToCatalogEntryManifest(&manifest.CompositeConfig.ComponentServers[i].Manifest)
+		}
+		return
+	}
+
 	// Keep track of existing env vars in the manifest to avoid duplicates
 	existing := make(map[string]struct{})
-	for _, env := range entry.Spec.Manifest.Env {
+	for _, env := range manifest.Env {
 		existing[env.Key] = struct{}{}
 	}
 
 	// Extract variables based on runtime type
 	var toExtract []string
 
-	switch entry.Spec.Manifest.Runtime {
+	switch manifest.Runtime {
 	case types.RuntimeUVX:
-		if entry.Spec.Manifest.UVXConfig != nil {
-			toExtract = append(toExtract, entry.Spec.Manifest.UVXConfig.Command)
-			if len(entry.Spec.Manifest.UVXConfig.Args) > 0 {
-				toExtract = append(toExtract, entry.Spec.Manifest.UVXConfig.Args...)
+		if manifest.UVXConfig != nil {
+			toExtract = append(toExtract, manifest.UVXConfig.Command)
+			if len(manifest.UVXConfig.Args) > 0 {
+				toExtract = append(toExtract, manifest.UVXConfig.Args...)
 			}
 		}
 	case types.RuntimeNPX:
-		if entry.Spec.Manifest.NPXConfig != nil && len(entry.Spec.Manifest.NPXConfig.Args) > 0 {
-			toExtract = append(toExtract, entry.Spec.Manifest.NPXConfig.Args...)
+		if manifest.NPXConfig != nil && len(manifest.NPXConfig.Args) > 0 {
+			toExtract = append(toExtract, manifest.NPXConfig.Args...)
 		}
 	case types.RuntimeContainerized:
-		if entry.Spec.Manifest.ContainerizedConfig != nil {
-			toExtract = append(toExtract, entry.Spec.Manifest.ContainerizedConfig.Command)
-			if len(entry.Spec.Manifest.ContainerizedConfig.Args) > 0 {
-				toExtract = append(toExtract, entry.Spec.Manifest.ContainerizedConfig.Args...)
+		if manifest.ContainerizedConfig != nil {
+			toExtract = append(toExtract, manifest.ContainerizedConfig.Command)
+			if len(manifest.ContainerizedConfig.Args) > 0 {
+				toExtract = append(toExtract, manifest.ContainerizedConfig.Args...)
 			}
 		}
 	case types.RuntimeRemote:
-		if entry.Spec.Manifest.RemoteConfig != nil {
+		if manifest.RemoteConfig != nil {
 			// Add the existing headers to the existing map.
-			for _, header := range entry.Spec.Manifest.RemoteConfig.Headers {
+			for _, header := range manifest.RemoteConfig.Headers {
 				existing[header.Key] = struct{}{}
 			}
 
-			toExtract = append(toExtract, entry.Spec.Manifest.RemoteConfig.URLTemplate)
+			toExtract = append(toExtract, manifest.RemoteConfig.URLTemplate)
 		}
 	}
 
 	for _, v := range toExtract {
 		for _, env := range extractEnvVars(v) {
 			if _, exists := existing[env]; !exists {
-				if entry.Spec.Manifest.Runtime != types.RuntimeRemote {
-					entry.Spec.Manifest.Env = append(entry.Spec.Manifest.Env, types.MCPEnv{
+				if manifest.Runtime != types.RuntimeRemote {
+					manifest.Env = append(manifest.Env, types.MCPEnv{
 						MCPHeader: types.MCPHeader{
 							Name:        env,
 							Key:         env,
@@ -2688,8 +3002,8 @@ func addExtractedEnvVarsToCatalogEntry(entry *v1.MCPServerCatalogEntry) {
 							Required:    true,
 						},
 					})
-				} else if entry.Spec.Manifest.RemoteConfig != nil {
-					entry.Spec.Manifest.RemoteConfig.Headers = append(entry.Spec.Manifest.RemoteConfig.Headers, types.MCPHeader{
+				} else if manifest.RemoteConfig != nil {
+					manifest.RemoteConfig.Headers = append(manifest.RemoteConfig.Headers, types.MCPHeader{
 						Name:        env,
 						Key:         env,
 						Description: "Automatically detected variable",
@@ -2742,10 +3056,13 @@ func ConvertMCPServer(server v1.MCPServer, credEnv map[string]string, serverURL,
 	}
 
 	var connectURL string
-	// Only single-user servers get a connect URL.
-	// Multi-user servers have connect URLs on the MCPServerInstances instead.
-	if server.Spec.MCPCatalogID == "" {
-		connectURL = system.MCPConnectURL(serverURL, slug)
+	if serverURL != "" {
+		if server.Spec.IsSingleUser() {
+			connectURL = system.MCPConnectURL(serverURL, slug)
+		} else {
+			// Multi-user servers expose a default connect URL that auto-provisions an instance on first use.
+			connectURL = system.MCPConnectURL(serverURL, server.Name)
+		}
 	}
 
 	conditions := make([]types.DeploymentCondition, 0, len(server.Status.DeploymentConditions))
@@ -2790,6 +3107,12 @@ func ConvertMCPServer(server v1.MCPServer, credEnv map[string]string, serverURL,
 		NanobotAgentID:              server.Spec.NanobotAgentID,
 	}
 
+	if server.Spec.IsSingleUser() {
+		converted.ServerUserType = types.ServerUserTypeSingleUser
+	} else {
+		converted.ServerUserType = types.ServerUserTypeMultiUser
+	}
+
 	// For composite servers, also consider component configuration if provided
 	if server.Spec.Manifest.Runtime == types.RuntimeComposite &&
 		server.Spec.Manifest.CompositeConfig != nil && len(components) > 0 {
@@ -2797,6 +3120,12 @@ func ConvertMCPServer(server v1.MCPServer, credEnv map[string]string, serverURL,
 			componentServers   = server.Spec.Manifest.CompositeConfig.ComponentServers
 			disabledComponents = make(map[string]bool, len(componentServers))
 		)
+		if credEnv != nil {
+			converted.MissingRequiredEnvVars, converted.MissingRequiredHeaders = secretBoundMissingConfig(converted)
+		} else {
+			converted.MissingRequiredEnvVars = nil
+			converted.MissingRequiredHeaders = nil
+		}
 		for _, comp := range componentServers {
 			if id := comp.ComponentID(); id != "" {
 				disabledComponents[id] = comp.Disabled
@@ -2808,12 +3137,112 @@ func ConvertMCPServer(server v1.MCPServer, credEnv map[string]string, serverURL,
 				continue
 			}
 
+			missingEnvVars, missingHeaders := secretBoundMissingConfig(component)
+			converted.MissingRequiredEnvVars = append(converted.MissingRequiredEnvVars, missingEnvVars...)
+			converted.MissingRequiredHeaders = append(converted.MissingRequiredHeaders, missingHeaders...)
 			converted.Configured = false
-			break
 		}
 	}
 
 	return converted
+}
+
+func ConfigurationTargetForConnectID(req api.Context, id, serverURL, secretBindingAllowedLabel string, validationOptions validation.Options) (*types.MCPServer, *types.MCPServerInstance, error) {
+	server, instance, err := mcpServerOrInstanceFromConnectURL(req, id, secretBindingAllowedLabel, validationOptions)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if instance.Name != "" {
+		credEnv, err := mcpServerInstanceCredEnv(req, instance)
+		if err != nil {
+			return nil, nil, err
+		}
+		slug, err := SlugForMCPServerInstance(req.Context(), req.Storage, instance)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to determine MCP server instance slug: %w", err)
+		}
+		converted := ConvertMCPServerInstance(instance, credEnv, serverURL, slug)
+		return nil, &converted, nil
+	}
+
+	credEnv, err := credentialEnvForMCPServer(req, server, secretBindingAllowedLabel)
+	if err != nil {
+		return nil, nil, err
+	}
+	slug, err := SlugForMCPServer(req.Context(), req.Storage, server, req.User.GetUID(), server.Spec.MCPCatalogID, server.Spec.PowerUserWorkspaceID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to determine MCP server slug: %w", err)
+	}
+
+	var components []types.MCPServer
+	if server.Spec.Manifest.Runtime == types.RuntimeComposite {
+		components, err = resolveCompositeComponents(req, server, secretBindingAllowedLabel)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	converted := ConvertMCPServer(server, credEnv, serverURL, slug, components...)
+	return &converted, nil, nil
+}
+
+func credentialEnvForMCPServer(req api.Context, server v1.MCPServer, secretBindingAllowedLabel string) (map[string]string, error) {
+	var credCtxs []string
+	switch {
+	case server.Spec.MCPCatalogID != "":
+		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name))
+	case server.Spec.PowerUserWorkspaceID != "":
+		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name))
+	default:
+		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name))
+	}
+
+	addExtractedEnvVars(&server)
+
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), credCtxs, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
+		return nil, fmt.Errorf("failed to find credential: %w", err)
+	}
+
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, secretBindingAllowedLabel)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve secret bindings: %w", err)
+	}
+
+	return mergedEnv, nil
+}
+
+func secretBoundMissingConfig(server types.MCPServer) (missingEnvVars, missingHeaders []string) {
+	missingEnvKeys := make(map[string]struct{}, len(server.MissingRequiredEnvVars))
+	for _, key := range server.MissingRequiredEnvVars {
+		missingEnvKeys[key] = struct{}{}
+	}
+	for _, env := range server.MCPServerManifest.Env {
+		if env.SecretBinding == nil {
+			continue
+		}
+		if _, ok := missingEnvKeys[env.Key]; ok {
+			missingEnvVars = append(missingEnvVars, env.Key)
+		}
+	}
+
+	missingHeaderKeys := make(map[string]struct{}, len(server.MissingRequiredHeaders))
+	for _, key := range server.MissingRequiredHeaders {
+		missingHeaderKeys[key] = struct{}{}
+	}
+	if server.MCPServerManifest.RemoteConfig != nil {
+		for _, header := range server.MCPServerManifest.RemoteConfig.Headers {
+			if header.SecretBinding == nil {
+				continue
+			}
+			if _, ok := missingHeaderKeys[header.Key]; ok {
+				missingHeaders = append(missingHeaders, header.Key)
+			}
+		}
+	}
+
+	return missingEnvVars, missingHeaders
 }
 
 func convertOAuthMetadata(metadata *v1.OAuthMetadata) *types.OAuthMetadata {
@@ -2821,12 +3250,19 @@ func convertOAuthMetadata(metadata *v1.OAuthMetadata) *types.OAuthMetadata {
 		return nil
 	}
 
+	registration := metadata.ClientRegistration.Raw
+	if metadata.ClientIDMetadataDocumentSupported {
+		registration = nil
+	}
+
 	return &types.OAuthMetadata{
-		ProtectedResourceURL:        metadata.ProtectedResourceURL,
-		AuthorizationServerURL:      metadata.AuthorizationServerURL,
-		ProtectedResourceMetadata:   metadata.ProtectedResourceMetadata,
-		AuthorizationServerMetadata: metadata.AuthorizationServerMetadata,
-		DynamicClientRegistration:   metadata.DynamicClientRegistration,
+		ProtectedResourceURL:              metadata.ProtectedResourceURL,
+		AuthorizationServerURL:            metadata.AuthorizationServerURL,
+		ProtectedResourceMetadata:         metadata.ProtectedResourceMetadata.Raw,
+		AuthorizationServerMetadata:       metadata.AuthorizationServerMetadata.Raw,
+		DynamicClientRegistration:         metadata.DynamicClientRegistration,
+		ClientRegistration:                registration,
+		ClientIDMetadataDocumentSupported: metadata.ClientIDMetadataDocumentSupported,
 	}
 }
 
@@ -2853,7 +3289,7 @@ func SlugForMCPServer(ctx context.Context, client kclient.Client, server v1.MCPS
 	}
 
 	slug := server.Spec.MCPServerCatalogEntryName
-	if shouldHaveUnique || server.Spec.MCPServerCatalogEntryName == "" || server.Spec.Manifest.Runtime == types.RuntimeComposite {
+	if shouldHaveUnique || server.Spec.MCPServerCatalogEntryName == "" {
 		slug = server.Name
 	}
 
@@ -2862,7 +3298,7 @@ func SlugForMCPServer(ctx context.Context, client kclient.Client, server v1.MCPS
 
 // resolveCompositeComponents lists components of a composite MCP server, reveals their credentials, and
 // converts them to the public API type.
-func resolveCompositeComponents(req api.Context, composite v1.MCPServer) ([]types.MCPServer, error) {
+func resolveCompositeComponents(req api.Context, composite v1.MCPServer, secretBindingAllowedLabel string) ([]types.MCPServer, error) {
 	var (
 		componentServers    v1.MCPServerList
 		componentInstances  v1.MCPServerInstanceList
@@ -2884,13 +3320,13 @@ func resolveCompositeComponents(req api.Context, composite v1.MCPServer) ([]type
 	}
 
 	for _, component := range componentServers.Items {
-		cred, err := req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", component.Spec.UserID, component.Name)}, component.Name)
-		if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", component.Spec.UserID, component.Name)}, component.Name)
+		if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 			return nil, fmt.Errorf("failed to reveal credential for component %s: %w", component.Name, err)
 		}
 
 		addExtractedEnvVars(&component)
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, component.Spec.Manifest.Env, component.Spec.Manifest.RemoteConfig, cred.Env)
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, component.Spec.Manifest.Env, component.Spec.Manifest.RemoteConfig, cred.Secrets, secretBindingAllowedLabel)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve secret bindings for component %s: %w", component.Name, err)
 		}
@@ -2954,14 +3390,14 @@ func (m *MCPHandler) ListServersFromAllSources(req api.Context) error {
 
 	var credCtxs []string
 	for _, server := range allowedServers {
-		if server.Spec.MCPCatalogID != "" {
+		if server.Spec.IsCatalogServer() {
 			credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name))
-		} else if server.Spec.PowerUserWorkspaceID != "" {
+		} else if server.Spec.IsPowerUserWorkspaceServer() {
 			credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name))
 		}
 	}
 
-	creds, err := req.GPTClient.ListCredentials(req.Context(), gptscript.ListCredentialsOptions{
+	creds, err := req.GatewayClient.ListCredentials(req.Context(), gateway.ListCredentialsOptions{
 		CredentialContexts: credCtxs,
 	})
 	if err != nil {
@@ -2970,12 +3406,12 @@ func (m *MCPHandler) ListServersFromAllSources(req api.Context) error {
 
 	credMap := make(map[string]map[string]string, len(creds))
 	for _, cred := range creds {
-		if _, ok := credMap[cred.ToolName]; !ok {
-			c, err := req.GPTClient.RevealCredential(req.Context(), []string{cred.Context}, cred.ToolName)
-			if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		if _, ok := credMap[cred.Name]; !ok {
+			c, err := req.GatewayClient.RevealCredential(req.Context(), []string{cred.Context}, cred.Name)
+			if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 				return fmt.Errorf("failed to find credential: %w", err)
 			}
-			credMap[cred.ToolName] = c.Env
+			credMap[cred.Name] = c.Secrets
 		}
 	}
 
@@ -3011,13 +3447,13 @@ func (m *MCPHandler) ListServersFromAllSources(req api.Context) error {
 		// Resolve components via helper for composite servers
 		var components []types.MCPServer
 		if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-			components, err = resolveCompositeComponents(req, server)
+			components, err = resolveCompositeComponents(req, server, m.secretBindingAllowedLabel)
 			if err != nil {
 				log.Warnf("failed to resolve composite components for server %s: %v", server.Name, err)
 				return err
 			}
 		}
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name])
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name], m.secretBindingAllowedLabel)
 		if err != nil {
 			return fmt.Errorf("failed to resolve secret bindings for server %s: %w", server.Name, err)
 		}
@@ -3038,41 +3474,20 @@ func (m *MCPHandler) GetServerFromAllSources(req api.Context) error {
 		return err
 	}
 
-	// Check if server is from default catalog or workspace
-	if server.Spec.MCPCatalogID != system.DefaultCatalog && server.Spec.PowerUserWorkspaceID == "" {
+	if server.Spec.IsSingleUser() {
 		return types.NewErrNotFound("MCP server not found")
-	}
-
-	// Authorization check.
-	if !req.UserIsAdmin() {
-		var (
-			hasAccess bool
-			err       error
-		)
-
-		if server.Spec.MCPCatalogID != "" {
-			hasAccess, err = m.acrHelper.UserHasAccessToMCPServerInCatalog(req.User, server.Name, server.Spec.MCPCatalogID)
-		} else if server.Spec.PowerUserWorkspaceID != "" {
-			hasAccess, err = m.acrHelper.UserHasAccessToMCPServerInWorkspace(req.User, server.Name, server.Spec.PowerUserWorkspaceID, server.Spec.UserID)
-		}
-		if err != nil {
-			return err
-		}
-		if !hasAccess {
-			return types.NewErrForbidden("user is not authorized to access this MCP server")
-		}
 	}
 
 	// Get credential context based on server scoping
 	var credCtxs []string
-	if server.Spec.MCPCatalogID != "" {
+	if server.Spec.IsCatalogServer() {
 		credCtxs = []string{fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name)}
-	} else if server.Spec.PowerUserWorkspaceID != "" {
+	} else if server.Spec.IsPowerUserWorkspaceServer() {
 		credCtxs = []string{fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name)}
 	}
 
-	cred, err := req.GPTClient.RevealCredential(req.Context(), credCtxs, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), credCtxs, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	}
 
@@ -3090,12 +3505,12 @@ func (m *MCPHandler) GetServerFromAllSources(req api.Context) error {
 		// Don't fail if catalog entry is missing, just continue without preview
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
 
-	slug, err := SlugForMCPServer(req.Context(), req.Storage, server, req.User.GetUID(), system.DefaultCatalog, server.Spec.PowerUserWorkspaceID)
+	slug, err := SlugForMCPServer(req.Context(), req.Storage, server, req.User.GetUID(), server.Spec.MCPCatalogID, server.Spec.PowerUserWorkspaceID)
 	if err != nil {
 		return fmt.Errorf("failed to generate slug: %w", err)
 	}
@@ -3125,13 +3540,21 @@ func (m *MCPHandler) ClearOAuthCredentials(req api.Context) error {
 		}
 	}
 
+	if err := m.triggerMCPServerControllers(req.Context(), server.Name); err != nil {
+		return fmt.Errorf("failed to trigger MCP server reconciliation: %w", err)
+	}
+
 	req.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
 func (m *MCPHandler) GetServerDetails(req api.Context) error {
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
+		return err
+	}
+
+	if err := validateServerScope(req, server); err != nil {
 		return err
 	}
 
@@ -3177,17 +3600,18 @@ func (m *MCPHandler) GetServerDetails(req api.Context) error {
 }
 
 func (m *MCPHandler) RestartServerDeployment(req api.Context) error {
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
+		return err
+	}
+
+	if err := validateServerScope(req, server); err != nil {
 		return err
 	}
 
 	if !req.UserIsAdmin() {
 		// Allow users to restart their own single-user servers.
-		userOwnsServer := server.Spec.UserID == req.User.GetUID() &&
-			server.Spec.MCPCatalogID == "" &&
-			server.Spec.PowerUserWorkspaceID == ""
-
+		userOwnsServer := server.Spec.IsOwnedBy(req.User.GetUID()) && server.Spec.IsSingleUser()
 		if !userOwnsServer {
 			// Fall back to workspace-based authorization
 			workspaceID := req.PathValue("workspace_id")
@@ -3243,7 +3667,7 @@ func (m *MCPHandler) RestartServerDeployment(req api.Context) error {
 				continue
 			}
 
-			componentConfig, err := serverConfigForAction(req, component)
+			componentConfig, _, err := serverConfigForAction(req, component, m.secretBindingAllowedLabel, false)
 			if err != nil {
 				return err
 			}
@@ -3319,8 +3743,10 @@ func (m *MCPHandler) CheckK8sSettingsStatus(req api.Context) error {
 		return err
 	}
 
-	// Compute current K8s settings hash
-	currentHash := mcp.ComputeK8sSettingsHash(k8sSettings.Spec)
+	currentHash, err := m.currentK8sSettingsHash(req, k8sSettings.Spec, server)
+	if err != nil {
+		return err
+	}
 
 	// Compare deployed hash with current hash
 	needsUpdate := deployedHash != currentHash
@@ -3341,10 +3767,7 @@ func (m *MCPHandler) CheckK8sSettingsStatus(req api.Context) error {
 
 // RedeployWithK8sSettings redeploys a server with the current K8s settings
 func (m *MCPHandler) RedeployWithK8sSettings(req api.Context) error {
-	switch m.mcpBackend {
-	case "kubernetes", "k8s":
-		// Supported
-	default:
+	if !mcp.IsKubernetesBackend(m.mcpRuntimeBackend) {
 		return types.NewErrBadRequest("Redeployment with K8s settings is only supported for Kubernetes backend")
 	}
 
@@ -3352,7 +3775,7 @@ func (m *MCPHandler) RedeployWithK8sSettings(req api.Context) error {
 	workspaceID := req.PathValue("workspace_id")
 	entryID := req.PathValue("entry_id")
 
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
 		return err
 	}
@@ -3391,8 +3814,10 @@ func (m *MCPHandler) RedeployWithK8sSettings(req api.Context) error {
 		return err
 	}
 
-	// Compute current K8s settings hash and check if update is needed
-	currentHash := mcp.ComputeK8sSettingsHash(k8sSettings.Spec)
+	currentHash, err := m.currentK8sSettingsHash(req, k8sSettings.Spec, server)
+	if err != nil {
+		return err
+	}
 	hashDrift := deployedHash != currentHash
 
 	// Trigger restart if hash drift OR if the server needs K8s update (e.g., PSA compliance)
@@ -3404,35 +3829,14 @@ func (m *MCPHandler) RedeployWithK8sSettings(req api.Context) error {
 			}
 			return fmt.Errorf("failed to redeploy server: %w", err)
 		}
-	}
 
-	if server.Status.NeedsK8sUpdate || hashDrift {
-		// Clear the NeedsK8sUpdate flag now that the redeployment has been initiated.
-		// Also update the K8sSettingsHash to the current expected hash so that the
-		// deployment handler won't re-set NeedsK8sUpdate when it observes the old
-		// deployment before the new one is created.
-		//
-		// Use retry.RetryOnConflict because the RestartServerDeployment call above
-		// can trigger controller-side status updates (e.g. UpdateMCPServerStatus)
-		// that race with this write and bump the ResourceVersion.
-		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-			var latest v1.MCPServer
-			if err := req.Storage.Get(req.Context(), kclient.ObjectKey{
-				Namespace: req.Namespace(),
-				Name:      server.Name,
-			}, &latest); err != nil {
-				return err
-			}
-			latest.Status.NeedsK8sUpdate = false
-			latest.Status.K8sSettingsHash = currentHash
-			if err := req.Storage.Status().Update(req.Context(), &latest); err != nil {
-				return err
-			}
-			// Refresh server so the API response reflects the updated status.
-			server = latest
-			return nil
-		}); err != nil {
-			return fmt.Errorf("failed to update server status: %w", err)
+		// Wait for the redeployment to complete
+		_, err := wait.For(req.Context(), req.Storage, &server, func(s *v1.MCPServer) (bool, error) {
+			server = *s
+			return !s.Status.NeedsK8sUpdate, nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to wait for redeployment: %w", err)
 		}
 	}
 
@@ -3446,12 +3850,12 @@ func (m *MCPHandler) RedeployWithK8sSettings(req api.Context) error {
 		credCtxs = append(credCtxs, fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name))
 	}
 
-	cred, err := req.GPTClient.RevealCredential(req.Context(), credCtxs, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), credCtxs, server.Name)
+	if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, m.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -3481,8 +3885,10 @@ func (m *MCPHandler) ListServersNeedingK8sUpdateInCatalog(req api.Context) error
 		return fmt.Errorf("failed to get K8s settings: %w", err)
 	}
 
-	// Compute current K8s settings hash
-	currentHash := mcp.ComputeK8sSettingsHash(k8sSettings.Spec)
+	imagePullSecretNames, err := m.currentImagePullSecretNames(req)
+	if err != nil {
+		return err
+	}
 
 	// List all servers in the catalog
 	var servers v1.MCPServerList
@@ -3513,6 +3919,11 @@ func (m *MCPHandler) ListServersNeedingK8sUpdateInCatalog(req api.Context) error
 		}
 
 		// Check if hash differs from current settings
+		currentHash, err := m.currentK8sSettingsHashWithImagePullSecrets(k8sSettings.Spec, server, imagePullSecretNames)
+		if err != nil {
+			return err
+		}
+
 		if server.Status.K8sSettingsHash != currentHash {
 			serversNeedingUpdate = append(serversNeedingUpdate, types.MCPServerNeedingK8sUpdate{
 				MCPServerID:             server.Name,
@@ -3536,8 +3947,10 @@ func (m *MCPHandler) ListServersNeedingK8sUpdateAcrossWorkspaces(req api.Context
 		return fmt.Errorf("failed to get K8s settings: %w", err)
 	}
 
-	// Compute current K8s settings hash
-	currentHash := mcp.ComputeK8sSettingsHash(k8sSettings.Spec)
+	imagePullSecretNames, err := m.currentImagePullSecretNames(req)
+	if err != nil {
+		return err
+	}
 
 	// List all MCPServers (we'll filter for workspace servers below)
 	var servers v1.MCPServerList
@@ -3573,6 +3986,11 @@ func (m *MCPHandler) ListServersNeedingK8sUpdateAcrossWorkspaces(req api.Context
 		}
 
 		// Check if hash differs from current settings
+		currentHash, err := m.currentK8sSettingsHashWithImagePullSecrets(k8sSettings.Spec, server, imagePullSecretNames)
+		if err != nil {
+			return err
+		}
+
 		if server.Status.K8sSettingsHash != currentHash {
 			serversNeedingUpdate = append(serversNeedingUpdate, types.MCPServerNeedingK8sUpdate{
 				MCPServerID:             server.Name,
@@ -3586,13 +4004,17 @@ func (m *MCPHandler) ListServersNeedingK8sUpdateAcrossWorkspaces(req api.Context
 }
 
 func (m *MCPHandler) StreamServerLogs(req api.Context) error {
-	server, serverConfig, err := serverForAction(req)
+	server, serverConfig, err := serverForAction(req, m.secretBindingAllowedLabel)
 	if err != nil {
 		return err
 	}
 
+	if err := validateServerScope(req, server); err != nil {
+		return err
+	}
+
 	// If this is a single-user MCP server that belongs to the user, then let them access the logs.
-	if server.Spec.UserID != req.User.GetUID() || server.Spec.PowerUserWorkspaceID != "" || server.Spec.MCPCatalogID != "" {
+	if !server.Spec.IsOwnedBy(req.User.GetUID()) || !server.Spec.IsSingleUser() {
 		// If the user doesn't own the server and is not an admin or auditor, check if they have access to the workspace.
 		if !req.UserIsAdmin() && !req.UserIsAuditor() {
 			workspaceID := req.PathValue("workspace_id")
@@ -3643,7 +4065,7 @@ func (m *MCPHandler) UpdateURL(req api.Context) error {
 		return fmt.Errorf("failed to get server: %w", err)
 	}
 
-	if mcpServer.Spec.MCPCatalogID != "" {
+	if !mcpServer.Spec.IsSingleUser() {
 		return types.NewErrBadRequest("cannot update the URL for a multi-user MCP server; use the UpdateServer endpoint instead")
 	}
 
@@ -3679,28 +4101,7 @@ func (m *MCPHandler) UpdateURL(req api.Context) error {
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
-	if !strings.HasPrefix(input.URL, "http") {
-		input.URL = "https://" + input.URL
-	}
-
-	if err := types.ValidateURLHostname(input.URL, entry.Spec.Manifest.RemoteConfig.Hostname); err != nil {
-		return types.NewErrBadRequest("the hostname in the URL does not match the hostname in the catalog entry: %v", err)
-	}
-
-	parsedURL, err := url.Parse(input.URL)
-	if err != nil {
-		return types.NewErrBadRequest("failed to parse input URL: %v", err)
-	}
-
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return types.NewErrBadRequest("the URL must be HTTP or HTTPS")
-	}
-
-	mcpServer.Spec.Manifest.RemoteConfig.URL = input.URL
-	mcpServer.Spec.NeedsURL = false
-	mcpServer.Spec.PreviousURL = ""
-
-	if err := validation.ValidateServerManifest(mcpServer.Spec.Manifest, mcpServer.Spec.MCPCatalogID != "" || mcpServer.Spec.PowerUserWorkspaceID != ""); err != nil {
+	if err := updateMCPServerURLFromCatalogEntry(req.Context(), &mcpServer, entry, input.URL, ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
 		return err
 	}
 
@@ -3716,14 +4117,70 @@ func (m *MCPHandler) UpdateURL(req api.Context) error {
 	return req.Write(ConvertMCPServer(mcpServer, nil, m.serverURL, slug))
 }
 
+func updateMCPServerURLFromCatalogEntry(ctx context.Context, mcpServer *v1.MCPServer, entry v1.MCPServerCatalogEntry, inputURL string, opts validation.Options) error {
+	if entry.Spec.Manifest.RemoteConfig == nil {
+		return types.NewErrBadRequest("the catalog entry for this server does not have remote configuration")
+	}
+	if entry.Spec.Manifest.RemoteConfig.Hostname == "" {
+		return types.NewErrBadRequest("the catalog entry for this server does not have a hostname")
+	}
+
+	if !strings.HasPrefix(inputURL, "http") {
+		inputURL = "https://" + inputURL
+	}
+
+	if err := types.ValidateURLHostname(inputURL, entry.Spec.Manifest.RemoteConfig.Hostname); err != nil {
+		return types.NewErrBadRequest("the hostname in the URL does not match the hostname in the catalog entry: %v", err)
+	}
+
+	parsedURL, err := url.Parse(inputURL)
+	if err != nil {
+		return types.NewErrBadRequest("failed to parse input URL: %v", err)
+	}
+
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return types.NewErrBadRequest("the URL must be HTTP or HTTPS")
+	}
+
+	if mcpServer.Spec.Manifest.RemoteConfig == nil {
+		mcpServer.Spec.Manifest.RemoteConfig = &types.RemoteRuntimeConfig{}
+	}
+	mcpServer.Spec.Manifest.RemoteConfig.URL = inputURL
+	mcpServer.Spec.NeedsURL = false
+	mcpServer.Spec.PreviousURL = ""
+
+	if err := validation.ValidateServerManifest(ctx, mcpServer.Spec.Manifest, !mcpServer.Spec.IsSingleUser(), opts); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (m *MCPHandler) TriggerUpdate(req api.Context) error {
-	var server v1.MCPServer
+	var (
+		workspaceID = req.PathValue("workspace_id")
+		server      v1.MCPServer
+	)
+
 	if err := req.Get(&server, req.PathValue("mcp_server_id")); err != nil {
 		return err
 	}
 
-	if server.Spec.MCPCatalogID != "" || server.Spec.PowerUserWorkspaceID != "" {
-		return types.NewErrBadRequest("cannot trigger update for a multi-user MCP server; use the UpdateServer endpoint instead")
+	if !server.Spec.IsSingleUser() {
+		// Multi-user servers deployed from catalog entries can be updated, but only
+		// through catalog- or workspace-scoped routes.
+		if server.Spec.MCPServerCatalogEntryName == "" {
+			return types.NewErrBadRequest("cannot trigger update for a multi-user MCP server without a catalog entry; use the UpdateServer endpoint instead")
+		}
+		if err := validateServerScope(req, server); err != nil {
+			return err
+		}
+		if !req.UserIsAdmin() {
+			// Multi-user catalog entry deployments require PowerUserPlus access to the owning workspace.
+			if !req.UserIsPowerUserPlus() || workspaceID == "" || server.Spec.PowerUserWorkspaceID != workspaceID {
+				return types.NewErrNotFound("MCP server %s not found", server.Name)
+			}
+		}
 	}
 
 	// Reject component servers - must upgrade parent composite
@@ -3740,18 +4197,11 @@ func (m *MCPHandler) TriggerUpdate(req api.Context) error {
 		return err
 	}
 
-	if !req.UserIsAdmin() {
+	if !req.UserIsAdmin() && server.Spec.IsSingleUser() {
 		// Allow users to upgrade their own single-user servers.
-		// (We already verified this is a single-user server at the check above.)
-		userOwnsServer := server.Spec.UserID == req.User.GetUID()
-		if !userOwnsServer {
+		if !server.Spec.IsOwnedBy(req.User.GetUID()) {
 			// Workspace-based authorization for power user workspace entries
-			workspaceID := req.PathValue("workspace_id")
-			if workspaceID == "" {
-				return types.NewErrNotFound("MCP server %s not found", server.Name)
-			}
-
-			if entry.Spec.PowerUserWorkspaceID != workspaceID {
+			if workspaceID == "" || entry.Spec.PowerUserWorkspaceID != workspaceID {
 				return types.NewErrNotFound("MCP server %s not found", server.Name)
 			}
 		}
@@ -3762,6 +4212,12 @@ func (m *MCPHandler) TriggerUpdate(req api.Context) error {
 		return m.triggerCompositeUpdate(req, server, entry)
 	}
 
+	candidate := server.DeepCopy()
+	updateServerFromCatalogEntry(candidate, entry)
+	if err := validation.ValidateServerManifest(req.Context(), candidate.Spec.Manifest, !candidate.Spec.IsSingleUser(), ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
+		return types.NewErrBadRequest("validation failed: %v", err)
+	}
+
 	// Shutdown the server, even if there is no credential
 	if err := m.removeMCPServer(req.Context(), server); err != nil {
 		return err
@@ -3770,18 +4226,23 @@ func (m *MCPHandler) TriggerUpdate(req api.Context) error {
 	// Use RetryOnConflict because catalog-entry updates cause controller-side
 	// status writes (for example DetectDrift setting NeedsUpdate) that can race
 	// with this spec update and bump the ResourceVersion.
-	oldManifestHash := hash.Digest(server.Spec.Manifest)
+	oldManifestHash := utils.Digest(server.Spec.Manifest)
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var latest v1.MCPServer
 		if err := req.Get(&latest, server.Name); err != nil {
 			return err
 		}
 
-		if hash.Digest(latest.Spec.Manifest) != oldManifestHash {
+		if utils.Digest(latest.Spec.Manifest) != oldManifestHash {
 			return types.NewErrHTTP(http.StatusConflict, "manifest changed during update")
 		}
 
 		updateServerFromCatalogEntry(&latest, entry)
+
+		// Validate again in case the catalog entry changed between retries.
+		if err := validation.ValidateServerManifest(req.Context(), latest.Spec.Manifest, !latest.Spec.IsSingleUser(), ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
+			return types.NewErrBadRequest("validation failed: %v", err)
+		}
 		return req.Update(&latest)
 	}); err != nil {
 		return err
@@ -3798,10 +4259,12 @@ func updateServerFromCatalogEntry(server *v1.MCPServer, entry v1.MCPServerCatalo
 	server.Spec.Manifest.Description = entry.Spec.Manifest.Description
 	server.Spec.Manifest.Icon = entry.Spec.Manifest.Icon
 	server.Spec.Manifest.Env = entry.Spec.Manifest.Env
+	server.Spec.Manifest.Resources = entry.Spec.Manifest.Resources
 	server.Spec.Manifest.Runtime = entry.Spec.Manifest.Runtime
 	server.Spec.Manifest.UVXConfig = entry.Spec.Manifest.UVXConfig
 	server.Spec.Manifest.NPXConfig = entry.Spec.Manifest.NPXConfig
 	server.Spec.Manifest.ContainerizedConfig = entry.Spec.Manifest.ContainerizedConfig
+	server.Spec.Manifest.MultiUserConfig = entry.Spec.Manifest.MultiUserConfig
 
 	// Handle remote runtime URL updates.
 	if entry.Spec.Manifest.Runtime == types.RuntimeRemote && entry.Spec.Manifest.RemoteConfig != nil {
@@ -3853,7 +4316,7 @@ func updateServerFromCatalogEntry(server *v1.MCPServer, entry v1.MCPServerCatalo
 func (m *MCPHandler) triggerCompositeUpdate(req api.Context, compositeServer v1.MCPServer, entry v1.MCPServerCatalogEntry) error {
 	// Capture the hash of the initial server so we can compare changes on update.
 	// This will let us abort an update if the server's manifest has changed before the update was applied.
-	oldManifestHash := hash.Digest(compositeServer.Spec.Manifest)
+	oldManifestHash := utils.Digest(compositeServer.Spec.Manifest)
 
 	// Build fresh manifest with user URLs applied
 	updatedManifest, err := serverManifestFromCatalogEntryManifest(
@@ -3865,6 +4328,9 @@ func (m *MCPHandler) triggerCompositeUpdate(req api.Context, compositeServer v1.
 	if err != nil {
 		return err
 	}
+	if err := validation.ValidateServerManifest(req.Context(), updatedManifest, !compositeServer.Spec.IsSingleUser(), ValidationOptionsWithResourceMaximums(m.mcpSessionManager)); err != nil {
+		return types.NewErrBadRequest("validation failed: %v", err)
+	}
 
 	// Ensure the composite server's manifest is updated
 	compositeServer, err = m.updateCompositeManifest(req, compositeServer.Name, oldManifestHash, updatedManifest)
@@ -3873,7 +4339,7 @@ func (m *MCPHandler) triggerCompositeUpdate(req api.Context, compositeServer v1.
 	}
 
 	// Wait for the composite server to apply the changes to all component servers
-	if _, err := m.waitForCompositeReady(req, compositeServer, 30*time.Second); err != nil {
+	if _, err := waitForCompositeReady(req, compositeServer, 30*time.Second); err != nil {
 		return fmt.Errorf("failed to wait for component servers to sync: %w", err)
 	}
 
@@ -3893,7 +4359,7 @@ func (*MCPHandler) updateCompositeManifest(req api.Context, name, oldManifestHas
 				return false, err
 			}
 
-			if hash.Digest(latest.Spec.Manifest) != oldManifestHash {
+			if utils.Digest(latest.Spec.Manifest) != oldManifestHash {
 				return false, types.NewErrHTTP(http.StatusConflict, "manifest changed during update")
 			}
 
@@ -3911,7 +4377,7 @@ func (*MCPHandler) updateCompositeManifest(req api.Context, name, oldManifestHas
 }
 
 // waitForCompositeReady waits until the given timeout for the composite server's current manifest to be applied to its component servers
-func (*MCPHandler) waitForCompositeReady(req api.Context, compositeServer v1.MCPServer, timeout time.Duration) (v1.MCPServer, error) {
+func waitForCompositeReady(req api.Context, compositeServer v1.MCPServer, timeout time.Duration) (v1.MCPServer, error) {
 	latest, err := wait.For(
 		req.Context(),
 		req.Storage,
@@ -3919,7 +4385,7 @@ func (*MCPHandler) waitForCompositeReady(req api.Context, compositeServer v1.MCP
 		func(cs *v1.MCPServer) (bool, error) {
 			return cs.Spec.Manifest.CompositeConfig != nil &&
 				len(cs.Spec.Manifest.CompositeConfig.ComponentServers) > 0 &&
-				hash.Digest(cs.Spec.Manifest) == cs.Status.ObservedCompositeManifestHash, nil
+				utils.Digest(cs.Spec.Manifest) == cs.Status.ObservedCompositeManifestHash, nil
 		},
 		wait.Option{
 			Timeout: timeout,

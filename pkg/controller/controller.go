@@ -5,16 +5,16 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/obot-platform/nah"
-	"github.com/obot-platform/nah/pkg/router"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/controller/data"
 	"github.com/obot-platform/obot/pkg/controller/handlers/adminworkspace"
 	"github.com/obot-platform/obot/pkg/controller/handlers/deployment"
 	"github.com/obot-platform/obot/pkg/controller/handlers/mcpcatalog"
+	"github.com/obot-platform/obot/pkg/controller/handlers/modelinfosource"
+	"github.com/obot-platform/obot/pkg/controller/handlers/provider"
 	"github.com/obot-platform/obot/pkg/controller/handlers/secret"
-	"github.com/obot-platform/obot/pkg/controller/handlers/toolreference"
+	"github.com/obot-platform/obot/pkg/mcp"
 	"github.com/obot-platform/obot/pkg/serviceaccounts"
 	"github.com/obot-platform/obot/pkg/services"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
@@ -24,8 +24,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
-	crcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	// Enable logrus logging in nah
@@ -35,37 +33,19 @@ import (
 var log = logger.Package()
 
 type Controller struct {
-	router                *router.Router
-	localK8sRouter        *router.Router
-	services              *services.Services
-	toolRefHandler        *toolreference.Handler
-	mcpCatalogHandler     *mcpcatalog.Handler
-	adminWorkspaceHandler *adminworkspace.Handler
-	runtimeClient         kclient.Client
-	providerInstaller     networkPolicyProviderInstaller
-	now                   func() time.Time
+	services               *services.Services
+	providerHandler        *provider.Handler
+	mcpCatalogHandler      *mcpcatalog.Handler
+	modelInfoSourceHandler *modelinfosource.Handler
+	adminWorkspaceHandler  *adminworkspace.Handler
+	providerInstaller      networkPolicyProviderInstaller
+	now                    func() time.Time
 }
 
 func New(services *services.Services) (*Controller, error) {
 	c := &Controller{
-		router:   services.Router,
 		services: services,
 		now:      time.Now,
-	}
-
-	// Create local Kubernetes router if MCP is enabled and config is available
-	var err error
-	if services.LocalK8sConfig != nil {
-		c.localK8sRouter, err = c.createLocalK8sRouter()
-		if err != nil {
-			// Log warning but don't fail - MCP deployment monitoring is optional
-			return nil, fmt.Errorf("failed to create local Kubernetes router: %w", err)
-		}
-
-		c.runtimeClient = services.LocalK8sClient
-		if c.runtimeClient == nil {
-			return nil, fmt.Errorf("failed to initialize runtime Kubernetes client")
-		}
 	}
 
 	c.setupRoutes()
@@ -77,7 +57,7 @@ func New(services *services.Services) (*Controller, error) {
 }
 
 func (c *Controller) PreStart(ctx context.Context) error {
-	if err := data.Data(ctx, c.services.StorageClient, c.services.AgentsDir, c.services.DefaultSkillRepoURL, c.services.DefaultSkillRepoRef); err != nil {
+	if err := data.Data(ctx, c.services.StorageClient, c.services.DefaultSkillRepoURL, c.services.DefaultSkillRepoRef); err != nil {
 		return fmt.Errorf("failed to apply data: %w", err)
 	}
 
@@ -85,7 +65,8 @@ func (c *Controller) PreStart(ctx context.Context) error {
 		return fmt.Errorf("failed to ensure default user role setting: %w", err)
 	}
 
-	if err := ensureK8sSettings(ctx, c.services.StorageClient, c.services.PodSchedulingSettingsFromHelm, c.services.PSASettingsFromHelm); err != nil {
+	resourceMaximums := c.services.MCPSessionManager.KubernetesResourceMaximums()
+	if err := ensureK8sSettings(ctx, c.services.StorageClient, c.services.PodSchedulingSettingsFromHelm, c.services.PSASettingsFromHelm, resourceMaximums); err != nil {
 		return fmt.Errorf("failed to ensure K8s settings: %w", err)
 	}
 
@@ -101,7 +82,11 @@ func (c *Controller) PreStart(ctx context.Context) error {
 		return fmt.Errorf("failed to migrate published artifact visibility: %w", err)
 	}
 
-	if err := migrateMultiUserMCPServerManifestValuesToCredentials(ctx, c.services.StorageClient, c.services.GPTClient); err != nil {
+	if err := deleteToolReferenceOwnedModels(ctx, c.services.StorageClient); err != nil {
+		return fmt.Errorf("failed to delete ToolReference-owned models: %w", err)
+	}
+
+	if err := migrateMultiUserMCPServerManifestValuesToCredentials(ctx, c.services.StorageClient, c.services.GatewayClient); err != nil {
 		return fmt.Errorf("failed to migrate MCP server manifest values to credentials: %w", err)
 	}
 
@@ -110,21 +95,23 @@ func (c *Controller) PreStart(ctx context.Context) error {
 		return fmt.Errorf("failed to ensure admin workspaces: %w", err)
 	}
 
-	if c.services.NanobotIntegration {
-		if err := c.ensureObotMCPServer(ctx); err != nil {
-			return fmt.Errorf("failed to ensure obot MCP server: %w", err)
-		}
+	if err := c.ensureObotMCPServer(ctx); err != nil {
+		return fmt.Errorf("failed to ensure obot MCP server: %w", err)
 	}
 
 	if err := c.reconcileServiceAccountKeys(ctx); err != nil {
 		return fmt.Errorf("failed to reconcile service account keys: %w", err)
 	}
 
+	if err := c.ensureAuthProvidersAndModelProviders(ctx); err != nil {
+		return fmt.Errorf("failed to ensure auth providers and model providers: %w", err)
+	}
+
 	return nil
 }
 
 func (c *Controller) ensureObotMCPServer(ctx context.Context) error {
-	internalURL := c.services.MCPLoader.TransformObotHostname(c.services.ServerURL)
+	internalURL := c.services.MCPSessionManager.TransformObotHostname(c.services.ServerURL)
 	image := c.services.MCPServerSearchImage
 
 	var existing v1.SystemMCPServer
@@ -148,30 +135,35 @@ func (c *Controller) ensureObotMCPServer(ctx context.Context) error {
 		}
 
 		expectedConfig := &types.ContainerizedRuntimeConfig{
-			Image: image,
-			Port:  8080,
-			Path:  "/mcp",
+			Image:       image,
+			Port:        8080,
+			Path:        "/mcp",
+			HealthzPath: "/healthz",
 		}
 		if existing.Spec.Manifest.ContainerizedConfig == nil {
 			existing.Spec.Manifest.ContainerizedConfig = expectedConfig
 			needsUpdate = true
 		} else {
-			if existing.Spec.Manifest.ContainerizedConfig.Image != image {
-				existing.Spec.Manifest.ContainerizedConfig.Image = image
+			if existing.Spec.Manifest.ContainerizedConfig.Image != expectedConfig.Image {
+				existing.Spec.Manifest.ContainerizedConfig.Image = expectedConfig.Image
 				needsUpdate = true
 			}
-			if existing.Spec.Manifest.ContainerizedConfig.Port != 8080 {
-				existing.Spec.Manifest.ContainerizedConfig.Port = 8080
+			if existing.Spec.Manifest.ContainerizedConfig.Port != expectedConfig.Port {
+				existing.Spec.Manifest.ContainerizedConfig.Port = expectedConfig.Port
 				needsUpdate = true
 			}
-			if existing.Spec.Manifest.ContainerizedConfig.Path != "/mcp" {
-				existing.Spec.Manifest.ContainerizedConfig.Path = "/mcp"
+			if existing.Spec.Manifest.ContainerizedConfig.Path != expectedConfig.Path {
+				existing.Spec.Manifest.ContainerizedConfig.Path = expectedConfig.Path
+				needsUpdate = true
+			}
+			if existing.Spec.Manifest.ContainerizedConfig.HealthzPath != expectedConfig.HealthzPath {
+				existing.Spec.Manifest.ContainerizedConfig.HealthzPath = expectedConfig.HealthzPath
 				needsUpdate = true
 			}
 		}
 
 		// Check OBOT_URL env var
-		foundOBOTURLEntry := false
+		var foundOBOTURLEntry bool
 		for i, env := range existing.Spec.Manifest.Env {
 			if env.Key == "OBOT_URL" {
 				foundOBOTURLEntry = true
@@ -239,10 +231,10 @@ func (c *Controller) ensureObotMCPServer(ctx context.Context) error {
 }
 
 func (c *Controller) PostStart(ctx context.Context, client kclient.Client) {
-	go c.toolRefHandler.PollRegistries(ctx, client)
+	go c.providerHandler.PollRegistries(ctx, client)
 	var err error
 	for range 3 {
-		err = c.toolRefHandler.EnsureOpenAIEnvCredentialAndDefaults(ctx, client)
+		err = c.providerHandler.EnsureOpenAIEnvCredentialAndDefaults(ctx, client)
 		if err == nil {
 			break
 		}
@@ -256,8 +248,12 @@ func (c *Controller) PostStart(ctx context.Context, client kclient.Client) {
 		panic(fmt.Errorf("failed to ensure JWK: %w", err))
 	}
 
-	if err = c.toolRefHandler.EnsureAnthropicCredentialAndDefaults(ctx, client); err != nil {
+	if err = c.providerHandler.EnsureAnthropicCredentialAndDefaults(ctx, client); err != nil {
 		panic(fmt.Errorf("failed to ensure anthropic credential and defaults: %w", err))
+	}
+
+	if err := c.modelInfoSourceHandler.SetUpDefaultModelInfoSource(ctx, client); err != nil {
+		panic(fmt.Errorf("failed to set up default model info source: %w", err))
 	}
 
 	if err := c.mcpCatalogHandler.SetUpDefaultMCPCatalog(ctx, client); err != nil {
@@ -322,13 +318,13 @@ func (c *Controller) retriggerCatalogEntries(ctx context.Context, client kclient
 }
 
 func (c *Controller) Start(ctx context.Context) error {
-	if err := c.router.Start(ctx); err != nil {
+	if err := c.services.Router.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start router: %w", err)
 	}
 
 	// Start the local Kubernetes router if it exists
-	if c.localK8sRouter != nil {
-		if err := c.localK8sRouter.Start(ctx); err != nil {
+	if c.services.LocalRouter != nil {
+		if err := c.services.LocalRouter.Start(ctx); err != nil {
 			return fmt.Errorf("failed to start local Kubernetes router: %w", err)
 		}
 	}
@@ -380,7 +376,7 @@ func ensureDefaultUserRoleSetting(ctx context.Context, client kclient.Client) er
 // psaSettings: Pod Security Admission settings - always sourced from Helm/environment.
 //
 //	These are always applied regardless of SetViaHelm flag and cannot be modified via UI.
-func ensureK8sSettings(ctx context.Context, client kclient.Client, podSchedulingSettings *v1.K8sSettingsSpec, psaSettings *v1.PodSecurityAdmissionSettings) error {
+func ensureK8sSettings(ctx context.Context, client kclient.Client, podSchedulingSettings *v1.K8sSettingsSpec, psaSettings *v1.PodSecurityAdmissionSettings, resourceMaximums mcp.ResourceMaximums) error {
 	var k8sSettings v1.K8sSettings
 	if err := client.Get(ctx, kclient.ObjectKey{
 		Namespace: system.DefaultNamespace,
@@ -410,6 +406,10 @@ func ensureK8sSettings(ctx context.Context, client kclient.Client, podScheduling
 
 		// PSA settings are always applied from environment/Helm (independent of SetViaHelm)
 		k8sSettings.Spec.PodSecurityAdmission = psaSettings
+
+		if err := validateStartupK8sSettingsResourceMaximums(k8sSettings.Spec, resourceMaximums); err != nil {
+			return err
+		}
 
 		return client.Create(ctx, &k8sSettings)
 	} else if err != nil {
@@ -457,10 +457,21 @@ func ensureK8sSettings(ctx context.Context, client kclient.Client, podScheduling
 		needsUpdate = true
 	}
 
+	if err := validateStartupK8sSettingsResourceMaximums(k8sSettings.Spec, resourceMaximums); err != nil {
+		return err
+	}
+
 	if needsUpdate {
 		return client.Update(ctx, &k8sSettings)
 	}
 
+	return nil
+}
+
+func validateStartupK8sSettingsResourceMaximums(settings v1.K8sSettingsSpec, maximums mcp.ResourceMaximums) error {
+	if err := mcp.ValidateConfiguredK8sSettingsResourceMaximums(settings, maximums); err != nil {
+		return fmt.Errorf("configured K8s settings resource defaults exceed configured MCP Kubernetes resource maximums: %w. Increase the OBOT_SERVER_MCPK8S_MAX_* values or lower the configured K8s settings resources", err)
+	}
 	return nil
 }
 
@@ -541,63 +552,69 @@ func ensureAppPreferences(ctx context.Context, client kclient.Client) error {
 	return err
 }
 
-// createLocalK8sRouter creates a router for local Kubernetes resources
-func (c *Controller) createLocalK8sRouter() (*router.Router, error) {
-	// Create a scheme that includes the types we need to watch
-	localScheme := scheme.Scheme
-	if err := appsv1.AddToScheme(localScheme); err != nil {
-		return nil, fmt.Errorf("failed to add appsv1 to scheme: %w", err)
-	}
-
-	localRouter, err := nah.NewRouter("obot-local-k8s", &nah.Options{
-		RESTConfig: c.services.LocalK8sConfig,
-		Scheme:     localScheme,
-		Namespace:  c.services.MCPServerNamespace,
-		// The router is scoped to the MCP namespace, but the managed provider token
-		// secret lives in Obot's runtime namespace. Expand only Secret watches.
-		ByObject:       localK8sCacheByObject(c.services.MCPServerNamespace, c.services.ServiceNamespace),
-		ElectionConfig: nil, // No leader election for local router
-		HealthzPort:    -1,  // Disable healthz port
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create local Kubernetes router: %w", err)
-	}
-
-	return localRouter, nil
-}
-
-func localK8sCacheByObject(mcpServerNamespace, runtimeNamespace string) map[kclient.Object]crcache.ByObject {
-	secretNamespaces := map[string]crcache.Config{}
-	if mcpServerNamespace != "" {
-		secretNamespaces[mcpServerNamespace] = crcache.Config{}
-	}
-	if runtimeNamespace != "" {
-		secretNamespaces[runtimeNamespace] = crcache.Config{}
-	}
-	if len(secretNamespaces) == 0 {
-		return nil
-	}
-
-	return map[kclient.Object]crcache.ByObject{
-		&corev1.Secret{}: {
-			Namespaces: secretNamespaces,
-		},
-	}
-}
-
 // setupLocalK8sRoutes sets up routes for the local Kubernetes router
 func (c *Controller) setupLocalK8sRoutes() {
-	if c.localK8sRouter == nil {
+	if c.services.LocalRouter == nil {
 		return
 	}
 
-	deploymentHandler := deployment.New(c.services.MCPServerNamespace, c.services.Router.Backend())
-	c.localK8sRouter.Type(&appsv1.Deployment{}).IncludeRemoved().HandlerFunc(deploymentHandler.UpdateMCPServerStatus)
-	c.localK8sRouter.Type(&appsv1.Deployment{}).HandlerFunc(deploymentHandler.CleanupOldIDs)
+	resourceMaximums := c.services.MCPSessionManager.KubernetesResourceMaximums()
+	deploymentHandler := deployment.New(c.services.MCPServerNamespace, c.services.Router.Backend(), c.services.MCPRuntimeBackend, resourceMaximums, c.services.MCPImagePullSecrets)
+	c.services.LocalRouter.Type(&appsv1.Deployment{}).IncludeRemoved().HandlerFunc(deploymentHandler.UpdateMCPServerStatus)
+	c.services.LocalRouter.Type(&appsv1.Deployment{}).HandlerFunc(deploymentHandler.CleanupOldIDs)
 
-	secretHandler := secret.New(c.services.MCPServerNamespace, c.services.GPTClient)
-	c.localK8sRouter.Type(&corev1.Secret{}).Namespace(c.services.MCPServerNamespace).HandlerFunc(secretHandler.UpdateNanobotAgentCreds)
+	secretHandler := secret.New(c.services.MCPServerNamespace, c.services.GatewayClient)
+	c.services.LocalRouter.Type(&corev1.Secret{}).Namespace(c.services.MCPServerNamespace).HandlerFunc(secretHandler.UpdateNanobotAgentCreds)
 	// Reconcile delete/update events for the provider token secret immediately,
 	// instead of waiting for the periodic service-account key rotation loop.
-	c.localK8sRouter.Type(&corev1.Secret{}).Namespace(c.services.ServiceNamespace).Name(serviceaccounts.NetworkPolicySecretName).IncludeRemoved().HandlerFunc(c.reconcileServiceAccountSecretChange)
+	c.services.LocalRouter.Type(&corev1.Secret{}).Namespace(c.services.ServiceNamespace).Name(serviceaccounts.NetworkPolicySecretName).IncludeRemoved().HandlerFunc(c.reconcileServiceAccountSecretChange)
+}
+
+func (c *Controller) ensureAuthProvidersAndModelProviders(ctx context.Context) error {
+	var authProviders v1.AuthProviderList
+	if err := c.services.StorageClient.List(ctx, &authProviders); err != nil {
+		return fmt.Errorf("failed to list auth providers: %w", err)
+	}
+
+	// If there are no auth providers, then read the registry to get them populated and statuses set.
+	// This works around a problem where the controllers weren't shutting down properly, which caused
+	// a significant delay in startup when upgrading from v0.22.1.
+	if len(authProviders.Items) == 0 {
+		if err := c.providerHandler.ReadFromRegistry(ctx, c.services.StorageClient); err != nil {
+			return fmt.Errorf("failed to read from registry: %w", err)
+		}
+
+		if err := c.services.StorageClient.List(ctx, &authProviders); err != nil {
+			return fmt.Errorf("failed to list auth providers: %w", err)
+		}
+
+		for _, authProvider := range authProviders.Items {
+			if err := provider.SetAuthProviderConfiguredStatus(ctx, c.services.GatewayClient, c.services.LicenseProvider, &authProvider); err != nil {
+				return fmt.Errorf("failed to set auth provider configured status: %w", err)
+			}
+
+			if err := c.services.StorageClient.Status().Update(ctx, &authProvider); err != nil {
+				return fmt.Errorf("failed to update auth provider: %w", err)
+			}
+		}
+
+		var modelProviders v1.ModelProviderList
+		if err := c.services.StorageClient.List(ctx, &modelProviders); err != nil {
+			return fmt.Errorf("failed to get model provider: %w", err)
+		}
+
+		for _, modelProvider := range modelProviders.Items {
+			if err := provider.SetModelProviderConfiguredStatus(ctx, c.services.GatewayClient, c.services.LicenseProvider, &modelProvider); err != nil {
+				return fmt.Errorf("failed to set model provider configured status: %w", err)
+			}
+			if err := provider.BackPopulateModels(ctx, c.services.StorageClient, c.services.ProviderDispatcher, &modelProvider); err != nil {
+				return fmt.Errorf("failed to back populate models: %w", err)
+			}
+			if err := c.services.StorageClient.Status().Update(ctx, &modelProvider); err != nil {
+				return fmt.Errorf("failed to update model provider status: %w", err)
+			}
+		}
+	}
+
+	return nil
 }

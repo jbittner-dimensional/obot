@@ -4,7 +4,7 @@
 	import { formatFileSize, formatFileTime } from '$lib/format';
 	import type { FileTimeResult, ProjectLayoutContext } from '$lib/services/nanobot/types';
 	import { PROJECT_LAYOUT_CONTEXT } from '$lib/services/nanobot/types';
-	import { responsive, timePreference } from '$lib/stores';
+	import { responsive, userDeviceSettings } from '$lib/stores';
 	import { nanobotChat } from '$lib/stores/nanobotChat.svelte';
 	import type { TimeDisplayFormat } from '$lib/time';
 	import { tryDecodeURIComponent } from '$lib/url';
@@ -17,7 +17,7 @@
 		LayoutList,
 		FolderTree,
 		ChevronUp
-	} from 'lucide-svelte';
+	} from '@lucide/svelte';
 	import { getContext } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -127,7 +127,7 @@
 				])
 	]);
 
-	let fileTree = $derived(buildFileTreeSimple(resourceFiles, timePreference.timeFormat));
+	let fileTree = $derived(buildFileTreeSimple(resourceFiles, userDeviceSettings.timeFormat));
 
 	type FlatNode = { depth: number; path: string; node: FileTreeNode };
 	function flattenTree(
@@ -388,7 +388,7 @@
 									<td>
 										<div class="w-full min-w-0">
 											<p
-												class="text-base-content/50 w-full min-w-0 truncate text-sm font-light break-all italic"
+												class="text-muted-content w-full min-w-0 truncate text-sm font-light break-all italic"
 											>
 												{node.uri}
 											</p>
@@ -402,7 +402,7 @@
 					<tr>
 						<td
 							colspan={columnCount}
-							class="text-base-content/50 text-center text-sm font-light italic"
+							class="text-muted-content text-center text-sm font-light italic"
 						>
 							<span>No files found.</span>
 						</td>
@@ -455,7 +455,7 @@
 					</li>
 				{/each}
 			{:else}
-				<li class="text-base-content/50 flex items-start gap-2 px-4 font-light italic">
+				<li class="text-muted-content flex items-start gap-2 px-4 font-light italic">
 					<span>No files found.</span>
 				</li>
 			{/if}

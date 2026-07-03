@@ -227,10 +227,6 @@ func (c *Client) UpdateUser(ctx context.Context, actingUserCanChangeRole bool, u
 			existingUser.Timezone = updatedUser.Timezone
 		}
 
-		if updatedUser.AutonomousToolUseEnabled != nil {
-			existingUser.AutonomousToolUseEnabled = updatedUser.AutonomousToolUseEnabled
-		}
-
 		// Only admins can change user roles.
 		if actingUserCanChangeRole {
 			if updatedUser.Role > 0 {
@@ -627,6 +623,7 @@ func (c *Client) UserInfoByID(ctx context.Context, userID uint) (kuser.Info, err
 		Groups: u.Role.Groups(),
 		Extra: map[string][]string{
 			"auth_provider_groups": groupIDs,
+			"email":                {u.Email},
 		},
 	}, nil
 }

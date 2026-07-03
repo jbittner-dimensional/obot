@@ -59,7 +59,7 @@
 
 	let lastSetValue = '';
 	let focused = $state(false);
-	let showPreview = $state(false);
+	let showPreview = $state(untrack(() => value.length > 0));
 
 	let cmView: CMEditorView | undefined = $state();
 	let setDarkMode: boolean;
@@ -103,7 +103,7 @@
 
 	// Effect to handle dark mode changes
 	$effect(() => {
-		if (setDarkMode !== darkMode.isDark) {
+		if (setDarkMode !== darkMode.isDark && typeof reload === 'function') {
 			reload();
 		}
 	});
@@ -185,21 +185,21 @@
 
 <div
 	class={twMerge(
-		'text-input-filled border-surface3 dark:bg-background flex flex-col gap-0 overflow-hidden border p-0 transition-colors',
+		'text-input-filled border-base-400 dark:bg-base-100 flex flex-col gap-0 overflow-hidden border p-0 transition-colors',
 		focused && !disabled && !disablePreview && 'ring-primary ring-2 outline-none',
-		disabled && 'disabled opacity-50',
+		disabled && 'disabled',
 		klass
 	)}
 >
 	{#if !disablePreview}
 		<div
-			class="dark:border-surface3 dark:bg-surface2 text-on-surface1 flex items-center border-b text-sm font-light"
+			class="dark:border-base-400 dark:bg-base-300 text-muted-content flex items-center border-b text-sm font-light"
 		>
 			<button
 				class={twMerge(
 					'px-4 py-2',
 					!showPreview &&
-						'dark:border-surface3 bg-background text-on-background relative z-10 translate-y-[1px] border-r font-medium'
+						'dark:border-base-400 bg-base-100 text-base-content relative z-10 translate-y-px border-r font-medium'
 				)}
 				onclick={() => {
 					showPreview = false;
@@ -215,7 +215,7 @@
 				class={twMerge(
 					'px-4 py-2',
 					showPreview &&
-						'dark:border-surface3 bg-background text-on-background relative z-10 translate-y-[1px] border-x font-medium'
+						'dark:border-base-400 bg-base-100 text-base-content relative z-10 translate-y-px border-x font-medium'
 				)}
 				onclick={() => (showPreview = true)}>Preview</button
 			>
@@ -223,14 +223,15 @@
 	{/if}
 	{#if !disablePreview && showPreview}
 		<div
-			class="milkdown-content default-scrollbar-thin bg-background max-h-[650px] min-h-48 overflow-y-auto p-4"
+			class="milkdown-content default-scrollbar-thin bg-base-100 max-h-[650px] min-h-48 overflow-y-auto p-4"
 		>
 			{@html toHTMLFromMarkdownWithNewTabLinks(value, true)}
 		</div>
 	{:else}
 		<div
 			class={twMerge(
-				'default-scrollbar-thin bg-background max-h-[650px] min-h-48 overflow-y-auto p-4 ',
+				'default-scrollbar-thin bg-base-100 max-h-[650px] min-h-48 overflow-y-auto p-4 ',
+				disabled && 'disabled opacity-50',
 				classes?.input
 			)}
 			use:cmEditor

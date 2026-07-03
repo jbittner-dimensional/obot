@@ -63,6 +63,7 @@ MCP server configurations consist of individual YAML files, each defining a sing
 - **Tool Previews**: Documentation of available tools and their parameters
 - **Metadata**: Categories, icons, repository URLs, and classification information
 - **Environment Variables**: Required and optional configuration parameters
+- **Resource Requirements**: Optional CPU and memory requests and limits for hosted server deployments
 - **Runtime Configuration**: Deployment and connection details
 
 For examples and reference implementations, see the official Obot MCP server repository at [github.com/obot-platform/mcp-catalog](https://github.com/obot-platform/mcp-catalog).
@@ -74,11 +75,14 @@ Each MCP server is defined in its own YAML file with the following structure:
 ### Basic Information
 
 ```yaml
+entryKey: server-name # optional key for referencing in composite servers
 name: Server Name
 description: |
   Detailed description of the server's capabilities and features.
   Supports multi-line markdown formatting.
 ```
+
+The optional `entryKey` field defines a stable key for this catalog entry. It must be unique within its source, DNS-friendly, and cannot contain `::`. This is used when [composite MCP servers](#composite-mcp-servers) need to reference entries without knowing Obot's generated internal catalog entry ID.
 
 ### Tool Previews
 
@@ -112,11 +116,119 @@ env:
     description: Description of this variable
 ```
 
+### Server User Type
+
+```yaml
+serverUserType: singleUser  # Valid values: "singleUser" or "multiUser"
+```
+
+The `serverUserType` field specifies how users interact with the catalog entry:
+
+- `singleUser`: Each user who installs this catalog entry gets their own independent MCP server instance.
+- `multiUser`: The catalog entry is a template for shared multi-user deployments. An administrator or Power User+ deploys the template into a catalog or workspace, and users connect to that shared deployment through per-user MCP server instances.
+
+Catalog entries should set this field explicitly. For compatibility with existing catalogs, some import paths normalize an omitted value to `singleUser` before validation. Any persisted value other than `singleUser` or `multiUser` is rejected at validation time.
+
+Multi-user catalog templates support the `npx`, `uvx`, `containerized`, and `remote` runtimes. They do not support the `composite` runtime.
+
+### Composite MCP servers
+
+Composite MCP servers combine tools from other catalog entries. In GitOps, composite entries can reference component entries in three ways:
+
+- Use a normal internal `catalogEntryID`, such as `default-gmail-8a99d8be`
+- Use a same-source portable key with `{entryKey}`. The target entry must define `entryKey` and must be in the same source.
+- Use a cross-source portable key with `{sourceID}::{entryKey}`. Obot uses the configured source URL without the `https://` prefix as `sourceID`. For example, `https://github.com/company/mcp-catalog` is referenced as `github.com/company/mcp-catalog`. The target entry must define `entryKey`.
+
+Portable references are useful when the target entry is in the same Git catalog sync and does not have an internal generated ID yet, or when you want to use a purely-gitops workflow.
+
+```yaml
+name: Gmail Composite
+runtime: composite
+compositeConfig:
+  componentServers:
+    - catalogEntryID: gmail
+    - catalogEntryID: github.com/company/mcp-catalog::gmail
+```
+
+During sync, Obot resolves portable keys to internal generated catalog entry IDs and stores the internal IDs. If `catalogEntryID` does not contain `::` and does not match an `entryKey` in the same source, Obot treats it as an internal catalog entry ID and leaves it unchanged.
+
+When customizing composite tools in GitOps manifests, use `overrideDescription` for custom tool text. The `description` field is reserved for Obot and is rejected in Git-synced tool overrides.
+
+#### Multi-user template with shared configuration
+
+Use `serverUserType: multiUser` when the catalog entry should create a shared deployment instead of one server per user. Deployment-level configuration, such as shared credentials, is configured on the deployed server.
+
+```yaml
+name: Shared Weather
+description: Shared weather API server for the organization.
+serverUserType: multiUser
+runtime: uvx
+uvxConfig:
+  package: weather-mcp-server
+env:
+  - key: WEATHER_API_KEY
+    name: Weather API Key
+    required: true
+    sensitive: true
+    description: Shared API key configured on the deployed multi-user server.
+```
+
+#### Per-user headers for multi-user deployments
+
+If each user must provide values after connecting to the shared deployment, define `multiUserConfig.userDefinedHeaders`. These values are stored on the user's MCP server instance and sent through the gateway for that user's requests.
+
+```yaml
+name: Shared Internal API
+description: Shared multi-user server with per-user request headers.
+serverUserType: multiUser
+runtime: remote
+remoteConfig:
+  fixedURL: https://api.example.com/mcp
+multiUserConfig:
+  userDefinedHeaders:
+    - key: X-User-Token
+      name: User Token
+      required: true
+      sensitive: true
+      description: Personal token used by the upstream service for this user.
+```
+
+### Resource Requirements
+
+Catalog entries can optionally define CPU and memory requests and limits for hosted MCP server deployments. These values are useful when a specific server needs more or fewer resources than the platform defaults.
+
+```yaml
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+```
+
+Supported fields are:
+
+- `resources.requests.cpu`
+- `resources.requests.memory`
+- `resources.limits.cpu`
+- `resources.limits.memory`
+
+Values use standard Kubernetes resource quantity syntax, such as `250m`, `1`, `512Mi`, or `1Gi`.
+
+When omitted, Obot uses the configured MCP server resource defaults. When specified, catalog entry resource values override the corresponding default request or limit for servers created from that catalog entry.
+
+If the Kubernetes runtime has MCP resource maximums configured, catalog entry resource values must be less than or equal to those maximums when the entry is created, updated, or refreshed from Git. If a previously-created MCP server already exceeds the current maximums, users can still connect to it, but configuration changes to that server must lower the resources below the maximums.
+
 ### Kubernetes Secret Bindings
 
 Secret bindings let you wire an env var, header, or file to a key in an externally-managed Kubernetes Secret instead of asking the user to supply the value at install time.
 
-Secret bindings are only available on git-managed catalog entries, and only when Obot is using the Kubernetes MCP runtime backend.
+Secret bindings are only available when Obot is using the Kubernetes MCP runtime backend.
+
+The referenced Kubernetes Secret must be in the Obot server namespace and must have the [configured allowed secret-binding label](./server-configuration.md).
+
+Obot checks this label when resolving bound values. If the Secret is missing the label, the binding is treated the same as a missing Secret or key. Required bound fields are reported as missing configuration.
 
 #### Basic env var binding
 
@@ -138,6 +250,7 @@ env:
 - Not supported for `remote` runtime env vars (use a header binding instead).
 - `required: false` is allowed — when the Secret or key is absent the server deploys without that env var.
 - For `remoteConfig.urlTemplate`, `${VAR}` placeholders must not reference env vars that use `secretBinding`.
+- Do not set `secretBinding.adminAdded` in Git catalog YAML. Obot sets this field only on deployed servers for admin-selected bindings.
 
 #### File binding
 
@@ -241,6 +354,7 @@ description: |
   ## What you'll need to connect
   **Required:**
   - **Personal Access Token**: GitHub Personal Access Token with appropriate repository permissions
+entryKey: github
 
 toolPreview:
   - name: create_issue

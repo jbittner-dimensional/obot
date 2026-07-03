@@ -1,12 +1,16 @@
 <script lang="ts">
-	import { hasSecretBinding, type MCPServerInfo } from '$lib/services/chat/mcp';
+	import Loading from '$lib/icons/Loading.svelte';
+	import type { MCPAllowedSecretBindingTarget, MCPSubField } from '$lib/services';
+	import { hasSecretBinding, type MCPServerInfo } from '$lib/services/user/mcp';
+	import { version } from '$lib/stores';
 	import Confirm from '../Confirm.svelte';
 	import InfoTooltip from '../InfoTooltip.svelte';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
 	import SensitiveInput from '../SensitiveInput.svelte';
 	import Toggle from '../Toggle.svelte';
-	import { AlertCircle, LoaderCircle, Server } from 'lucide-svelte';
-	import type { Snippet } from 'svelte';
+	import SecretBindingPicker from './SecretBindingPicker.svelte';
+	import { CircleAlert, Server } from '@lucide/svelte';
+	import { tick, type Snippet } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
 	export type LaunchFormData = {
@@ -58,6 +62,8 @@
 		animate?: 'slide' | 'fade' | null;
 		displayDescriptionInline?: boolean;
 		configurationTitle?: string;
+		secretBindingTargets?: MCPAllowedSecretBindingTarget[];
+		disableEnvSecretBindings?: boolean;
 	}
 	let {
 		form = $bindable(),
@@ -77,6 +83,8 @@
 		disableOutsideClick,
 		displayDescriptionInline,
 		configurationTitle,
+		secretBindingTargets,
+		disableEnvSecretBindings,
 		animate = 'slide'
 	}: Props = $props();
 	let configDialog = $state<ReturnType<typeof ResponsiveDialog>>();
@@ -89,15 +97,42 @@
 	let isOpen = $state(false);
 	let localError = $state<string | undefined>();
 
+	type ConfigField =
+		| NonNullable<MCPServerInfo['env']>[number]
+		| NonNullable<MCPServerInfo['headers']>[number];
+
+	function isPinnedSecretBinding(field?: ConfigField) {
+		return Boolean(
+			(field as { secretBindingReadonly?: boolean } | undefined)?.secretBindingReadonly
+		);
+	}
+
+	function usesSecretBindingSource(field?: ConfigField & { secretBindingSource?: string }) {
+		return Boolean(field?.secretBinding) || field?.secretBindingSource === 'secret';
+	}
+
+	function fieldLabel(field: Partial<MCPSubField>) {
+		return field.name || field.key || '';
+	}
+
 	const remoteHeaders = $derived.by(() => {
 		if (form && 'headers' in form) {
-			return getNonStaticServerHeaders(form?.headers);
+			return getNonStaticServerFields(form?.headers);
 		}
 
 		return [];
 	});
 
-	export function open() {
+	const visibleEnvs = $derived.by(() => {
+		if (form && 'envs' in form) {
+			return getNonStaticServerFields(form?.envs);
+		}
+
+		return [];
+	});
+
+	export async function open() {
+		await tick();
 		if (isCompositeForm(form) && isNew) {
 			compositeInfoDialog?.open();
 		} else {
@@ -118,6 +153,16 @@
 
 	function clearHighlights() {
 		highlightedFields = new Set();
+	}
+
+	function startTextareaResize() {
+		resizing = true;
+		document.addEventListener('pointerup', stopTextareaResize, { once: true });
+		document.addEventListener('mouseup', stopTextareaResize, { once: true });
+	}
+
+	function stopTextareaResize() {
+		resizing = false;
 	}
 
 	function hasUrl(url?: string) {
@@ -144,14 +189,21 @@
 
 	function componentHasConfig(comp?: ComponentLaunchFormData) {
 		if (!comp) return false;
-		// Multi-user component servers should not expose any configuration
+		// Multi-user component entries should not expose any configuration
 		// fields in this dialog; they are configured at the multi-user level.
 		if (comp.isMultiUser) return false;
-		const hasEnvs = Array.isArray(comp.envs) && comp.envs.some((e) => !hasSecretBinding(e));
+		const hasEnvs =
+			Array.isArray(comp.envs) &&
+			(secretBindingTargets !== undefined || comp.envs.some((e) => !hasSecretBinding(e)));
 		const hasHeaders =
-			Array.isArray(comp.headers) && comp.headers.some((h) => !hasSecretBinding(h));
+			Array.isArray(comp.headers) &&
+			(secretBindingTargets !== undefined || comp.headers.some((h) => !hasSecretBinding(h)));
 		const needsURL = Boolean(comp.hostname);
 		return hasEnvs || hasHeaders || needsURL;
+	}
+
+	function isEditableField(field: Partial<MCPSubField> & { isStatic?: boolean }) {
+		return !hasSecretBinding(field) && !field.isStatic;
 	}
 
 	function missingRequiredFields(formAny: LaunchFormData | CompositeLaunchFormData) {
@@ -164,7 +216,7 @@
 				if (comp.hostname && !hasUrl(comp.url)) {
 					return true;
 				}
-				if ([...envs, ...headers].some((f) => !hasSecretBinding(f) && f.required && !f.value)) {
+				if ([...envs, ...headers].some((f) => isEditableField(f) && f.required && !f.value)) {
 					return true;
 				}
 			}
@@ -178,7 +230,7 @@
 		const envs = form.envs ?? [];
 		const headers = form.headers ?? [];
 		return [...envs, ...headers].some(
-			(field) => !hasSecretBinding(field) && field.required && !field.value
+			(field) => isEditableField(field) && field.required && !field.value
 		);
 	}
 
@@ -189,11 +241,11 @@
 			for (const [compId, comp] of Object.entries(formAny.componentConfigs || {})) {
 				if (comp.disabled) continue;
 				for (const f of comp.envs ?? []) {
-					if (!hasSecretBinding(f) && f.required && !f.value)
+					if (isEditableField(f) && f.required && !f.value)
 						fieldsToHighlight.add(keyFor(compId, f.key));
 				}
 				for (const f of comp.headers ?? []) {
-					if (!hasSecretBinding(f) && f.required && !f.value)
+					if (isEditableField(f) && f.required && !f.value)
 						fieldsToHighlight.add(keyFor(compId, f.key));
 				}
 				if (comp.hostname && !comp.url) fieldsToHighlight.add(keyFor(compId, 'url'));
@@ -203,7 +255,7 @@
 		}
 		const form = formAny as LaunchFormData;
 		[...(form.envs ?? []), ...(form.headers ?? [])].forEach((field) => {
-			if (!hasSecretBinding(field) && field.required && !field.value) {
+			if (isEditableField(field) && field.required && !field.value) {
 				fieldsToHighlight.add(field.key);
 			}
 		});
@@ -224,6 +276,7 @@
 
 		if (missingRequiredFields(form)) {
 			highlightMissingRequiredFields(form);
+			localError = 'Please fill out all required configuration fields.';
 			return;
 		}
 
@@ -234,7 +287,9 @@
 		clearHighlights();
 		initialFormJson = '';
 		localError = undefined;
+		compositeInfoDialog?.close();
 		configDialog?.close();
+		isOpen = false;
 	}
 
 	function hasFieldFilledOut(formAny?: LaunchFormData | CompositeLaunchFormData) {
@@ -242,7 +297,7 @@
 		if (isCompositeForm(formAny)) {
 			for (const comp of Object.values(formAny.componentConfigs || {})) {
 				const hasEnvOrHeaderFilled = [...(comp.envs ?? []), ...(comp.headers ?? [])].some(
-					(f) => !hasSecretBinding(f) && f.value
+					(f) => isEditableField(f) && f.value
 				);
 				const hasHostnameAndUrl = comp.hostname && hasUrl(comp.url);
 				if (hasEnvOrHeaderFilled || hasHostnameAndUrl) return true;
@@ -251,7 +306,7 @@
 		}
 		const form = formAny as LaunchFormData;
 		const hasEnvOrHeaderFilled = [...(form.envs ?? []), ...(form.headers ?? [])].some(
-			(field) => !hasSecretBinding(field) && field.value
+			(field) => isEditableField(field) && field.value
 		);
 		const hasHostnameAndUrl = form.hostname && hasUrl(form.url);
 		return hasEnvOrHeaderFilled || hasHostnameAndUrl;
@@ -262,14 +317,16 @@
 		return JSON.stringify(form) !== initialFormJson;
 	}
 
-	function getNonStaticServerHeaders(headers: MCPServerInfo['headers'] | undefined) {
-		if (!headers) return [];
+	function getNonStaticServerFields(
+		fields: MCPServerInfo['headers'] | MCPServerInfo['env'] | undefined
+	) {
+		if (!fields) return [];
 
 		return (
-			headers
-				.map((header, i) => ({
+			fields
+				.map((field, i) => ({
 					index: i,
-					data: header as typeof header & { isStatic?: boolean }
+					data: field as typeof field & { isStatic?: boolean }
 				}))
 				?.filter((item) => !item.data.isStatic) ?? []
 		);
@@ -302,7 +359,7 @@
 		servers are included to match your needs.
 	</p>
 	<button
-		class="button mt-4"
+		class="btn btn-secondary mt-4"
 		onclick={() => {
 			compositeInfoDialog?.close();
 			openConfig();
@@ -316,13 +373,14 @@
 	bind:this={configDialog}
 	{animate}
 	onClose={() => {
+		if (loading) return;
 		clearHighlights();
 		localError = undefined;
 		onClose?.();
 		isOpen = false;
 	}}
 	onClickOutside={() => {
-		if (resizing || disableOutsideClick) return;
+		if (resizing || disableOutsideClick || loading) return;
 		if ((isNew && hasFieldFilledOut(form)) || (!isNew && hasFormChanged())) {
 			showConfirmClose = true;
 		} else {
@@ -330,11 +388,13 @@
 			isOpen = false;
 		}
 	}}
-	class={isCompositeForm(form) ? 'bg-surface1 dark:bg-background' : ''}
+	class={isCompositeForm(form) ? 'bg-base-200 dark:bg-base-100' : ''}
+	disableClickOutside={loading}
+	hideClose={loading}
 >
 	{#snippet titleContent()}
 		<div class="flex items-center gap-2">
-			<div class="bg-surface1 rounded-sm p-1 dark:bg-gray-600">
+			<div class="bg-base-200 rounded-sm p-1 dark:bg-base-300">
 				{#if icon}
 					<img src={icon} alt={name} class="size-8" />
 				{:else}
@@ -357,7 +417,7 @@
 {#snippet content()}
 	{#if error || localError}
 		<div class="notification-error flex items-center gap-2">
-			<AlertCircle class="size-6 flex-shrink-0 text-red-500" />
+			<CircleAlert class="size-6 shrink-0 text-error" />
 			<p class="flex flex-col text-sm font-light">
 				<span class="font-semibold">Error:</span>
 				<span>
@@ -368,8 +428,10 @@
 	{/if}
 	{#if form}
 		<form
+			id="mcp-catalog-configure-form"
 			onsubmit={(e) => {
 				e.preventDefault();
+				handleSave();
 			}}
 		>
 			<div class="my-4 flex flex-col gap-4">
@@ -377,7 +439,7 @@
 					<div class="flex flex-col gap-1">
 						<span class="flex items-center gap-2">
 							<label for="name"> Server Alias </label>
-							<span class="text-on-surface1">(optional)</span>
+							<span class="text-muted-content">(optional)</span>
 							<InfoTooltip
 								text="Uses server name as default. Duplicate instances default to a number increment added at the end of name."
 							/>
@@ -389,7 +451,7 @@
 				{#if 'componentConfigs' in form}
 					{#each Object.entries(form.componentConfigs) as [compId, comp] (compId)}
 						<div
-							class="dark:bg-surface2 dark:border-surface3 bg-background rounded-lg border border-transparent shadow-sm"
+							class="dark:bg-base-300 dark:border-base-400 bg-base-100 rounded-lg border border-transparent shadow-sm"
 						>
 							<div class="flex items-center gap-2 p-2">
 								{#if comp.icon}
@@ -405,76 +467,96 @@
 								/>
 							</div>
 							{#if componentHasConfig(comp)}
-								{@const headers = getNonStaticServerHeaders(comp.headers)}
+								{@const headers = getNonStaticServerFields(comp.headers)}
+								{@const envs = getNonStaticServerFields(comp.envs)}
 
-								<div class="border-t border-gray-200 p-3">
-									{#if comp.envs && comp.envs.length > 0}
-										{#each comp.envs as env, i (env.key)}
-											{#if !hasSecretBinding(env)}
-												{@const highlightRequired =
-													highlightedFields.has(`${compId}:${env.key}`) && !env.value}
-												<div class="flex flex-col gap-1">
-													<span class="flex items-center gap-2">
-														<label
-															for={`${compId}-${env.key}`}
-															class={highlightRequired ? 'text-red-500' : ''}
-														>
-															{env.name}
-															{#if !env.required}
-																<span class="text-on-surface1">(optional)</span>
-															{/if}
-														</label>
-														{#if !displayDescriptionInline}
-															<InfoTooltip text={env.description} />
+								<div class="border-t border-base-300 p-3">
+									{#each envs as env (env.data.key)}
+										{#if secretBindingTargets !== undefined || !hasSecretBinding(env.data)}
+											{@const highlightRequired =
+												highlightedFields.has(`${compId}:${env.data.key}`) && !env.data.value}
+											<div class="flex flex-col gap-1">
+												<span class="flex items-center gap-2">
+													<label
+														for={`${compId}-${env.data.key}`}
+														class={highlightRequired ? 'text-error' : ''}
+													>
+														{fieldLabel(env.data)}
+														{#if !env.data.required}
+															<span class="text-muted-content">(optional)</span>
 														{/if}
-													</span>
-													{#if env.sensitive}
-														<SensitiveInput
-															error={highlightRequired}
-															name={env.name}
-															bind:value={comp.envs[i].value}
-															disabled={form.componentConfigs[compId].disabled}
-															textarea={env.file}
-															growable
-														/>
-													{:else if env.file}
-														<textarea
-															id={`${compId}-${env.key}`}
-															bind:value={comp.envs[i].value}
-															disabled={form.componentConfigs[compId].disabled}
-															class={twMerge(
-																'text-input-filled h-32 resize-y whitespace-pre-wrap',
-																highlightRequired &&
-																	'border-red-500 bg-red-500/20 ring-red-500 focus:ring-1'
-															)}
-															onmousedown={() => (resizing = true)}
-															onmouseup={() => (resizing = false)}
-														></textarea>
-													{:else}
-														<input
-															type="text"
-															id={`${compId}-${env.key}`}
-															bind:value={comp.envs[i].value}
-															disabled={form.componentConfigs[compId].disabled}
-															class={twMerge(
-																'text-input-filled',
-																highlightRequired &&
-																	'border-red-500 bg-red-500/20 ring-red-500 focus:ring-1'
-															)}
-														/>
+													</label>
+													{#if !displayDescriptionInline}
+														<InfoTooltip text={env.data.description} />
 													{/if}
-													{#if displayDescriptionInline}
-														<p class="text-on-surface1 text-xs font-light break-all">
-															{env.description}
-														</p>
-													{/if}
-												</div>
-											{/if}
-										{/each}
-									{/if}
+												</span>
+												{#if isPinnedSecretBinding(env.data)}
+													<div
+														class="bg-base-200 dark:bg-base-300 border-base-300 dark:border-base-400 flex flex-col gap-1 rounded-lg border p-3 text-sm shadow-inner"
+													>
+														<span class="text-muted-content text-xs font-light"
+															>Kubernetes Secret</span
+														>
+														<span class="font-mono"
+															>{env.data.secretBinding?.name} / {env.data.secretBinding?.key}</span
+														>
+													</div>
+												{:else if secretBindingTargets && !version.current.hideK8sDetails}
+													<SecretBindingPicker
+														bind:field={comp.envs![env.index]}
+														targets={secretBindingTargets}
+														readonly={form.componentConfigs[compId].disabled}
+													/>
+												{/if}
+												{#if usesSecretBindingSource(env.data)}
+													<!-- Secret-bound value is selected above. -->
+												{:else if env.data.sensitive}
+													<SensitiveInput
+														error={highlightRequired}
+														name={env.data.name}
+														bind:value={comp.envs![env.index].value}
+														disabled={form.componentConfigs[compId].disabled}
+														textarea={env.data.file}
+														growable
+													/>
+												{:else if env.data.file}
+													<textarea
+														id={`${compId}-${env.data.key}`}
+														bind:value={comp.envs![env.index].value}
+														disabled={form.componentConfigs[compId].disabled}
+														rows="8"
+														class={twMerge(
+															'text-input-filled h-32 min-h-32 resize-y overflow-auto whitespace-pre-wrap',
+															highlightRequired &&
+																'border-error bg-error/20 ring-error focus:ring-1'
+														)}
+														onpointerdown={startTextareaResize}
+														onmousedown={startTextareaResize}
+													></textarea>
+												{:else}
+													<input
+														type="text"
+														id={`${compId}-${env.data.key}`}
+														bind:value={comp.envs![env.index].value}
+														disabled={form.componentConfigs[compId].disabled}
+														class={twMerge(
+															'text-input-filled',
+															highlightRequired &&
+																'border-error bg-error/20 ring-error focus:ring-1'
+														)}
+													/>
+												{/if}
+												{#if displayDescriptionInline}
+													<p class="text-muted-content text-xs font-light break-all">
+														{env.data.description}
+													</p>
+												{/if}
+											</div>
+										{/if}
+									{/each}
 
 									{#each headers as header (header.data.key)}
-										{#if !hasSecretBinding(header.data)}
+										{#if secretBindingTargets !== undefined || !hasSecretBinding(header.data)}
 											{@const highlightRequired =
 												highlightedFields.has(`${compId}:${header.data.key}`) && !header.data.value}
 
@@ -482,18 +564,39 @@
 												<span class="flex items-center gap-2">
 													<label
 														for={`${compId}-${header.data.key}`}
-														class={highlightRequired ? 'text-red-500' : ''}
+														class={highlightRequired ? 'text-error' : ''}
 													>
-														{header.data.name}
+														{fieldLabel(header.data)}
 														{#if !header.data.required}
-															<span class="text-on-surface1">(optional)</span>
+															<span class="text-muted-content">(optional)</span>
 														{/if}
 													</label>
 													{#if !displayDescriptionInline}
 														<InfoTooltip text={header.data.description} />
 													{/if}
 												</span>
-												{#if header.data.sensitive}
+												{#if isPinnedSecretBinding(header.data)}
+													<div
+														class="bg-base-200 dark:bg-base-300 border-base-300 dark:border-base-400 flex flex-col gap-1 rounded-lg border p-3 text-sm shadow-inner"
+													>
+														<span class="text-muted-content text-xs font-light"
+															>Kubernetes Secret</span
+														>
+														<span class="font-mono"
+															>{header.data.secretBinding?.name} / {header.data.secretBinding
+																?.key}</span
+														>
+													</div>
+												{:else if secretBindingTargets && !version.current.hideK8sDetails}
+													<SecretBindingPicker
+														bind:field={comp.headers![header.index]}
+														targets={secretBindingTargets}
+														readonly={form.componentConfigs[compId].disabled}
+													/>
+												{/if}
+												{#if usesSecretBindingSource(header.data)}
+													<!-- Secret-bound value is selected above. -->
+												{:else if header.data.sensitive}
 													<SensitiveInput
 														name={header.data.name}
 														bind:value={comp.headers![header.index].value}
@@ -509,12 +612,12 @@
 														class={twMerge(
 															'text-input-filled',
 															highlightRequired &&
-																'border-red-500 bg-red-500/20 ring-red-500 focus:ring-1'
+																'border-error bg-error/20 ring-error focus:ring-1'
 														)}
 													/>
 												{/if}
 												{#if displayDescriptionInline}
-													<p class="text-on-surface1 text-xs font-light break-all">
+													<p class="text-muted-content text-xs font-light break-all">
 														{header.data.description}
 													</p>
 												{/if}
@@ -523,15 +626,19 @@
 									{/each}
 
 									{#if comp.hostname}
+										{@const highlightRequired = highlightedFields.has(`${compId}:url`) && !comp.url}
 										<label for={`${compId}-url`}> URL </label>
 										<input
 											type="text"
 											id={`${compId}-url`}
 											bind:value={comp.url}
 											disabled={form.componentConfigs[compId].disabled}
-											class="text-input-filled"
+											class={twMerge(
+												'text-input-filled',
+												highlightRequired && 'border-error bg-error/20 ring-error focus:ring-1'
+											)}
 										/>
-										<span class="text-on-surface1 font-light">
+										<span class="text-muted-content font-light">
 											The URL must contain the hostname: <b class="font-semibold">{comp.hostname}</b
 											>
 										</span>
@@ -545,79 +652,110 @@
 						<h4 class="text-sm font-semibold">{configurationTitle}</h4>
 					{/if}
 
-					{#if form.envs && form.envs.length > 0}
-						{#each form.envs as env, i (env.key)}
-							{#if !hasSecretBinding(env)}
-								{@const highlightRequired = highlightedFields.has(env.key) && !env.value}
-								<div class="flex flex-col gap-1">
-									<span class="flex items-center gap-2">
-										<label for={env.key} class={highlightRequired ? 'text-red-500' : ''}>
-											{env.name}
-											{#if !env.required}
-												<span class="text-on-surface1">(optional)</span>
-											{/if}
-										</label>
-										{#if !displayDescriptionInline}
-											<InfoTooltip text={env.description} />
+					{#each visibleEnvs as env (env.data.key)}
+						{#if secretBindingTargets !== undefined || !hasSecretBinding(env.data)}
+							{@const highlightRequired = highlightedFields.has(env.data.key) && !env.data.value}
+							<div class="flex flex-col gap-1">
+								<span class="flex items-center gap-2">
+									<label for={env.data.key} class={highlightRequired ? 'text-error' : ''}>
+										{fieldLabel(env.data)}
+										{#if !env.data.required}
+											<span class="text-muted-content">(optional)</span>
 										{/if}
-									</span>
-									{#if env.sensitive}
-										<SensitiveInput
-											error={highlightRequired}
-											name={env.name}
-											bind:value={form.envs[i].value}
-											textarea={env.file}
-											growable
-										/>
-									{:else if env.file}
-										<textarea
-											id={env.key}
-											bind:value={form.envs[i].value}
-											class={twMerge(
-												'text-input-filled h-32 resize-y whitespace-pre-wrap',
-												highlightRequired &&
-													'border-red-500 bg-red-500/20 ring-red-500 focus:ring-1'
-											)}
-											onmousedown={() => (resizing = true)}
-											onmouseup={() => (resizing = false)}
-										></textarea>
-									{:else}
-										<input
-											type="text"
-											id={env.key}
-											bind:value={form.envs[i].value}
-											class={twMerge(
-												'text-input-filled',
-												highlightRequired &&
-													'border-red-500 bg-red-500/20 ring-red-500 focus:ring-1'
-											)}
-										/>
+									</label>
+									{#if !displayDescriptionInline}
+										<InfoTooltip text={env.data.description} />
 									{/if}
-									{#if displayDescriptionInline}
-										<p class="text-on-surface1 text-xs font-light break-all">
-											{env.description}
-										</p>
-									{/if}
-								</div>
-							{/if}
-						{/each}
-					{/if}
+								</span>
+								{#if isPinnedSecretBinding(env.data)}
+									<div
+										class="bg-base-200 dark:bg-base-300 border-base-300 dark:border-base-400 flex flex-col gap-1 rounded-lg border p-3 text-sm shadow-inner"
+									>
+										<span class="text-muted-content text-xs font-light">Kubernetes Secret</span>
+										<span class="font-mono"
+											>{env.data.secretBinding?.name} / {env.data.secretBinding?.key}</span
+										>
+									</div>
+								{:else if secretBindingTargets && !disableEnvSecretBindings && !version.current.hideK8sDetails}
+									<SecretBindingPicker
+										bind:field={form.envs![env.index]}
+										targets={secretBindingTargets}
+									/>
+								{/if}
+								{#if usesSecretBindingSource(env.data)}
+									<!-- Secret-bound value is selected above. -->
+								{:else if env.data.sensitive}
+									<SensitiveInput
+										error={highlightRequired}
+										name={env.data.name}
+										bind:value={form.envs![env.index].value}
+										textarea={env.data.file}
+										growable
+									/>
+								{:else if env.data.file}
+									<textarea
+										id={env.data.key}
+										bind:value={form.envs![env.index].value}
+										rows="8"
+										class={twMerge(
+											'text-input-filled h-32 min-h-32 resize-y overflow-auto whitespace-pre-wrap',
+											highlightRequired && 'border-error bg-error/20 ring-error focus:ring-1'
+										)}
+										onpointerdown={startTextareaResize}
+										onmousedown={startTextareaResize}
+									></textarea>
+								{:else}
+									<input
+										type="text"
+										id={env.data.key}
+										bind:value={form.envs![env.index].value}
+										class={twMerge(
+											'text-input-filled',
+											highlightRequired && 'border-error bg-error/20 ring-error focus:ring-1'
+										)}
+									/>
+								{/if}
+								{#if displayDescriptionInline}
+									<p class="text-muted-content text-xs font-light break-all">
+										{env.data.description}
+									</p>
+								{/if}
+							</div>
+						{/if}
+					{/each}
 
 					{#each remoteHeaders as header (header.data.key)}
-						{#if !hasSecretBinding(header.data)}
+						{#if secretBindingTargets !== undefined || !hasSecretBinding(header.data)}
 							{@const highlightRequired =
 								highlightedFields.has(header.data.key) && !header.data.value}
 							<div class="flex flex-col gap-1">
 								<span class="flex items-center gap-2">
-									<label for={header.data.key} class={highlightRequired ? 'text-red-500' : ''}>
-										{header.data.name}
+									<label for={header.data.key} class={highlightRequired ? 'text-error' : ''}>
+										{fieldLabel(header.data)}
 										{#if !header.data.required}
-											<span class="text-on-surface1">(optional)</span>
+											<span class="text-muted-content">(optional)</span>
 										{/if}
 									</label>
 									<InfoTooltip text={header.data.description} />
 								</span>
-								{#if header.data.sensitive}
+								{#if isPinnedSecretBinding(header.data)}
+									<div
+										class="bg-base-200 dark:bg-base-300 border-base-300 dark:border-base-400 flex flex-col gap-1 rounded-lg border p-3 text-sm shadow-inner"
+									>
+										<span class="text-muted-content text-xs font-light">Kubernetes Secret</span>
+										<span class="font-mono"
+											>{header.data.secretBinding?.name} / {header.data.secretBinding?.key}</span
+										>
+									</div>
+								{:else if secretBindingTargets && !version.current.hideK8sDetails}
+									<SecretBindingPicker
+										bind:field={form.headers![header.index]}
+										targets={secretBindingTargets}
+									/>
+								{/if}
+								{#if usesSecretBindingSource(header.data)}
+									<!-- Secret-bound value is selected above. -->
+								{:else if header.data.sensitive}
 									<SensitiveInput
 										error={highlightRequired}
 										name={header.data.name}
@@ -630,7 +768,7 @@
 										bind:value={form!.headers![header.index].value}
 										class={twMerge(
 											'text-input-filled',
-											highlightRequired && 'border-red-500 bg-red-500/20 ring-red-500 focus:ring-1'
+											highlightRequired && 'border-error bg-error/20 ring-error focus:ring-1'
 										)}
 									/>
 								{/if}
@@ -646,7 +784,7 @@
 							bind:value={form.url}
 							class="text-input-filled"
 						/>
-						<span class="text-on-surface1 font-light">
+						<span class="text-muted-content font-light">
 							The URL must contain the hostname: <b class="font-semibold">
 								{form.hostname}
 							</b>
@@ -657,13 +795,18 @@
 		</form>
 		<div class="flex justify-end gap-2">
 			{#if onCancel}
-				<button class="button" onclick={onCancel}>
+				<button class="btn btn-secondary" onclick={onCancel} disabled={loading}>
 					{cancelText}
 				</button>
 			{/if}
-			<button class="button-primary" onclick={handleSave} disabled={loading || disableSave}>
+			<button
+				class="btn btn-primary"
+				type="submit"
+				form="mcp-catalog-configure-form"
+				disabled={loading || disableSave}
+			>
 				{#if loading}
-					<LoaderCircle class="size-4 animate-spin" />
+					<Loading class="size-4" />
 				{:else}
 					{submitText}
 				{/if}
@@ -684,7 +827,7 @@
 	title="Confirm Cancel"
 >
 	{#snippet msgContent()}
-		<h3 class="text-on-background text-lg font-semibold break-words">
+		<h3 class="text-base-content text-lg font-semibold wrap-break-word">
 			Are you sure you want to exit?
 		</h3>
 	{/snippet}

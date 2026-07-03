@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tooltip } from '$lib/actions/tooltip.svelte';
-	import { Copy } from 'lucide-svelte';
+	import { Copy } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -53,10 +53,10 @@
 		}
 	}
 
-	async function copy() {
+	export async function copy() {
 		if (!text) return;
 
-		let success = false;
+		let success: boolean;
 
 		if (navigator.clipboard) {
 			try {
@@ -85,22 +85,18 @@
 
 {#if text}
 	<button
-		use:tooltip={message}
+		use:tooltip={disabled ? undefined : message}
 		onclick={() => copy()}
 		{disabled}
 		onmouseenter={() => (buttonTextToShow = buttonText)}
-		class={twMerge(
-			buttonText &&
-				'button-small border-primary text-primary hover:bg-primary disabled:text-primary flex items-center gap-1 rounded-full border bg-transparent px-4 py-2 hover:text-white disabled:bg-transparent disabled:opacity-50',
-			classes?.button
-		)}
+		class={twMerge(buttonText && 'btn btn-soft btn-primary', classes?.button)}
 		type="button"
 	>
 		{#if showTextLeft}
 			{buttonTextToShow}
-			<Copy class={twMerge('h-4 w-4', clazz)} />
+			<Copy class={twMerge('size-4', clazz)} />
 		{:else}
-			<Copy class={twMerge('h-4 w-4', clazz)} />
+			<Copy class={twMerge('size-4', clazz)} />
 			{buttonTextToShow}
 		{/if}
 	</button>

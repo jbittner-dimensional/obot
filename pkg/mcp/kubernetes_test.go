@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -10,15 +11,164 @@ import (
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/obot/apiclient/types"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+	"github.com/obot-platform/obot/pkg/system"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestComputeK8sSettingsHashUsesServerSpecificResources(t *testing.T) {
+	baseSettings := v1.K8sSettingsSpec{
+		RuntimeClassName: ptr.To("runtime-class"),
+	}
+	resourceSettings := *baseSettings.DeepCopy()
+	resourceSettings.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("128Mi"),
+		},
+	}
+	nanobotSettings := *resourceSettings.DeepCopy()
+	nanobotSettings.NanobotWorkspaceSize = "10Gi"
+	nanobotSettings.NanobotAgentResources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	}
+
+	baseHash := ComputeK8sSettingsHash(baseSettings, nil, types.RuntimeNPX, false, ResourceMaximums{}, nil)
+	if got := ComputeK8sSettingsHash(resourceSettings, nil, types.RuntimeNPX, false, ResourceMaximums{}, nil); got == baseHash {
+		t.Fatalf("regular server hash = %s, want it to differ when default resources are set", got)
+	}
+
+	remoteBaseHash := ComputeK8sSettingsHash(baseSettings, nil, types.RuntimeRemote, false, ResourceMaximums{}, nil)
+	if got := ComputeK8sSettingsHash(resourceSettings, nil, types.RuntimeRemote, false, ResourceMaximums{}, nil); got != remoteBaseHash {
+		t.Fatalf("remote server hash = %s, want %s", got, remoteBaseHash)
+	}
+
+	compositeBaseHash := ComputeK8sSettingsHash(baseSettings, nil, types.RuntimeComposite, false, ResourceMaximums{}, nil)
+	if got := ComputeK8sSettingsHash(resourceSettings, nil, types.RuntimeComposite, false, ResourceMaximums{}, nil); got != compositeBaseHash {
+		t.Fatalf("composite server hash = %s, want %s", got, compositeBaseHash)
+	}
+	if compositeBaseHash != remoteBaseHash {
+		t.Fatalf("composite base hash = %s, want remote base hash %s", compositeBaseHash, remoteBaseHash)
+	}
+
+	nanobotBaseHash := ComputeK8sSettingsHash(baseSettings, nil, types.RuntimeNPX, true, ResourceMaximums{}, nil)
+	if got := ComputeK8sSettingsHash(resourceSettings, nil, types.RuntimeNPX, true, ResourceMaximums{}, nil); got != nanobotBaseHash {
+		t.Fatalf("nanobot agent server hash = %s, want %s before nanobot-only settings are set", got, nanobotBaseHash)
+	}
+	if got := ComputeK8sSettingsHash(nanobotSettings, nil, types.RuntimeNPX, false, ResourceMaximums{}, nil); got != ComputeK8sSettingsHash(resourceSettings, nil, types.RuntimeNPX, false, ResourceMaximums{}, nil) {
+		t.Fatalf("non-nanobot hash = %s, want nanobot-only settings ignored", got)
+	}
+	if got := ComputeK8sSettingsHash(nanobotSettings, nil, types.RuntimeNPX, true, ResourceMaximums{}, nil); got == nanobotBaseHash {
+		t.Fatalf("nanobot hash = %s, want it to differ when nanobot-only settings are set", got)
+	}
+
+	serverResources := &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("768Mi"),
+		},
+	}
+	if got := ComputeK8sSettingsHash(baseSettings, serverResources, types.RuntimeNPX, false, ResourceMaximums{}, nil); got == baseHash {
+		t.Fatalf("server-specific resources hash = %s, want it to differ from default resource hash", got)
+	}
+}
+
+func TestComputeK8sSettingsHashUsesImplicitResourceMaximums(t *testing.T) {
+	baseHash := ComputeK8sSettingsHash(v1.K8sSettingsSpec{}, nil, types.RuntimeNPX, false, ResourceMaximums{}, nil)
+	cappedHash := ComputeK8sSettingsHash(v1.K8sSettingsSpec{}, nil, types.RuntimeNPX, false, ResourceMaximums{
+		CPURequest:    new(resource.MustParse("5m")),
+		MemoryRequest: new(resource.MustParse("128Mi")),
+	}, nil)
+	if cappedHash == baseHash {
+		t.Fatalf("capped hash = %s, want it to differ from uncapped implicit defaults", cappedHash)
+	}
+}
+
+func TestMCPContainerResourcesAppliesServerOverridesWithRequestDefaults(t *testing.T) {
+	serverResources := &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"),
+		},
+	}
+	resources := mcpContainerResources(serverResources, types.RuntimeNPX, false, v1.K8sSettingsSpec{})
+
+	if got, want := resources.Requests[corev1.ResourceMemory], resource.MustParse("512Mi"); got.Cmp(want) != 0 {
+		t.Fatalf("memory request = %s, want %s", got.String(), want.String())
+	}
+	if got, want := resources.Requests[corev1.ResourceCPU], defaultCPURequest; got.Cmp(want) != 0 {
+		t.Fatalf("cpu request = %s, want %s", got.String(), want.String())
+	}
+	if got, want := resources.Limits[corev1.ResourceCPU], resource.MustParse("1"); got.Cmp(want) != 0 {
+		t.Fatalf("cpu limit = %s, want %s", got.String(), want.String())
+	}
+}
+
+func TestEffectiveDefaultMCPResourceRequirements(t *testing.T) {
+	t.Run("uses built-in defaults when no K8s resources are configured", func(t *testing.T) {
+		defaults := EffectiveDefaultMCPResourceRequirements(v1.K8sSettingsSpec{})
+
+		if got, want := defaults.Requests[corev1.ResourceCPU], defaultCPURequest; got.Cmp(want) != 0 {
+			t.Fatalf("cpu request = %s, want %s", got.String(), want.String())
+		}
+		if got, want := defaults.Requests[corev1.ResourceMemory], defaultMCPMemoryRequest; got.Cmp(want) != 0 {
+			t.Fatalf("memory request = %s, want %s", got.String(), want.String())
+		}
+		if len(defaults.Limits) != 0 {
+			t.Fatalf("limits = %#v, want none", defaults.Limits)
+		}
+	})
+
+	t.Run("uses configured MCP resources and adds missing CPU request", func(t *testing.T) {
+		defaults := EffectiveDefaultMCPResourceRequirements(v1.K8sSettingsSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceMemory: resource.MustParse("1Gi"),
+				},
+			},
+		})
+
+		if got, want := defaults.Requests[corev1.ResourceCPU], defaultCPURequest; got.Cmp(want) != 0 {
+			t.Fatalf("cpu request = %s, want %s", got.String(), want.String())
+		}
+		if got, want := defaults.Requests[corev1.ResourceMemory], resource.MustParse("512Mi"); got.Cmp(want) != 0 {
+			t.Fatalf("memory request = %s, want %s", got.String(), want.String())
+		}
+		if got, want := defaults.Limits[corev1.ResourceMemory], resource.MustParse("1Gi"); got.Cmp(want) != 0 {
+			t.Fatalf("memory limit = %s, want %s", got.String(), want.String())
+		}
+	})
+}
+
+func TestMCPContainerResourcesAppliesServerCPURequestWithMemoryDefault(t *testing.T) {
+	serverResources := &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"),
+		},
+	}
+	resources := mcpContainerResources(serverResources, types.RuntimeNPX, false, v1.K8sSettingsSpec{})
+
+	if got, want := resources.Requests[corev1.ResourceCPU], resource.MustParse("250m"); got.Cmp(want) != 0 {
+		t.Fatalf("cpu request = %s, want %s", got.String(), want.String())
+	}
+	if got, want := resources.Requests[corev1.ResourceMemory], defaultMCPMemoryRequest; got.Cmp(want) != 0 {
+		t.Fatalf("memory request = %s, want %s", got.String(), want.String())
+	}
+}
 
 func TestReplaceHostWithServiceFQDN(t *testing.T) {
 	tests := []struct {
@@ -149,7 +299,7 @@ func TestNewKubernetesBackend_ServiceFQDN(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			backend := newKubernetesBackend(nil, nil, nil, Options{ServiceName: tt.serviceName, ServiceNamespace: tt.serviceNamespace, MCPClusterDomain: tt.clusterDomain})
+			backend := newKubernetesBackend(true, nil, nil, nil, nil, Options{ServiceName: tt.serviceName, ServiceNamespace: tt.serviceNamespace, MCPClusterDomain: tt.clusterDomain}, ResourceMaximums{})
 			k := backend.(*kubernetesBackend)
 			if k.serviceFQDN != tt.expectedFQDN {
 				t.Errorf("newKubernetesBackend() serviceFQDN = %v, want %v", k.serviceFQDN, tt.expectedFQDN)
@@ -161,7 +311,7 @@ func TestNewKubernetesBackend_ServiceFQDN(t *testing.T) {
 func TestK8sObjects_NanobotAgentExcludesAuditLogConfig(t *testing.T) {
 	k := newTestKubernetesBackend(t)
 
-	objs, err := k.k8sObjects(context.Background(), ServerConfig{
+	objs, err := k.k8sObjects(t.Context(), ServerConfig{
 		Runtime:              types.RuntimeContainerized,
 		MCPServerName:        "nanobot-agent-server",
 		MCPServerDisplayName: "Nanobot Agent Server",
@@ -188,7 +338,7 @@ func TestK8sObjects_NanobotAgentExcludesAuditLogConfig(t *testing.T) {
 func TestK8sObjects_NonAgentShimKeepsAuditLogConfig(t *testing.T) {
 	k := newTestKubernetesBackend(t)
 
-	objs, err := k.k8sObjects(context.Background(), ServerConfig{
+	objs, err := k.k8sObjects(t.Context(), ServerConfig{
 		Runtime:              types.RuntimeContainerized,
 		MCPServerName:        "standard-server",
 		MCPServerDisplayName: "Standard Server",
@@ -209,6 +359,55 @@ func TestK8sObjects_NonAgentShimKeepsAuditLogConfig(t *testing.T) {
 
 	shimConfigSecret := findSecret(t, objs, name.SafeConcatName("standard-server", "mcp", "config", "shim"))
 	assertHasAuditLogEnv(t, shimConfigSecret.Data)
+}
+
+func TestK8sObjects_NanobotShimUsesFixedResourceRequests(t *testing.T) {
+	k := newTestKubernetesBackend(t, &v1.K8sSettings{
+		ObjectMeta: metav1.ObjectMeta{Name: system.K8sSettingsName, Namespace: system.DefaultNamespace},
+		Spec: v1.K8sSettingsSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("250m"),
+					corev1.ResourceMemory: resource.MustParse("512Mi"),
+				},
+			},
+		},
+	})
+
+	objs, err := k.k8sObjects(t.Context(), ServerConfig{
+		Runtime:              types.RuntimeContainerized,
+		MCPServerName:        "standard-server",
+		MCPServerDisplayName: "Standard Server",
+		UserID:               "user-1",
+		OwnerUserID:          "user-2",
+		ContainerImage:       "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main",
+		ContainerPort:        8080,
+		ContainerPath:        "/mcp",
+		Command:              "server",
+		Args:                 []string{"run"},
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("k8sObjects() error = %v", err)
+	}
+
+	shimContainer := findContainer(t, findDeployment(t, objs, "standard-server"), "standard-server-shim")
+	cpuRequest := shimContainer.Resources.Requests[corev1.ResourceCPU]
+	if cpuRequest.String() != "5m" {
+		t.Fatalf("shim CPU request = %q, want %q", cpuRequest.String(), "5m")
+	}
+	memoryRequest := shimContainer.Resources.Requests[corev1.ResourceMemory]
+	if memoryRequest.String() != "64Mi" {
+		t.Fatalf("shim memory request = %q, want %q", memoryRequest.String(), "64Mi")
+	}
+	if len(shimContainer.Resources.Limits) > 0 {
+		t.Fatalf("shim resource limits = %v, want none", shimContainer.Resources.Limits)
+	}
 }
 
 func TestK8sObjects_ServicePorts(t *testing.T) {
@@ -233,7 +432,7 @@ func TestK8sObjects_ServicePorts(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			k := newTestKubernetesBackend(t)
-			objs, err := k.k8sObjects(context.Background(), ServerConfig{
+			objs, err := k.k8sObjects(t.Context(), ServerConfig{
 				Runtime:              types.RuntimeContainerized,
 				MCPServerName:        "test-server",
 				MCPServerDisplayName: "Test Server",
@@ -262,10 +461,185 @@ func TestK8sObjects_ServicePorts(t *testing.T) {
 	}
 }
 
+func TestK8sObjects_MCPContainerResources(t *testing.T) {
+	tests := []struct {
+		name              string
+		server            ServerConfig
+		settings          *v1.K8sSettings
+		resourceMaximums  ResourceMaximums
+		wantCPURequest    string
+		wantMemoryRequest string
+		wantMemoryLimit   string
+	}{
+		{
+			name: "non-agent default requests 200Mi memory",
+			server: ServerConfig{
+				Runtime: types.RuntimeContainerized,
+			},
+			wantMemoryRequest: "200Mi",
+		},
+		{
+			name: "non-agent implicit defaults are capped by maximums",
+			server: ServerConfig{
+				Runtime: types.RuntimeContainerized,
+			},
+			resourceMaximums: ResourceMaximums{
+				CPURequest:    new(resource.MustParse("5m")),
+				MemoryRequest: new(resource.MustParse("128Mi")),
+			},
+			wantCPURequest:    "5m",
+			wantMemoryRequest: "128Mi",
+		},
+		{
+			name: "nanobot agent default requests 400Mi memory",
+			server: ServerConfig{
+				Runtime:          types.RuntimeContainerized,
+				NanobotAgentName: "agent-1",
+			},
+			wantMemoryRequest: "400Mi",
+		},
+		{
+			name: "nanobot agent implicit defaults are capped by maximums",
+			server: ServerConfig{
+				Runtime:          types.RuntimeContainerized,
+				NanobotAgentName: "agent-1",
+			},
+			resourceMaximums: ResourceMaximums{
+				CPURequest:    new(resource.MustParse("5m")),
+				MemoryRequest: new(resource.MustParse("256Mi")),
+			},
+			wantCPURequest:    "5m",
+			wantMemoryRequest: "256Mi",
+		},
+		{
+			name: "nanobot agent uses dedicated resources",
+			server: ServerConfig{
+				Runtime:          types.RuntimeContainerized,
+				NanobotAgentName: "agent-1",
+			},
+			settings: &v1.K8sSettings{
+				ObjectMeta: metav1.ObjectMeta{Name: system.K8sSettingsName, Namespace: system.DefaultNamespace},
+				Spec: v1.K8sSettingsSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("250Mi")},
+					},
+					NanobotAgentResources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")},
+						Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+					},
+				},
+			},
+			wantMemoryRequest: "512Mi",
+			wantMemoryLimit:   "1Gi",
+		},
+		{
+			name: "remote runtime hard-codes 100Mi memory request",
+			server: ServerConfig{
+				Runtime: types.RuntimeRemote,
+			},
+			settings: &v1.K8sSettings{
+				ObjectMeta: metav1.ObjectMeta{Name: system.K8sSettingsName, Namespace: system.DefaultNamespace},
+				Spec: v1.K8sSettingsSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("250Mi")},
+						Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+					},
+				},
+			},
+			wantMemoryRequest: "100Mi",
+		},
+		{
+			name: "composite runtime hard-codes 100Mi memory request",
+			server: ServerConfig{
+				Runtime: types.RuntimeComposite,
+			},
+			settings: &v1.K8sSettings{
+				ObjectMeta: metav1.ObjectMeta{Name: system.K8sSettingsName, Namespace: system.DefaultNamespace},
+				Spec: v1.K8sSettingsSpec{
+					Resources: &corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("250Mi")},
+						Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+					},
+				},
+			},
+			wantMemoryRequest: "100Mi",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k := newTestKubernetesBackend(t)
+			k.resourceMaximums = tt.resourceMaximums
+			if tt.settings != nil {
+				scheme := runtime.NewScheme()
+				if err := v1.AddToScheme(scheme); err != nil {
+					t.Fatalf("AddToScheme() error = %v", err)
+				}
+				k.obotClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.settings).Build()
+			}
+
+			server := tt.server
+			server.MCPServerName = "test-server"
+			server.MCPServerDisplayName = "Test Server"
+			server.UserID = "user-1"
+			server.OwnerUserID = "user-2"
+			server.ContainerImage = "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main"
+			server.ContainerPort = 8080
+			server.ContainerPath = "/mcp"
+			server.Command = "server"
+			server.Args = []string{"run"}
+
+			objs, err := k.k8sObjects(t.Context(), server, nil)
+			if err != nil {
+				t.Fatalf("k8sObjects() error = %v", err)
+			}
+
+			container := findContainer(t, findDeployment(t, objs, "test-server"), "mcp")
+			memoryRequest := container.Resources.Requests[corev1.ResourceMemory]
+			if memoryRequest.String() != tt.wantMemoryRequest {
+				t.Fatalf("memory request = %q, want %q", memoryRequest.String(), tt.wantMemoryRequest)
+			}
+			cpuRequest := container.Resources.Requests[corev1.ResourceCPU]
+			wantCPURequest := tt.wantCPURequest
+			if wantCPURequest == "" {
+				wantCPURequest = "10m"
+			}
+			if cpuRequest.String() != wantCPURequest {
+				t.Fatalf("CPU request = %q, want %q", cpuRequest.String(), wantCPURequest)
+			}
+			memoryLimit, hasMemoryLimit := container.Resources.Limits[corev1.ResourceMemory]
+			if tt.wantMemoryLimit == "" && hasMemoryLimit {
+				t.Fatalf("unexpected memory limit: %s", memoryLimit.String())
+			}
+			if tt.wantMemoryLimit != "" && (!hasMemoryLimit || memoryLimit.String() != tt.wantMemoryLimit) {
+				t.Fatalf("memory limit = %q, want %q", memoryLimit.String(), tt.wantMemoryLimit)
+			}
+		})
+	}
+}
+
+func TestK8sObjectsAllowsSystemServerResourcesAboveMaximum(t *testing.T) {
+	k := newTestKubernetesBackend(t)
+	k.resourceMaximums = ResourceMaximums{CPURequest: new(resource.MustParse("100m"))}
+
+	server := testK8sServerConfig()
+	server.SystemMCPServer = true
+	server.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("250m"),
+		},
+	}
+
+	if _, err := k.k8sObjects(t.Context(), server, nil); err != nil {
+		t.Fatalf("expected system MCP server resources to bypass maximums: %v", err)
+	}
+}
+
 func TestAnalyzePodStatus(t *testing.T) {
 	tests := []struct {
 		name            string
 		pod             corev1.Pod
+		isAgent         bool
 		wantRetryable   bool
 		wantErr         error
 		wantErrContains string
@@ -342,6 +716,28 @@ func TestAnalyzePodStatus(t *testing.T) {
 			wantErrContains: "pod failed",
 		},
 		{
+			name: "succeeded phase fails health check timeout for non-agent",
+			pod: corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase: corev1.PodSucceeded,
+				},
+			},
+			wantErr:         ErrHealthCheckTimeout,
+			wantErrContains: "pod succeeded and exited",
+		},
+		{
+			name: "succeeded phase remains retryable for agent",
+			pod: corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase: corev1.PodSucceeded,
+				},
+			},
+			isAgent:         true,
+			wantRetryable:   true,
+			wantErr:         ErrHealthCheckTimeout,
+			wantErrContains: "pod succeeded and exited",
+		},
+		{
 			name: "repeated terminated errors fail crash loop",
 			pod: corev1.Pod{
 				Status: corev1.PodStatus{
@@ -374,7 +770,7 @@ func TestAnalyzePodStatus(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			retryable, err := analyzePodStatus(&tt.pod)
+			retryable, err := analyzePodStatus(&tt.pod, tt.isAgent)
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("analyzePodStatus() error = %v, want %v", err, tt.wantErr)
@@ -399,6 +795,89 @@ type fakeWithWatch struct {
 
 func (f *fakeWithWatch) Watch(_ context.Context, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
 	return f.watcher, nil
+}
+
+func TestUpdatedMCPPodName_SucceededPodAgentRetryBehavior(t *testing.T) {
+	tests := []struct {
+		name            string
+		nanobotAgent    string
+		wantErrContains string
+	}{
+		{
+			name:            "non-agent succeeded pod fails immediately",
+			wantErrContains: "pod succeeded and exited",
+		},
+		{
+			name:            "agent succeeded pod remains retryable",
+			nanobotAgent:    "agent-1",
+			wantErrContains: "watch retries",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := appsv1.AddToScheme(scheme); err != nil {
+				t.Fatalf("AddToScheme(appsv1) error = %v", err)
+			}
+			if err := corev1.AddToScheme(scheme); err != nil {
+				t.Fatalf("AddToScheme(corev1) error = %v", err)
+			}
+
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-server",
+					Namespace: "obot-mcp",
+				},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 1,
+					UpdatedReplicas:    1,
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "test-server-pod",
+					Namespace:         "obot-mcp",
+					CreationTimestamp: metav1.Now(),
+					Labels: map[string]string{
+						"app": "test-server",
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodSucceeded,
+				},
+			}
+
+			watcher := watch.NewFake()
+			go func() {
+				watcher.Add(deployment.DeepCopy())
+				watcher.Stop()
+			}()
+
+			client := &fakeWithWatch{
+				Client:  fake.NewClientBuilder().WithScheme(scheme).WithObjects(deployment, pod).Build(),
+				watcher: watcher,
+			}
+
+			k := &kubernetesBackend{
+				client:       client,
+				cachedClient: client,
+				mcpNamespace: "obot-mcp",
+			}
+
+			_, err := k.updatedMCPPodName(t.Context(), "http://mcp.example.com", "test-server", ServerConfig{
+				Runtime:          types.RuntimeRemote,
+				NanobotAgentName: tt.nanobotAgent,
+				StartupTimeout:   time.Second,
+			}, "")
+			if !errors.Is(err, ErrHealthCheckTimeout) {
+				t.Fatalf("updatedMCPPodName() error = %v, want %v", err, ErrHealthCheckTimeout)
+			}
+			if !strings.Contains(err.Error(), tt.wantErrContains) {
+				t.Fatalf("updatedMCPPodName() error = %q, want to contain %q", err, tt.wantErrContains)
+			}
+		})
+	}
 }
 
 func TestUpdatedMCPPodName_ContainerStartupDeadlineExceeded(t *testing.T) {
@@ -457,10 +936,11 @@ func TestUpdatedMCPPodName_ContainerStartupDeadlineExceeded(t *testing.T) {
 
 	k := &kubernetesBackend{
 		client:       client,
+		cachedClient: client,
 		mcpNamespace: "obot-mcp",
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
 	_, err := k.updatedMCPPodName(ctx, "http://mcp.example.com", "test-server", ServerConfig{
@@ -475,7 +955,246 @@ func TestUpdatedMCPPodName_ContainerStartupDeadlineExceeded(t *testing.T) {
 	}
 }
 
-func newTestKubernetesBackend(t *testing.T) *kubernetesBackend {
+func TestK8sObjects_ManagedImagePullSecrets(t *testing.T) {
+	managedSecrets := []v1.ImagePullSecret{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-b", Namespace: system.DefaultNamespace},
+			Spec:       v1.ImagePullSecretSpec{Enabled: true},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "disabled", Namespace: system.DefaultNamespace},
+			Spec:       v1.ImagePullSecretSpec{Enabled: false},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-a", Namespace: system.DefaultNamespace},
+			Spec:       v1.ImagePullSecretSpec{Enabled: true},
+		},
+	}
+
+	objs := make([]client.Object, 0, len(managedSecrets))
+	for i := range managedSecrets {
+		objs = append(objs, &managedSecrets[i])
+	}
+	k := newTestKubernetesBackend(t, objs...)
+
+	objs, err := k.k8sObjects(t.Context(), ServerConfig{
+		Runtime:              types.RuntimeContainerized,
+		MCPServerName:        "test-server",
+		MCPServerDisplayName: "Test Server",
+		UserID:               "user-1",
+		OwnerUserID:          "user-2",
+		ContainerImage:       "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main",
+		ContainerPort:        8080,
+		ContainerPath:        "/mcp",
+		Command:              "server",
+		Args:                 []string{"run"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("k8sObjects() error = %v", err)
+	}
+
+	dep := findDeployment(t, objs, "test-server")
+	assertImagePullSecrets(t, dep, []string{"managed-a", "managed-b"})
+
+	expectedHash := ComputeK8sSettingsHash(v1.K8sSettingsSpec{}, nil, types.RuntimeContainerized, false, ResourceMaximums{}, []string{"managed-b", "managed-a"})
+	if dep.Annotations["obot.ai/k8s-settings-hash"] != expectedHash {
+		t.Fatalf("k8s settings hash = %q, want %q", dep.Annotations["obot.ai/k8s-settings-hash"], expectedHash)
+	}
+}
+
+func TestK8sObjects_StaticImagePullSecretsOverrideManaged(t *testing.T) {
+	k := newTestKubernetesBackend(t,
+		&v1.ImagePullSecret{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed", Namespace: system.DefaultNamespace},
+			Spec:       v1.ImagePullSecretSpec{Enabled: true},
+		},
+	)
+	k.imagePullSecrets = []string{"static-b", "static-a", "static-a"}
+
+	objs, err := k.k8sObjects(t.Context(), ServerConfig{
+		Runtime:              types.RuntimeContainerized,
+		MCPServerName:        "test-server",
+		MCPServerDisplayName: "Test Server",
+		UserID:               "user-1",
+		OwnerUserID:          "user-2",
+		ContainerImage:       "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main",
+		ContainerPort:        8080,
+		ContainerPath:        "/mcp",
+		Command:              "server",
+		Args:                 []string{"run"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("k8sObjects() error = %v", err)
+	}
+
+	dep := findDeployment(t, objs, "test-server")
+	assertImagePullSecrets(t, dep, []string{"static-a", "static-b"})
+}
+
+func TestRestartServerAddsManagedImagePullSecretsToFreshDeployment(t *testing.T) {
+	k := newTestKubernetesBackend(t,
+		&v1.K8sSettings{
+			ObjectMeta: metav1.ObjectMeta{Name: system.K8sSettingsName, Namespace: system.DefaultNamespace},
+			Spec:       v1.K8sSettingsSpec{},
+		},
+	)
+	server := ServerConfig{
+		Runtime:              types.RuntimeContainerized,
+		MCPServerName:        "test-server",
+		MCPServerDisplayName: "Test Server",
+		UserID:               "user-1",
+		OwnerUserID:          "user-2",
+		ContainerImage:       "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main",
+		ContainerPort:        8080,
+		ContainerPath:        "/mcp",
+		Command:              "server",
+		Args:                 []string{"run"},
+	}
+
+	objs, err := k.k8sObjects(t.Context(), server, nil)
+	if err != nil {
+		t.Fatalf("k8sObjects() error = %v", err)
+	}
+	dep := findDeployment(t, objs, "test-server")
+
+	runtimeScheme := runtime.NewScheme()
+	if err := appsv1.AddToScheme(runtimeScheme); err != nil {
+		t.Fatalf("AddToScheme() error = %v", err)
+	}
+	if err := corev1.AddToScheme(runtimeScheme); err != nil {
+		t.Fatalf("AddToScheme() error = %v", err)
+	}
+	k.client = fake.NewClientBuilder().WithScheme(runtimeScheme).WithObjects(dep).Build()
+
+	if err := k.obotClient.Create(t.Context(), &v1.ImagePullSecret{
+		ObjectMeta: metav1.ObjectMeta{Name: "managed", Namespace: system.DefaultNamespace},
+		Spec:       v1.ImagePullSecretSpec{Enabled: true},
+	}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	if err := k.restartServer(t.Context(), server); err != nil {
+		t.Fatalf("restartServer() error = %v", err)
+	}
+
+	var updated appsv1.Deployment
+	if err := k.client.Get(t.Context(), client.ObjectKey{Name: "test-server", Namespace: "obot-mcp"}, &updated); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	assertImagePullSecrets(t, &updated, []string{"managed"})
+}
+
+func TestStrategicMergePatchReplacesImagePullSecrets(t *testing.T) {
+	dep := &appsv1.Deployment{
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "old-secret"}},
+				},
+			},
+		},
+	}
+	original, err := json.Marshal(dep)
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+
+	patch, err := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"imagePullSecrets": []map[string]any{
+						{"$patch": "replace"},
+						{"name": "new-secret"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+
+	patched, err := strategicpatch.StrategicMergePatch(original, patch, appsv1.Deployment{})
+	if err != nil {
+		t.Fatalf("StrategicMergePatch() error = %v", err)
+	}
+
+	var updated appsv1.Deployment
+	if err := json.Unmarshal(patched, &updated); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+
+	assertImagePullSecrets(t, &updated, []string{"new-secret"})
+}
+
+func TestResourcesMatchIgnoresExtraActualKeys(t *testing.T) {
+	actual := corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("1"),
+			corev1.ResourceMemory:           resource.MustParse("1Gi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+		},
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("500m"),
+			corev1.ResourceMemory:           resource.MustParse("512Mi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+		},
+	}
+	desired := &corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1"),
+			corev1.ResourceMemory: resource.MustParse("1Gi"),
+		},
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("500m"),
+			corev1.ResourceMemory: resource.MustParse("512Mi"),
+		},
+	}
+
+	if !resourcesMatch(actual, desired) {
+		t.Fatal("expected resources with extra actual ephemeral-storage keys to match")
+	}
+
+	desired.Requests[corev1.ResourceMemory] = resource.MustParse("1Gi")
+	if resourcesMatch(actual, desired) {
+		t.Fatal("expected differing desired memory request to fail")
+	}
+}
+
+func TestTolerationsMatchIgnoresExtraActualTolerations(t *testing.T) {
+	actual := []corev1.Toleration{
+		{
+			Key:      "kubernetes.io/arch",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "amd64",
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+	}
+
+	if !tolerationsMatch(actual, nil) {
+		t.Fatal("expected extra actual tolerations to match empty desired tolerations")
+	}
+
+	desired := []corev1.Toleration{
+		{
+			Key:      "workload",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "mcp",
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+	}
+	if tolerationsMatch(actual, desired) {
+		t.Fatal("expected missing desired toleration to fail")
+	}
+
+	actual = append(actual, desired[0])
+	if !tolerationsMatch(actual, desired) {
+		t.Fatal("expected desired toleration plus extra actual toleration to match")
+	}
+}
+
+func newTestKubernetesBackend(t *testing.T, objs ...client.Object) *kubernetesBackend {
 	t.Helper()
 
 	scheme := runtime.NewScheme()
@@ -483,11 +1202,31 @@ func newTestKubernetesBackend(t *testing.T) *kubernetesBackend {
 		t.Fatalf("AddToScheme() error = %v", err)
 	}
 
+	clientBuilder := fake.NewClientBuilder().WithScheme(scheme)
+	if len(objs) > 0 {
+		clientBuilder = clientBuilder.WithObjects(objs...)
+	}
+
 	return &kubernetesBackend{
 		baseImage:           "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main",
 		remoteShimBaseImage: "ghcr.io/obot-platform/remote-shim:main",
 		mcpNamespace:        "obot-mcp",
-		obotClient:          fake.NewClientBuilder().WithScheme(scheme).Build(),
+		obotClient:          clientBuilder.Build(),
+	}
+}
+
+func testK8sServerConfig() ServerConfig {
+	return ServerConfig{
+		Runtime:              types.RuntimeContainerized,
+		MCPServerName:        "test-server",
+		MCPServerDisplayName: "Test Server",
+		UserID:               "user-1",
+		OwnerUserID:          "user-2",
+		ContainerImage:       "ghcr.io/obot-platform/mcp-images/stdio-wrapper:main",
+		ContainerPort:        8080,
+		ContainerPath:        "/mcp",
+		Command:              "server",
+		Args:                 []string{"run"},
 	}
 }
 
@@ -533,6 +1272,19 @@ func findDeployment(t *testing.T, objs []client.Object, deploymentName string) *
 	return nil
 }
 
+func findContainer(t *testing.T, deployment *appsv1.Deployment, containerName string) corev1.Container {
+	t.Helper()
+
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == containerName {
+			return container
+		}
+	}
+
+	t.Fatalf("container %q not found", containerName)
+	return corev1.Container{}
+}
+
 func assertServicePort(t *testing.T, service *corev1.Service, portName string, port int32, targetPort intstr.IntOrString) {
 	t.Helper()
 
@@ -549,6 +1301,19 @@ func assertServicePort(t *testing.T, service *corev1.Service, portName string, p
 	}
 
 	t.Fatalf("service port %q not found", portName)
+}
+
+func assertImagePullSecrets(t *testing.T, dep *appsv1.Deployment, expected []string) {
+	t.Helper()
+
+	actual := make([]string, 0, len(dep.Spec.Template.Spec.ImagePullSecrets))
+	for _, ref := range dep.Spec.Template.Spec.ImagePullSecrets {
+		actual = append(actual, ref.Name)
+	}
+
+	if strings.Join(actual, ",") != strings.Join(expected, ",") {
+		t.Fatalf("image pull secrets = %v, want %v", actual, expected)
+	}
 }
 
 func assertNoAuditLogEnv(t *testing.T, env map[string][]byte) {

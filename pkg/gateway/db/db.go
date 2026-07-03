@@ -64,6 +64,18 @@ func (db *DB) AutoMigrate() (err error) {
 		return fmt.Errorf("failed to migrate mcp_audit_log client info: %w", err)
 	}
 
+	if err = migrateRunTokenActivityInputOutput(tx); err != nil {
+		return fmt.Errorf("failed to rename run_token_activities token columns: %w", err)
+	}
+
+	if err = dropRunTokenActivityPersonalToken(tx); err != nil {
+		return fmt.Errorf("failed to drop run_token_activities personal_token column: %w", err)
+	}
+
+	if err = migrateUserDailyTokenLimits(tx); err != nil {
+		return fmt.Errorf("failed to rename users daily token limit columns: %w", err)
+	}
+
 	if err = migrateIfEntryNotFoundInMigrationsTable(tx, "drop_session_cookies", dropSessionCookiesTable); err != nil {
 		return fmt.Errorf("failed to drop session_cookies table: %w", err)
 	}
@@ -80,20 +92,18 @@ func (db *DB) AutoMigrate() (err error) {
 		return fmt.Errorf("failed to drop state columns from mcp_oauth_tokens: %w", err)
 	}
 
-	if err = migrateIfEntryNotFoundInMigrationsTable(tx, "apikey_skills_access_backfill", migrateAPIKeySkillsAccess); err != nil {
-		return fmt.Errorf("failed to migrate API key skills access: %w", err)
+	if err = migrateIfEntryNotFoundInMigrationsTable(tx, "drop_run_thread_run_states_tables", dropRunThreadAndRunStatesTables); err != nil {
+		return fmt.Errorf("failed to drop run, thread, and run_states tables: %w", err)
 	}
 
-	if err := tx.AutoMigrate(&GptscriptCredential{}); err != nil {
-		return fmt.Errorf("failed to auto migrate GptscriptCredential: %w", err)
+	if err = migrateIfEntryNotFoundInMigrationsTable(tx, "apikey_skills_access_backfill", migrateAPIKeySkillsAccess); err != nil {
+		return fmt.Errorf("failed to migrate API key skills access: %w", err)
 	}
 
 	if err := tx.AutoMigrate(
 		types.AuthToken{},
 		types.TokenRequest{},
 		types.LLMProxyActivity{},
-		types.OAuthTokenRequestChallenge{},
-		types.OAuthTokenResponse{},
 		types.User{},
 		types.Identity{},
 		types.Group{},
@@ -101,8 +111,6 @@ func (db *DB) AutoMigrate() (err error) {
 		types.GroupRoleAssignment{},
 		types.APIActivity{},
 		types.Image{},
-		types.RunState{},
-		types.FileScannerConfig{},
 		types.RunTokenActivity{},
 		types.MCPOAuthToken{},
 		types.MCPOAuthPendingState{},
@@ -118,8 +126,13 @@ func (db *DB) AutoMigrate() (err error) {
 		types.DeviceScanPlugin{},
 		types.DeviceScanFile{},
 		types.DeviceScanClient{},
+		types.Credential{},
 	); err != nil {
 		return fmt.Errorf("failed to auto migrate gateway types: %w", err)
+	}
+
+	if err = migrateIfEntryNotFoundInMigrationsTable(tx, "mcp_audit_log_source_type_backfill", migrateMCPAuditLogSourceType); err != nil {
+		return fmt.Errorf("failed to migrate mcp_audit_log source type: %w", err)
 	}
 
 	// MIGRATION: replace mcp_server_instance with mcp_id as the new primary key.

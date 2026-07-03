@@ -6,31 +6,35 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	"github.com/obot-platform/obot/pkg/api"
+	"github.com/obot-platform/obot/pkg/api/authz"
 	"github.com/obot-platform/obot/pkg/api/handlers"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apiserver/pkg/authentication/user"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type Handler struct {
-	acrHelper      *accesscontrolrule.Helper
-	serverURL      string
-	registryNoAuth bool
-	mimeFetcher    *mimeFetcher
+	acrHelper                 *accesscontrolrule.Helper
+	serverURL                 string
+	registryNoAuth            bool
+	mimeFetcher               *mimeFetcher
+	secretBindingAllowedLabel string
 }
 
-func NewHandler(acrHelper *accesscontrolrule.Helper, serverURL string, registryNoAuth bool) *Handler {
+func NewHandler(acrHelper *accesscontrolrule.Helper, serverURL string, registryNoAuth bool, secretBindingAllowedLabel string) *Handler {
 	return &Handler{
-		acrHelper:      acrHelper,
-		serverURL:      serverURL,
-		registryNoAuth: registryNoAuth,
-		mimeFetcher:    newMimeFetcher(),
+		acrHelper:                 acrHelper,
+		serverURL:                 serverURL,
+		registryNoAuth:            registryNoAuth,
+		mimeFetcher:               newMimeFetcher(),
+		secretBindingAllowedLabel: secretBindingAllowedLabel,
 	}
 }
 
@@ -46,12 +50,12 @@ func (h *Handler) ListServers(req api.Context) error {
 		return fmt.Errorf("failed to generate reverse DNS: %w", err)
 	}
 
-	// Collect servers based on registry mode
+	// Collect servers based on the request user.
 	var servers []types.RegistryServerResponse
-	if h.registryNoAuth {
-		servers, err = h.collectAccessibleServersNoAuth(req, reverseDNS)
-	} else {
+	if registryUserAuthenticated(req.User) {
 		servers, err = h.collectAccessibleServers(req, reverseDNS)
+	} else {
+		servers, err = h.collectAccessibleServersNoAuth(req, reverseDNS)
 	}
 	if err != nil {
 		return err
@@ -66,6 +70,10 @@ func (h *Handler) ListServers(req api.Context) error {
 	response := paginateServers(servers, cursor, limit)
 
 	return req.Write(response)
+}
+
+func registryUserAuthenticated(u user.Info) bool {
+	return u != nil && !slices.Contains(u.GetGroups(), authz.UnauthenticatedGroup)
 }
 
 func (h *Handler) collectAccessibleServers(req api.Context, reverseDNS string) ([]types.RegistryServerResponse, error) {
@@ -89,7 +97,7 @@ func (h *Handler) collectAccessibleServers(req api.Context, reverseDNS string) (
 			continue
 		}
 
-		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name])
+		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name], h.secretBindingAllowedLabel)
 		if err != nil {
 			continue
 		}
@@ -136,7 +144,7 @@ func (h *Handler) collectAccessibleServers(req api.Context, reverseDNS string) (
 			continue
 		}
 
-		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name])
+		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name], h.secretBindingAllowedLabel)
 		if err != nil {
 			continue
 		}
@@ -178,7 +186,7 @@ func (h *Handler) collectAccessibleServers(req api.Context, reverseDNS string) (
 			continue
 		}
 
-		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name])
+		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name], h.secretBindingAllowedLabel)
 		if err != nil {
 			continue
 		}
@@ -211,6 +219,10 @@ func (h *Handler) collectAccessibleServersNoAuth(req api.Context, reverseDNS str
 
 	// Filter for wildcard ACR access
 	for _, entry := range entryList.Items {
+		if handlers.HideMultiUserCatalogEntry(req, entry) {
+			continue
+		}
+
 		hasWildcardAccess, err := h.acrHelper.HasWildcardAccessToMCPServerCatalogEntryInCatalog(
 			entry.Name,
 			system.DefaultCatalog,
@@ -263,7 +275,7 @@ func (h *Handler) collectAccessibleServersNoAuth(req api.Context, reverseDNS str
 		// Get credentials
 		credEnv, _ := h.getCredentialsForServer(req, server, "", system.DefaultCatalog, "")
 
-		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credEnv)
+		mergedCredEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credEnv, h.secretBindingAllowedLabel)
 		if err != nil {
 			continue
 		}
@@ -332,6 +344,9 @@ func (h *Handler) listCatalogEntriesInCatalog(
 	for _, entry := range entryList.Items {
 		// Skip if already added via user's personal server
 		if exclude[entry.Name] {
+			continue
+		}
+		if handlers.HideMultiUserCatalogEntry(req, entry) {
 			continue
 		}
 
@@ -425,6 +440,9 @@ func (h *Handler) listCatalogEntriesInWorkspaces(
 		for _, entry := range entryList.Items {
 			// Skip if already added
 			if exclude[entry.Name] {
+				continue
+			}
+			if handlers.HideMultiUserCatalogEntry(req, entry) {
 				continue
 			}
 
@@ -527,7 +545,7 @@ func (h *Handler) getCredentialsForServers(
 	}
 
 	// List credentials
-	creds, err := req.GPTClient.ListCredentials(req.Context(), gptscript.ListCredentialsOptions{
+	creds, err := req.GatewayClient.ListCredentials(req.Context(), gateway.ListCredentialsOptions{
 		CredentialContexts: credCtxs,
 	})
 	if err != nil {
@@ -537,13 +555,13 @@ func (h *Handler) getCredentialsForServers(
 	// Reveal and build map
 	credMap := make(map[string]map[string]string)
 	for _, cred := range creds {
-		if _, ok := credMap[cred.ToolName]; !ok {
-			revealed, err := req.GPTClient.RevealCredential(req.Context(), []string{cred.Context}, cred.ToolName)
+		if _, ok := credMap[cred.Name]; !ok {
+			revealed, err := req.GatewayClient.RevealCredential(req.Context(), []string{cred.Context}, cred.Name)
 			if err != nil {
 				// Skip if credential not found
 				continue
 			}
-			credMap[cred.ToolName] = revealed.Env
+			credMap[cred.Name] = revealed.Secrets
 		}
 	}
 
@@ -557,13 +575,13 @@ func (h *Handler) getCredentialsForServer(
 ) (map[string]string, error) {
 	ctx := h.buildCredentialContext(server, userID, catalogID, workspaceID)
 
-	revealed, err := req.GPTClient.RevealCredential(req.Context(), []string{ctx}, server.Name)
+	revealed, err := req.GatewayClient.RevealCredential(req.Context(), []string{ctx}, server.Name)
 	if err != nil {
 		// Return empty map if not found
 		return make(map[string]string), nil
 	}
 
-	return revealed.Env, nil
+	return revealed.Secrets, nil
 }
 
 func (h *Handler) buildCredentialContext(
@@ -765,7 +783,7 @@ func (h *Handler) findMCPServer(req api.Context, serverName, reverseDNS string) 
 	// Get the credentials for the server. We ignore errors if we get any,
 	// as we can still convert the server anyway and display it.
 	// Worst-case scenario is that a server that is configured will show up without a connect URL.
-	if server.Spec.UserID == req.User.GetUID() && server.Spec.MCPCatalogID == "" && server.Spec.PowerUserWorkspaceID == "" {
+	if server.Spec.IsOwnedBy(req.User.GetUID()) && server.Spec.IsSingleUser() {
 		// Personal server - user owns it
 		slug, err = handlers.SlugForMCPServer(req.Context(), req.Storage, server, req.User.GetUID(), "", "")
 		if err != nil {
@@ -807,7 +825,7 @@ func (h *Handler) findMCPServer(req api.Context, serverName, reverseDNS string) 
 		return types.RegistryServerResponse{}, fmt.Errorf("server not found")
 	}
 
-	credEnv, err = mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credEnv)
+	credEnv, err = mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credEnv, h.secretBindingAllowedLabel)
 	if err != nil {
 		return types.RegistryServerResponse{}, fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -820,6 +838,9 @@ func (h *Handler) findMCPServerCatalogEntry(req api.Context, entryName string, r
 	var entry v1.MCPServerCatalogEntry
 	err := req.Get(&entry, entryName)
 	if err != nil {
+		return types.RegistryServerResponse{}, fmt.Errorf("catalog entry not found")
+	}
+	if handlers.HideMultiUserCatalogEntry(req, entry) {
 		return types.RegistryServerResponse{}, fmt.Errorf("catalog entry not found")
 	}
 

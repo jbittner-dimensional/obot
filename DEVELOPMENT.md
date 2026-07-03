@@ -33,13 +33,13 @@ To run the User UI in GoLand or WebStorm:
 
 Then you're ready to run or debug this target.
 
-## Developing Obot Tools
+## Developing Obot Providers
 
-Obot has a set of packaged tools. These tools are in the repo `github.com/obot-platform/tools`. By default, Obot will pull the tools from this repo. However, when developing tools in this repo, you can follow these steps to use a local copy.
+Obot has a set of providers. These are in the repo `github.com/obot-platform/providers`. By default, Obot will pull the providers' configuration from this repo. However, when developing tools in this repo, you can follow these steps to use a local copy.
 
-1. Clone `github.com/obot-platform/tools` to your local machine.
-2. In the root directory of the tools repo on your local machine, run `make build`.
-3. Run the Obot server, either with `make dev` or in your IDE, with the `GPTSCRIPT_TOOL_REMAP` environment variable set to `github.com/obot-platform/tools=<local-tools-fork-root-directory>`; e.g. If you cloned the tools repo to the directory "above" the Obot repo, you'd use `GPTSCRIPT_TOOL_REMAP='github.com/obot-platform/tools=../tools' make dev`.
+1. Clone `github.com/obot-platform/providers` to your local machine.
+2. In the root directory of the tools repo on your local machine, run `make build-images`.
+3. Run the Obot server, either with `make dev` or in your IDE, with the `OBOT_SERVER_PROVIDER_REGISTRIES` environment variable set to `<local-tools-fork-root-directory>`; e.g. If you cloned the tools repo to the directory "above" the Obot repo, you'd use `OBOT_SERVER_PROVIDER_REGISTRIES='../providers' make dev`.
 
 Now, any time one of these tools is run, your local copy will be used.
 
@@ -47,7 +47,7 @@ Now, any time one of these tools is run, your local copy will be used.
 > Any time you change a Go based tool in your local repo, you must run `make build` in the tools repo for the changes to take effect with Obot.
 
 > [!NOTE]
-> Tool definitions and metadata are only synced to Obot every hour. Therefore, if you make a change to the tool in your local machine, it may not reflect immediately in Obot. Rest assured that the latest version is used when running the tool.
+> Provider definitions and metadata are only synced to Obot every hour. Therefore, if you make a change to the provider on your local machine, it may not reflect immediately in Obot.
 
 ## Obot Server Dev Mode
 
@@ -85,10 +85,6 @@ make otel-jaeger-logs
 make otel-jaeger-down
 ```
 
-## Obot Credentials
-
-The GPTScript credentials for Obot are, by default, stored in a SQLite database called `obot-credentials.db` in the root of the obot repo. You can use the `sqlite3` CLI to inspect the database directly: `sqlite3 obot-credentials.db`.
-
 ## Resetting
 
 There may be times when you want to completely wipe your setup and start fresh. The location of data and caches is dependent on your system. For Mac or Linux, you can run the respective command in the root of the obot repo on your local machine.
@@ -96,19 +92,15 @@ There may be times when you want to completely wipe your setup and start fresh. 
 On Mac:
 ```bash
 rm -rf ~/Library/Application\ Support/obot &&
-rm -rf ~/Library/Application\ Support/gptscript &&
 rm -rf ~/Library/Caches/obot &&
-rm -rf ~/Library/Caches/gptscript &&
-rm obot.db obot-credentials.db
+rm obot.db
 ```
 
 On Linux:
 ```bash
 rm -rf ~/.local/share/obot &&
-rm -rf ~/.local/share/gptscript &&
 rm -rf ~/.cache/obot &&
-rm -rf ~/.cache/gptscript &&
-rm obot.db obot-credentials.db
+rm obot.db
 ```
 
 ## Serving the Documentation
@@ -118,3 +110,96 @@ The documentation for Obot is in the main repo. You can serve the documentation 
 ## Other Configuration
 
 Obot is configured via environment variables. You can see the relevant environment variables by building the binary (as above) and running `./bin/obot server --help`. There is also documentation available. You can serve the documentation locally as above.
+
+## Running Obot Locally with Kubernetes (Nanobot Agents)
+
+Nanobot agent containers run in Kubernetes and need to reach your local Obot process. This requires [Telepresence](https://www.telepresence.io/) to bridge the network between your Mac and the cluster.
+
+### Prerequisites
+
+- [Rancher Desktop](https://rancherdesktop.io/) (or another local Kubernetes setup)
+- [Telepresence](https://www.telepresence.io/docs/install/) v2.x
+- Local images loaded into containerd (see below)
+
+### 1. Load local images into containerd
+
+Rancher Desktop uses containerd, not Docker's image store. Load any locally built images with:
+
+```bash
+docker save nanobot:local | nerdctl --address /var/run/docker/containerd/containerd.sock load
+docker save nanobot-agent:local | nerdctl --address /var/run/docker/containerd/containerd.sock load
+```
+
+### 2. Configure the cluster namespaces
+
+The `obot-mcp` namespace is where MCP server pods run. It must exist with PSA set to `privileged` (required for Telepresence's network init container):
+
+```bash
+kubectl create namespace obot-mcp --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace obot-mcp \
+  pod-security.kubernetes.io/enforce=privileged \
+  pod-security.kubernetes.io/audit=restricted \
+  pod-security.kubernetes.io/warn=restricted \
+  --overwrite
+```
+
+The `default` namespace also needs PSA set to `privileged` for Telepresence:
+
+```bash
+kubectl label namespace default \
+  pod-security.kubernetes.io/enforce=privileged \
+  pod-security.kubernetes.io/audit=restricted \
+  pod-security.kubernetes.io/warn=restricted \
+  --overwrite
+```
+
+### 3. Set up Telepresence and intercept
+
+Use the Makefile target to create/update the intercept target, reconnect Telepresence, restart the target deployment, and create the intercept in one step:
+
+```bash
+make telepresence-setup
+```
+
+This target runs:
+
+```bash
+kubectl create deployment obot-upstream --image=alpine --dry-run=client -o yaml -- sleep infinity | kubectl apply -f -
+kubectl create service clusterip obot-upstream --tcp=8080:8080 --dry-run=client -o yaml | kubectl apply -f -
+kubectl patch svc obot-upstream --type='json' -p='[{"op":"replace","path":"/spec/ports/0/name","value":"http"}]'
+kubectl apply -f tools/obot-proxy.yaml
+telepresence quit -s
+telepresence connect
+kubectl rollout restart deployment/obot-upstream
+telepresence intercept obot-upstream -p 8080:8080
+```
+
+`obot-upstream` is the Telepresence intercept target — traffic to it routes to your local port 8080. `tools/obot-proxy.yaml` deploys an nginx pod as the `obot` Service (port 80). Pods reach Obot at `http://obot.default.svc.cluster.local` → nginx → `obot-upstream` (Telepresence) → your local process. nginx rewrites `http://localhost:8080` → `http://obot.default.svc.cluster.local` in response bodies so that OAuth metadata URLs are correct for pods, while your browser continues to use `http://localhost:8080` directly.
+
+Verify the intercept is `ACTIVE` with `telepresence list`.
+
+### 4. Configure Obot environment variables
+
+```bash
+export OBOT_SERVER_MCPRUNTIME_BACKEND='k8s'
+export OBOT_SERVER_SERVICE_NAME=obot
+export OBOT_SERVER_SERVICE_NAMESPACE=default
+
+# optional if using locally-built Nanobot images
+export OBOT_SERVER_NANOBOT_AGENT_IMAGE='nanobot-agent:local'
+export OBOT_SERVER_MCPREMOTE_SHIM_BASE_IMAGE='nanobot:local'
+```
+
+### Troubleshooting
+
+- **`ImagePullBackOff`**: Image isn't in containerd — re-run `nerdctl load`.
+- **`timed out waiting for MCP server to be ready: <url>`**: The URL in the error shows what Obot is trying to reach. If it's `*.svc.kubernetes` instead of `*.svc.cluster.local`, check `OBOT_SERVER_MCPCLUSTER_DOMAIN`.
+- **Telepresence `NO_AGENT`**: Pod was created before intercept — run `kubectl rollout restart deployment/obot-upstream`.
+- **PSA violations on `tel-agent-init`**: Namespace enforce level must be `privileged` (step 2 above).
+- **Stale intercept conflict** (`conflict with intercept ... on port 8080`): A previous intercept is stuck in the Traffic Manager. Reset it with:
+  ```bash
+  kubectl delete pod -n ambassador -l app=traffic-manager
+  kubectl rollout restart deployment/obot-upstream
+  telepresence connect --namespace default
+  telepresence intercept obot-upstream -p 8080:8080
+  ```

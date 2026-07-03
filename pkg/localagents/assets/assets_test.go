@@ -6,29 +6,45 @@ import (
 	"testing"
 )
 
-func TestRenderClaudeSkillsForClaudeCode(t *testing.T) {
-	rendered := renderClaudeSkillsForTest(t, ClaudeCodeTemplateData())
+func TestRenderAgentSkillsForClaudeCode(t *testing.T) {
+	rendered := renderAgentSkillsForTest(t, ClaudeCodeTemplateData())
 
 	if len(rendered) != 4 {
 		t.Fatalf("expected 4 rendered assets, got %d", len(rendered))
 	}
 
 	install := renderedByName(t, rendered, "obot-install-skill")
-	assertContains(t, string(install.Content), "obot skills install --agent claude-code <skill>")
+	assertContains(t, string(install.Content), "obot skills install --non-interactive --destination ~/.claude/skills <skill>")
 	assertNotContains(t, string(install.Content), "--json")
 
 	search := renderedByName(t, rendered, "obot-search-skills")
-	assertContains(t, string(search.Content), "obot skills search <query>")
+	assertContains(t, string(search.Content), "obot skills search --non-interactive \"<query>\"")
+	assertContains(t, string(search.Content), "obot skills search --non-interactive\n")
 
-	scan := renderedByName(t, rendered, "obot-scan")
-	assertContains(t, string(scan.Content), "obot scan")
+	mcpSearch := renderedByName(t, rendered, "obot-search-mcp-servers")
+	assertContains(t, string(mcpSearch.Content), "Search the configured Obot server for available MCP servers.")
+	assertContains(t, string(mcpSearch.Content), "obot mcp search --non-interactive \"<query>\"")
+	assertContains(t, string(mcpSearch.Content), "obot mcp search --non-interactive\n")
+	assertContains(t, string(mcpSearch.Content), "configuration required")
 
 	bootstrap := renderedByName(t, rendered, "obot")
 	assertContains(t, string(bootstrap.Content), "rendered for `claude-code`")
+	assertContains(t, string(bootstrap.Content), "obot mcp search")
+}
+
+func TestRenderAgentSkillsForSharedAgents(t *testing.T) {
+	rendered := renderAgentSkillsForTest(t, SharedAgentsTemplateData())
+
+	install := renderedByName(t, rendered, "obot-install-skill")
+	assertContains(t, string(install.Content), "obot skills install --non-interactive --destination ~/.agents/skills <skill>")
+
+	bootstrap := renderedByName(t, rendered, "obot")
+	assertContains(t, string(bootstrap.Content), "rendered for `agents`")
+	assertContains(t, string(bootstrap.Content), "obot mcp search")
 }
 
 func TestRenderedAssetsHaveDeterministicRelativePaths(t *testing.T) {
-	rendered := renderClaudeSkillsForTest(t, ClaudeCodeTemplateData())
+	rendered := renderAgentSkillsForTest(t, ClaudeCodeTemplateData())
 
 	got := make([]string, 0, len(rendered))
 	for _, asset := range rendered {
@@ -40,7 +56,7 @@ func TestRenderedAssetsHaveDeterministicRelativePaths(t *testing.T) {
 
 	want := []string{
 		"obot-install-skill/SKILL.md",
-		"obot-scan/SKILL.md",
+		"obot-search-mcp-servers/SKILL.md",
 		"obot-search-skills/SKILL.md",
 		"obot/SKILL.md",
 	}
@@ -49,21 +65,21 @@ func TestRenderedAssetsHaveDeterministicRelativePaths(t *testing.T) {
 	}
 }
 
-func TestRenderClaudeSkillsRejectsIncompleteTemplateData(t *testing.T) {
+func TestRenderAgentSkillsRejectsIncompleteTemplateData(t *testing.T) {
 	tests := []TemplateData{
-		{InstallAgentArg: "claude-code"},
+		{InstallDestination: "~/.claude/skills"},
 		{AgentID: "claude-code"},
 	}
 
 	for _, data := range tests {
-		if _, err := RenderClaudeSkills(data); err == nil {
+		if _, err := RenderAgentSkills(data); err == nil {
 			t.Fatalf("expected error for data %#v", data)
 		}
 	}
 }
 
 func TestRenderedTemplatesDoNotContainUnexpandedActions(t *testing.T) {
-	rendered := renderClaudeSkillsForTest(t, ClaudeCodeTemplateData())
+	rendered := renderAgentSkillsForTest(t, ClaudeCodeTemplateData())
 	for _, asset := range rendered {
 		content := string(asset.Content)
 		assertNotContains(t, content, "{{")
@@ -71,10 +87,10 @@ func TestRenderedTemplatesDoNotContainUnexpandedActions(t *testing.T) {
 	}
 }
 
-func renderClaudeSkillsForTest(t *testing.T, data TemplateData) []SkillAsset {
+func renderAgentSkillsForTest(t *testing.T, data TemplateData) []SkillAsset {
 	t.Helper()
 
-	rendered, err := RenderClaudeSkills(data)
+	rendered, err := RenderAgentSkills(data)
 	if err != nil {
 		t.Fatal(err)
 	}

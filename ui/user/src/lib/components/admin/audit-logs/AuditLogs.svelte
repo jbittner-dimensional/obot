@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { VirtualPageTable } from '$lib/components/ui';
-	import { mcpServersAndEntries, timePreference } from '$lib/stores';
+	import { mcpServersAndEntries, userDeviceSettings } from '$lib/stores';
 	import { formatLogTimestamp } from '$lib/time';
 	import { throttle } from '$lib/utils';
-	import { GripVertical } from 'lucide-svelte';
+	import { GripVertical } from '@lucide/svelte';
 	import { tick } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -112,7 +112,7 @@
 {#snippet th(content: string, { class: klass = '', minWidth = '0ch' } = {})}
 	<th
 		class={twMerge(
-			'dark:bg-surface1 text-on-surface1 sticky top-0 box-content w-[24ch] truncate text-left text-xs font-medium tracking-wider uppercase',
+			'dark:bg-base-200 bg-base-300 text-muted-content sticky top-0 box-content w-[24ch] truncate text-left text-xs font-medium tracking-wider uppercase',
 			klass
 		)}
 		data-min-width={minWidth}
@@ -124,7 +124,7 @@
 	</th>
 {/snippet}
 
-{#snippet td(content: string)}
+{#snippet td(content: string | number | boolean | null | undefined)}
 	<td class="text-sm whitespace-nowrap">
 		<div class="box-content flex h-full px-6">
 			<div class="flex-1 truncate py-4">
@@ -135,7 +135,7 @@
 	</td>
 {/snippet}
 
-{#snippet mutationIndicators(requestMutated: boolean, responseMutated: boolean)}
+{#snippet mutationIndicators(requestMutated: boolean = false, responseMutated: boolean = false)}
 	<td class="text-sm whitespace-nowrap">
 		<div class="box-content flex h-full px-6">
 			<div class="flex flex-1 items-center gap-1 py-4">
@@ -164,7 +164,7 @@
 <!-- Data Table -->
 <div
 	bind:this={tableContainer}
-	class="dark:bg-surface2 bg-background flex w-full min-w-full flex-1 divide-y divide-gray-200 overflow-x-auto overflow-y-visible rounded-lg border border-transparent shadow-sm"
+	class="dark:bg-base-300 bg-base-100 flex w-full min-w-full flex-1 divide-y divide-gray-200 overflow-x-auto overflow-y-visible rounded-lg border border-transparent shadow-sm"
 >
 	{#if data.length}
 		<VirtualPageTable class={twMerge('w-full flex-1 table-fixed border-collapse border-spacing-0')}>
@@ -172,7 +172,7 @@
 				<thead>
 					<tr bind:this={headerRowElement}>
 						<th
-							class="dark:bg-surface1 bg-surface2 text-on-surface1 sticky top-0 box-content w-[4ch] px-6 py-3 text-left text-xs font-medium tracking-wider uppercase"
+							class="bg-base-300 dark:bg-base-200 text-muted-content sticky top-0 box-content w-[4ch] px-6 py-3 text-left text-xs font-medium tracking-wider uppercase"
 						>
 							<div>#</div>
 						</th>
@@ -203,30 +203,31 @@
 			{#snippet children({ items }: { items: { index: number; data: (typeof data)[0] }[] })}
 				{#each items as item (item.data.id)}
 					{@const d = item.data}
+					{@const mcp = d.mcpFields}
 
 					<tr
 						class={twMerge(
 							'group m-0 h-14 text-sm leading-0 text-[0] transition-colors duration-300',
-							onSelectRow && 'hover:bg-surface1 dark:hover:bg-surface3 cursor-pointer'
+							onSelectRow && 'hover:bg-base-200 dark:hover:bg-base-400 cursor-pointer'
 						)}
 						onclick={() => onSelectRow?.(d)}
 					>
 						<td class="px-6 py-3">
 							{item.index + 1}
 						</td>
-						{@render td(formatLogTimestamp(d.createdAt, timePreference.timeFormat))}
+						{@render td(formatLogTimestamp(d.createdAt, userDeviceSettings.timeFormat))}
 						{@render td(getUserDisplayName(d.userID))}
 						{@render td(
-							d.mcpID
-								? serverAliases.get(d.mcpID) || d.mcpServerDisplayName
-								: d.mcpServerDisplayName
+							mcp?.mcpID
+								? serverAliases.get(mcp.mcpID) || mcp.mcpServerDisplayName
+								: mcp?.mcpServerDisplayName
 						)}
-						{@render td(d.callType)}
-						{@render td(d.callIdentifier)}
-						{@render td(d.responseStatus)}
-						{@render td(d.processingTimeMs)}
-						{@render mutationIndicators(d.requestMutated, d.responseMutated)}
-						{@render td(d.client?.name)}
+						{@render td(mcp?.callType)}
+						{@render td(mcp?.callIdentifier)}
+						{@render td(mcp?.responseStatus)}
+						{@render td(mcp?.processingTimeMs)}
+						{@render mutationIndicators(mcp?.requestMutated, mcp?.responseMutated)}
+						{@render td(mcp?.client?.name)}
 						{@render td(d.clientIP)}
 					</tr>
 				{/each}

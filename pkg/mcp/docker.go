@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	neturl "net/url"
 	"os"
 	"path"
 	"regexp"
@@ -14,11 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/go-connections/nat"
-	"github.com/gptscript-ai/gptscript/pkg/hash"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/filters"
@@ -28,9 +29,10 @@ import (
 	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
 	otypes "github.com/obot-platform/obot/apiclient/types"
+	"github.com/obot-platform/obot/pkg/utils"
+	"golang.org/x/sync/singleflight"
 )
 
-var localhostURLRegexp = regexp.MustCompile(`^http://localhost(:\d+)?`)
 var containerFileNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
 type dockerBackend struct {
@@ -44,8 +46,11 @@ type dockerBackend struct {
 	auditLogsBatchSize            int
 	auditLogsFlushIntervalSeconds int
 	caCertFile                    string
+	authEnabled                   bool
 	deploymentCacheMu             sync.RWMutex
 	deploymentCache               map[string]*dockerDeploymentCacheEntry
+	deploymentCacheEventHealthy   atomic.Bool
+	ensureGroup                   singleflight.Group
 	fileSyncMu                    sync.RWMutex
 	syncedFilesHash               map[string]string
 }
@@ -56,7 +61,7 @@ type dockerDeploymentCacheEntry struct {
 	containerIDs map[string]string
 }
 
-func newDockerBackend(ctx context.Context, exposedPort int, opts Options) (backend, error) {
+func newDockerBackend(ctx context.Context, authEnabled bool, exposedPort int, opts Options) (backend, error) {
 	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Docker client: %w", err)
@@ -90,6 +95,7 @@ func newDockerBackend(ctx context.Context, exposedPort int, opts Options) (backe
 		auditLogsBatchSize:            opts.MCPAuditLogsPersistBatchSize,
 		auditLogsFlushIntervalSeconds: opts.MCPAuditLogPersistIntervalSeconds,
 		caCertFile:                    opts.MCPCACertFile,
+		authEnabled:                   authEnabled,
 		deploymentCache:               map[string]*dockerDeploymentCacheEntry{},
 		syncedFilesHash:               map[string]string{},
 	}
@@ -102,6 +108,7 @@ func newDockerBackend(ctx context.Context, exposedPort int, opts Options) (backe
 	if err = d.cleanupDeprecatedContainers(ctx); err != nil {
 		return nil, fmt.Errorf("failed to cleanup deprecated containers: %w", err)
 	}
+	d.startDeploymentCacheEventWatcher(ctx)
 	return d, nil
 }
 
@@ -146,8 +153,25 @@ func detectCurrentLocalIP() (string, error) {
 	return ip, nil
 }
 
-func (d *dockerBackend) transformObotHostname(url string) string {
-	return localhostURLRegexp.ReplaceAllString(url, d.hostBaseURLWithPort)
+func (d *dockerBackend) transformObotHostname(rawURL string) string {
+	if d.hostBaseURLWithPort == "" || rawURL == "" {
+		return rawURL
+	}
+
+	parsed, err := neturl.Parse(rawURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return rawURL
+	}
+
+	base, err := neturl.Parse(d.hostBaseURLWithPort)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return rawURL
+	}
+
+	parsed.Scheme = base.Scheme
+	parsed.Host = base.Host
+	parsed.User = nil
+	return parsed.String()
 }
 
 func (d *dockerBackend) transformCollectorEndpoint(rawURL string) string {
@@ -200,37 +224,44 @@ func (d *dockerBackend) deployServer(ctx context.Context, server ServerConfig, _
 }
 
 func (d *dockerBackend) ensureServerDeployment(ctx context.Context, server ServerConfig, webhooks []Webhook) (ServerConfig, error) {
-	serverName := server.MCPServerName
-	serverConfigHash := hash.Digest(map[string]any{"server": server, "webhooks": webhooks})
-	var err error
-	cachedDeployment := d.getDeploymentCache(serverName)
-	if cachedDeployment != nil && cachedDeployment.hash == serverConfigHash {
-		valid, err := d.deploymentCacheValid(ctx, cachedDeployment)
-		if err != nil {
-			return ServerConfig{}, err
-		}
+	serverConfigHash := utils.Digest(map[string]any{"server": server, "webhooks": webhooks})
+	if serverConfig, ok, err := d.cachedDeployment(ctx, server.MCPServerName, serverConfigHash); err != nil {
+		return ServerConfig{}, err
+	} else if ok {
+		return serverConfig, nil
+	}
 
-		if valid {
-			return cachedDeployment.serverConfig, nil
-		}
+	result, err, _ := d.ensureGroup.Do(server.MCPServerName+"/"+serverConfigHash, func() (any, error) {
+		return d.ensureServerDeploymentSlow(ctx, server, webhooks, serverConfigHash)
+	})
+	if err != nil {
+		return ServerConfig{}, err
+	}
+	return result.(ServerConfig), nil
+}
 
-		d.deleteDeploymentCache(serverName)
+func (d *dockerBackend) ensureServerDeploymentSlow(ctx context.Context, server ServerConfig, webhooks []Webhook, serverConfigHash string) (ServerConfig, error) {
+	if serverConfig, ok, err := d.cachedDeployment(ctx, server.MCPServerName, serverConfigHash); err != nil {
+		return ServerConfig{}, err
+	} else if ok {
+		return serverConfig, nil
 	}
 
 	expectedContainers := make(map[string]string, 2)
-
 	mcpServerName := server.MCPServerName
+
+	var err error
 	if server.Runtime != otypes.RuntimeRemote {
 		// For non-remote runtimes, we deploy the real MCP server first.
-		server, err = d.ensureDeployment(ctx, server, mcpServerName, d.containerEnv || server.NanobotAgentName == "", nil)
+		server, err = d.ensureDeployment(ctx, server, mcpServerName, d.containerEnv || server.NeedsShim(), nil)
 		if err != nil {
 			return ServerConfig{}, err
 		}
 		expectedContainers[server.MCPServerName] = server.Scope
 
-		// If this is a server for a nanobot agent, return the config pointing to the real server without deploying the shim.
-		if server.NanobotAgentName != "" {
-			d.setDeploymentCache(serverName, dockerDeploymentCacheEntry{
+		// If this is a server for a nanobot agent or a provider, return the config pointing to the real server without deploying the shim.
+		if !server.NeedsShim() {
+			d.setDeploymentCache(mcpServerName, dockerDeploymentCacheEntry{
 				hash:         serverConfigHash,
 				serverConfig: server,
 				containerIDs: expectedContainers,
@@ -239,6 +270,7 @@ func (d *dockerBackend) ensureServerDeployment(ctx context.Context, server Serve
 		}
 
 		server.MCPServerName += "-shim"
+		server.HealthzPath = "/healthz"
 	} else {
 		// For remote runtime servers, direct has no effect since there's no shim.
 		server.URL = strings.Replace(server.URL, "http://localhost", d.hostBaseURL, 1)
@@ -247,9 +279,9 @@ func (d *dockerBackend) ensureServerDeployment(ctx context.Context, server Serve
 	server, err = d.ensureDeployment(ctx, server, mcpServerName, d.containerEnv, webhooks)
 	expectedContainers[server.MCPServerName] = server.Scope
 	// Ensure the name is the same as what it was when we started.
-	server.MCPServerName = serverName
+	server.MCPServerName = mcpServerName
 	if err == nil {
-		d.setDeploymentCache(serverName, dockerDeploymentCacheEntry{
+		d.setDeploymentCache(mcpServerName, dockerDeploymentCacheEntry{
 			hash:         serverConfigHash,
 			serverConfig: server,
 			containerIDs: expectedContainers,
@@ -260,8 +292,16 @@ func (d *dockerBackend) ensureServerDeployment(ctx context.Context, server Serve
 
 func (d *dockerBackend) ensureDeployment(ctx context.Context, server ServerConfig, mcpServerName string, containerEnv bool, webhooks []Webhook) (ServerConfig, error) {
 	server.TokenExchangeEndpoint = d.transformObotHostname(server.TokenExchangeEndpoint)
+	server.AuthorizeEndpoint = d.transformObotHostname(server.AuthorizeEndpoint)
 	server.AuditLogEndpoint = d.transformObotHostname(server.AuditLogEndpoint)
 	server.JWKSEndpoint = d.transformObotHostname(server.JWKSEndpoint)
+
+	if !d.authEnabled {
+		server.Issuer = ""
+		server.Audiences = nil
+		server.TokenExchangeClientID = ""
+		server.TokenExchangeClientSecret = ""
+	}
 
 	for i, component := range server.Components {
 		component.URL = d.transformObotHostname(component.URL)
@@ -277,7 +317,7 @@ func (d *dockerBackend) ensureDeployment(ctx context.Context, server ServerConfi
 	desiredFileEnvKeysHash := fileEnvKeysHash(server.Files)
 	if len(webhooks) > 0 {
 		// Include webhooks in the config hash so that changes to webhooks trigger a redeployment
-		configHash += hash.Digest(webhooks)
+		configHash += utils.Digest(webhooks)
 	}
 
 	// Check if container already exists
@@ -369,9 +409,9 @@ func (d *dockerBackend) deploymentImage(server ServerConfig) string {
 func (d *dockerBackend) transformConfig(ctx context.Context, serverConfig ServerConfig) (*ServerConfig, error) {
 	containerPort := defaultContainerPort
 	containerName := serverConfig.MCPServerName
-	if serverConfig.Runtime != otypes.RuntimeRemote && serverConfig.NanobotAgentName == "" && !strings.HasSuffix(containerName, "-shim") {
+	if serverConfig.Runtime != otypes.RuntimeRemote && serverConfig.NeedsShim() && !strings.HasSuffix(containerName, "-shim") {
 		containerName += "-shim"
-	} else if serverConfig.Runtime == otypes.RuntimeContainerized && serverConfig.NanobotAgentName != "" {
+	} else if serverConfig.Runtime == otypes.RuntimeContainerized && !serverConfig.NeedsShim() {
 		containerPort = serverConfig.ContainerPort
 	}
 
@@ -693,6 +733,103 @@ func (d *dockerBackend) deleteDeploymentCache(mcpServerName string) {
 	delete(d.deploymentCache, mcpServerName)
 }
 
+func (d *dockerBackend) clearDeploymentCache() {
+	d.deploymentCacheMu.Lock()
+	defer d.deploymentCacheMu.Unlock()
+
+	clear(d.deploymentCache)
+}
+
+func (d *dockerBackend) startDeploymentCacheEventWatcher(ctx context.Context) {
+	go func() {
+		for {
+			eventFilters := filters.NewArgs()
+			eventFilters.Add("type", "container")
+			eventFilters.Add("label", "mcp.deployment.id")
+
+			eventMessages, errs := d.client.Events(ctx, events.ListOptions{Filters: eventFilters})
+			d.deploymentCacheEventHealthy.Store(true)
+
+			var disconnected bool
+			for !disconnected {
+				select {
+				case <-ctx.Done():
+					d.deploymentCacheEventHealthy.Store(false)
+					return
+				case eventMessage, ok := <-eventMessages:
+					if !ok {
+						disconnected = true
+						break
+					}
+					d.handleDeploymentCacheDockerEvent(eventMessage)
+				case err, ok := <-errs:
+					if ok && err != nil && ctx.Err() == nil {
+						log.Warnf("Docker MCP deployment cache event watcher disconnected: %v", err)
+					}
+					disconnected = true
+				}
+			}
+
+			d.deploymentCacheEventHealthy.Store(false)
+			d.clearDeploymentCache()
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}()
+}
+
+func (d *dockerBackend) handleDeploymentCacheDockerEvent(eventMessage events.Message) {
+	action := string(eventMessage.Action)
+	switch {
+	case action == "die",
+		action == "stop",
+		action == "kill",
+		action == "destroy",
+		action == "oom",
+		action == "pause",
+		strings.HasPrefix(action, "health_status: unhealthy"):
+	default:
+		return
+	}
+
+	deploymentID := eventMessage.Actor.Attributes["mcp.deployment.id"]
+	if deploymentID == "" {
+		deploymentID = eventMessage.Actor.Attributes["mcp.server.id"]
+		deploymentID = strings.TrimSuffix(deploymentID, "-shim")
+	}
+	if deploymentID == "" {
+		return
+	}
+
+	d.deleteDeploymentCache(deploymentID)
+}
+
+func (d *dockerBackend) cachedDeployment(ctx context.Context, serverName, serverConfigHash string) (ServerConfig, bool, error) {
+	cachedDeployment := d.getDeploymentCache(serverName)
+	if cachedDeployment == nil || cachedDeployment.hash != serverConfigHash {
+		return ServerConfig{}, false, nil
+	}
+
+	if d.deploymentCacheEventHealthy.Load() {
+		return cachedDeployment.serverConfig, true, nil
+	}
+
+	valid, err := d.deploymentCacheValid(ctx, cachedDeployment)
+	if err != nil {
+		return ServerConfig{}, false, err
+	}
+	if valid {
+		return cachedDeployment.serverConfig, true, nil
+	}
+
+	d.deleteDeploymentCache(serverName)
+	return ServerConfig{}, false, nil
+}
+
 func (d *dockerBackend) deploymentCacheValid(ctx context.Context, entry *dockerDeploymentCacheEntry) (bool, error) {
 	if len(entry.containerIDs) == 0 {
 		return false, nil
@@ -868,10 +1005,15 @@ func (d *dockerBackend) createAndStartContainer(ctx context.Context, server Serv
 		image = d.containerizedBaseImage
 		if server.Runtime == otypes.RuntimeRemote || server.Runtime == otypes.RuntimeComposite {
 			image = d.remoteShimBaseImage
+			var authWebhookURL string
+			if server.Issuer != "" {
+				// If the issuer is not set then authentication is not on.
+				authWebhookURL = d.transformObotHostname(server.Issuer + "/api/api-keys/auth")
+			}
 			// Set nanobot environment variables
 			env = []string{
 				"NANOBOT_RUN_TRUSTED_ISSUER=" + server.Issuer,
-				"NANOBOT_RUN_OAUTH_JWKSURL=" + d.transformObotHostname(server.JWKSEndpoint),
+				"NANOBOT_RUN_OAUTH_JWKSURL=" + server.JWKSEndpoint,
 				"NANOBOT_RUN_TRUSTED_AUDIENCES=" + strings.Join(server.Audiences, ","),
 				"NANOBOT_RUN_OAUTH_CLIENT_ID=" + server.TokenExchangeClientID,
 				"NANOBOT_RUN_OAUTH_CLIENT_SECRET=" + server.TokenExchangeClientSecret,
@@ -880,7 +1022,7 @@ func (d *dockerBackend) createAndStartContainer(ctx context.Context, server Serv
 				"NANOBOT_RUN_OAUTH_SCOPES=profile",
 				"NANOBOT_RUN_FORCE_FETCH_TOOL_LIST=true",
 				"NANOBOT_DISABLE_HEALTH_CHECKER=true",
-				"NANOBOT_RUN_APIKEY_AUTH_WEBHOOK_URL=" + d.transformObotHostname(server.Issuer+"/api/api-keys/auth"),
+				"NANOBOT_RUN_APIKEY_AUTH_WEBHOOK_URL=" + authWebhookURL,
 				"NANOBOT_RUN_MCPSERVER_ID=" + strings.TrimSuffix(server.MCPServerName, "-shim"),
 			}
 
@@ -891,6 +1033,9 @@ func (d *dockerBackend) createAndStartContainer(ctx context.Context, server Serv
 					"NANOBOT_RUN_AUDIT_LOG_BATCH_SIZE=" + strconv.Itoa(d.auditLogsBatchSize),
 					"NANOBOT_RUN_AUDIT_LOG_FLUSH_INTERVAL_SECONDS=" + strconv.Itoa(d.auditLogsFlushIntervalSeconds),
 					"NANOBOT_RUN_AUDIT_LOG_METADATA=" + server.AuditLogMetadata,
+					"NANOBOT_RUN_BLOCK_LINK_LOCAL=true",
+					"NANOBOT_RUN_BLOCK_LOOPBACK=true",
+					// Explicitly not blocking private IP because the shim will communicate with the MCP server via the MCP server's private IP.
 				}...)
 
 				for key, value := range nanobotOTELEnv("nanobot-shim", d.transformCollectorEndpoint) {
@@ -948,6 +1093,7 @@ func (d *dockerBackend) createAndStartContainer(ctx context.Context, server Serv
 		}
 
 		env = append(env, fmt.Sprintf("NANOBOT_META_ENV=%s", strings.Join(metaEnvVar, ",")))
+		env = append(env, "NANOBOT_RUN_HEALTHZ_PATH=/healthz", "OBOT_KUBERNETES_MODE=true")
 	default:
 		return "", 0, fmt.Errorf("unsupported runtime: %s", server.Runtime)
 	}
@@ -1144,7 +1290,7 @@ func (d *dockerBackend) syncContainerFiles(ctx context.Context, server ServerCon
 		return nil
 	}
 
-	desiredFilesHash := hash.Digest(server.Files)
+	desiredFilesHash := utils.Digest(server.Files)
 
 	d.fileSyncMu.RLock()
 	if d.syncedFilesHash[c.ID] == desiredFilesHash {
@@ -1326,7 +1472,7 @@ func fileEnvKeysHash(files []File) string {
 		keys = append(keys, file.EnvKey)
 	}
 	sort.Strings(keys)
-	return hash.Digest(keys)
+	return utils.Digest(keys)
 }
 
 func (d *dockerBackend) populateFilesVolume(ctx context.Context, volumeName, containerName string, fileContents map[string]string) error {

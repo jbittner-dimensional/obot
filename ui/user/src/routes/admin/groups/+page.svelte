@@ -7,7 +7,7 @@
 	import Table from '$lib/components/table/Table.svelte';
 	import { PAGE_TRANSITION_DURATION } from '$lib/constants.js';
 	import { Group, Role, type GroupRoleAssignment } from '$lib/services/admin/types';
-	import { AdminService, ChatService } from '$lib/services/index.js';
+	import { AdminService, UserService } from '$lib/services/index.js';
 	import { profile } from '$lib/stores/index.js';
 	import {
 		clearUrlParams,
@@ -24,6 +24,7 @@
 	import ConfirmOwnerRoleDialog from './ConfirmOwnerRoleDialog.svelte';
 	import ConfirmUserImpersonationRoleDialog from './ConfirmUserImpersonationRoleDialog.svelte';
 	import type { GroupAssignment } from './types';
+	import { Plus } from '@lucide/svelte';
 	import { debounce } from 'es-toolkit';
 	import { fade } from 'svelte/transition';
 
@@ -108,7 +109,7 @@
 
 			// Refresh user's profile if they're in the affected group
 			if (profile.current.groups.includes(groupName)) {
-				profile.current = await ChatService.getProfile();
+				profile.current = await UserService.getProfile();
 			}
 		} catch (error) {
 			console.error('Failed to update group role:', error);
@@ -137,7 +138,7 @@
 		<div class="flex flex-col gap-8">
 			<div class="flex flex-col gap-2">
 				<Search
-					class="dark:bg-surface1 dark:border-surface3 bg-background border border-transparent shadow-sm"
+					class="dark:bg-base-200 dark:border-base-400 bg-base-100 border border-transparent shadow-sm"
 					value={query}
 					onChange={updateQuery}
 					placeholder="Search by group name..."
@@ -181,7 +182,7 @@
 									</button>
 									{#if d.assignment}
 										<button
-											class="menu-button text-red-500"
+											class="menu-button text-error"
 											disabled={!profile.current.groups.includes(Group.OWNER) &&
 												d.roleId === Role.OWNER}
 											onclick={() => (deletingGroup = d)}
@@ -201,13 +202,13 @@
 	{#snippet rightNavActions()}
 		{#if !isAdminReadonly}
 			<button
-				class="button-primary w-full text-sm sm:w-auto"
+				class="btn btn-primary w-full text-sm sm:w-auto"
 				onclick={() => {
 					showAddAssignment = true;
 					addGroupAssignmentDialog?.clear();
 				}}
 			>
-				Add Assignment
+				<Plus class="size-4" /> Add Assignment
 			</button>
 		{/if}
 	{/snippet}
@@ -224,7 +225,7 @@
 		groupRoleAssignments = await AdminService.listGroupRoleAssignments();
 		// Refresh user's profile if they're in the affected group
 		if (profile.current.groups.includes(deletingGroup.id)) {
-			profile.current = await ChatService.getProfile();
+			profile.current = await UserService.getProfile();
 		}
 		loading = false;
 		deletingGroup = undefined;

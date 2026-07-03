@@ -2,26 +2,17 @@
 	import Confirm from '$lib/components/Confirm.svelte';
 	import ConfirmDeleteAccount from '$lib/components/ConfirmDeleteAccount.svelte';
 	import Toggle from '$lib/components/Toggle.svelte';
-	import { ChatService } from '$lib/services';
-	import { profile, errors, version, timePreference } from '$lib/stores';
+	import { UserService } from '$lib/services';
+	import { profile, errors, version, userDeviceSettings } from '$lib/stores';
 	import { success } from '$lib/stores/success';
 	import { goto } from '$lib/url';
 	import { getUserRoleLabel } from '$lib/utils';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
-	import { User } from 'lucide-svelte';
+	import { User } from '@lucide/svelte';
 
 	let dialog = $state<ReturnType<typeof ResponsiveDialog>>();
 	let toDelete = $state(false);
 	let toRevoke = $state(false);
-	let savingPreferences = $state(false);
-	let autonomousToolUseEnabled = $state(profile.current?.autonomousToolUseEnabled ?? false);
-
-	// Sync with profile store when it updates
-	$effect(() => {
-		if (profile.current) {
-			autonomousToolUseEnabled = profile.current.autonomousToolUseEnabled;
-		}
-	});
 
 	async function logoutAll() {
 		try {
@@ -43,7 +34,7 @@
 
 	async function deleteAccount() {
 		try {
-			await ChatService.deleteProfile();
+			await UserService.deleteProfile();
 			goto('/oauth2/sign_out?rd=/');
 		} catch (error) {
 			console.error('Failed to delete account:', error);
@@ -53,24 +44,8 @@
 		}
 	}
 
-	async function handleAutonomousToolUseToggle(checked: boolean) {
-		savingPreferences = true;
-		try {
-			const updatedProfile = await ChatService.patchProfile({
-				autonomousToolUseEnabled: checked
-			});
-			autonomousToolUseEnabled = updatedProfile.autonomousToolUseEnabled;
-			profile.initialize(updatedProfile);
-		} catch (err) {
-			console.error('Failed to update autonomous tool use setting:', err);
-			autonomousToolUseEnabled = !checked;
-		} finally {
-			savingPreferences = false;
-		}
-	}
-
 	function handleDisplay24HourFormatToggle(checked: boolean) {
-		timePreference.setTimeFormat(checked ? '24h' : '12h');
+		userDeviceSettings.setTimeFormat(checked ? '24h' : '12h');
 	}
 </script>
 
@@ -116,33 +91,16 @@
 		</div>
 		<Toggle
 			label=""
-			checked={timePreference.timeFormat === '24h'}
+			checked={userDeviceSettings.timeFormat === '24h'}
 			onChange={handleDisplay24HourFormatToggle}
 		/>
 	</div>
 	<hr />
 
-	{#if !version.current.autonomousToolUseEnabled}
-		<div class="flex flex-row items-center justify-between py-3">
-			<div class="flex flex-col gap-1">
-				<p>Allow Autonomous Tool Use</p>
-				<span class="text-sm font-light opacity-70">
-					When enabled, chat sessions can run tools automatically without asking for approval.
-				</span>
-			</div>
-			<Toggle
-				label=""
-				checked={autonomousToolUseEnabled}
-				disabled={savingPreferences}
-				onChange={handleAutonomousToolUseToggle}
-			/>
-		</div>
-		<hr />
-	{/if}
 	<div class="mt-2 flex flex-col gap-4 py-3">
 		{#if version.current.sessionStore === 'db'}
 			<button
-				class="w-full rounded-3xl border-2 border-red-600 px-4 py-2 font-medium text-red-600 hover:border-red-700 hover:text-red-700"
+				class="w-full btn btn-error"
 				onclick={(e) => {
 					e.preventDefault();
 					toRevoke = !toRevoke;
@@ -151,7 +109,7 @@
 			>
 		{/if}
 		<button
-			class="w-full rounded-3xl bg-red-600 px-4 py-2 font-medium text-white hover:bg-red-700"
+			class="w-full btn btn-error"
 			onclick={(e) => {
 				e.preventDefault();
 				toDelete = !toDelete;

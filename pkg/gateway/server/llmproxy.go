@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	types2 "github.com/obot-platform/obot/apiclient/types"
+	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/alias"
 	"github.com/obot-platform/obot/pkg/api"
 	"github.com/obot-platform/obot/pkg/gateway/client"
@@ -27,17 +29,18 @@ import (
 	"github.com/obot-platform/obot/pkg/messagepolicy"
 	"github.com/obot-platform/obot/pkg/modelaccesspolicy"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
-	"github.com/obot-platform/obot/pkg/system"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apiserver/pkg/authentication/user"
+	kuser "k8s.io/apiserver/pkg/authentication/user"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const tokenUsageTimePeriod = 24 * time.Hour
 
 var (
+	log              = logger.Package()
 	openAIBaseURL    = "https://api.openai.com/v1"
 	anthropicBaseURL = "https://api.anthropic.com/v1"
 )
@@ -57,18 +60,6 @@ func init() {
 }
 
 func (s *Server) dispatchLLMProxy(req api.Context) error {
-	token, err := s.tokenService.DecodeToken(req.Context(), strings.TrimPrefix(req.Request.Header.Get("Authorization"), "Bearer "))
-	if err != nil {
-		return types2.NewErrHTTP(http.StatusUnauthorized, fmt.Sprintf("invalid token: %v", err))
-	}
-
-	var (
-		credEnv       map[string]string
-		personalToken bool
-		model         = token.Model
-		modelProvider = token.ModelProvider
-	)
-
 	body, err := readBody(req.Request)
 	if err != nil {
 		return fmt.Errorf("failed to read body: %w", err)
@@ -79,67 +70,35 @@ func (s *Server) dispatchLLMProxy(req api.Context) error {
 		return fmt.Errorf("missing model in body")
 	}
 
-	// If the model string is different from the model, then we need to look up the model in our database to get the
-	// correct model and model provider information.
-	var modelID string
-	if modelProvider == "" || modelStr != token.Model {
-		// First, check that the user has token usage available for this request.
-		if token.UserID != "" {
-			remainingUsage, err := req.GatewayClient.RemainingTokenUsageForUser(req.Context(), token.UserID, tokenUsageTimePeriod, s.dailyUserTokenPromptTokenLimit, s.dailyUserTokenCompletionTokenLimit)
-			if err != nil {
-				return err
-			} else if !remainingUsage.UnlimitedPromptTokens && remainingUsage.PromptTokens <= 0 || !remainingUsage.UnlimitedCompletionTokens && remainingUsage.CompletionTokens <= 0 {
-				return types2.NewErrHTTP(http.StatusTooManyRequests, fmt.Sprintf("no tokens remaining (prompt tokens remaining: %d, completion tokens remaining: %d)", remainingUsage.PromptTokens, remainingUsage.CompletionTokens))
-			}
-		}
-
-		m, err := getModelFromReference(req.Context(), req.Storage, token.Namespace, modelStr)
-		if err != nil {
-			return fmt.Errorf("failed to get model: %w", err)
-		}
-
-		modelID = m.Name
-		modelProvider = m.Spec.Manifest.ModelProvider
-		model = m.Spec.Manifest.TargetModel
-	} else {
-		// If this request is using a user-specific credential, then get it.
-		cred, err := req.GPTClient.RevealCredential(req.Context(), []string{fmt.Sprintf("%s-%s", strings.Replace(token.TopLevelProjectID, system.ThreadPrefix, system.ProjectPrefix, 1), token.ModelProvider)}, token.ModelProvider)
-		if err != nil {
-			return fmt.Errorf("model provider not configured, failed to get credential: %w", err)
-		}
-
-		credEnv = cred.Env
-		personalToken = true
+	userID := req.User.GetUID()
+	if remainingUsage, err := req.GatewayClient.RemainingTokenUsageForUser(
+		req.Context(),
+		userID,
+		tokenUsageTimePeriod,
+		s.dailyUserInputTokenLimit,
+		s.dailyUserOutputTokenLimit,
+	); err != nil {
+		return err
+	} else if remainingUsage.IsDepleted() {
+		return types2.NewErrHTTP(http.StatusTooManyRequests, fmt.Sprintf("no tokens remaining (input tokens remaining: %d, output tokens remaining: %d)", remainingUsage.InputTokens, remainingUsage.OutputTokens))
 	}
 
-	// Fetch auth provider groups once for all checks that need them.
-	var authProviderGroups []string
-	if token.UserID != "" {
-		userIDInt, err := strconv.ParseUint(token.UserID, 10, 64)
-		if err != nil {
-			return fmt.Errorf("failed to parse user ID: %w", err)
-		}
-		authProviderGroups, err = req.GatewayClient.ListGroupIDsForUser(req.Context(), uint(userIDInt))
-		if err != nil {
-			return fmt.Errorf("failed to get user groups: %w", err)
-		}
+	m, err := getModelFromReference(req.Context(), req.Storage, req.Namespace(), modelStr)
+	if err != nil {
+		return fmt.Errorf("failed to get model: %w", err)
 	}
+
+	modelID := m.Name
+	modelProvider := m.Spec.Manifest.ModelProvider
+	model := m.Spec.Manifest.TargetModel
 
 	// Check if the user has permission to use this model
-	if modelID != "" && token.UserID != "" {
-		hasAccess, err := s.mapHelper.UserHasAccessToModel(&user.DefaultInfo{
-			UID:    token.UserID,
-			Groups: token.UserGroups,
-			Extra: map[string][]string{
-				"auth_provider_groups": authProviderGroups,
-			},
-		}, modelID)
-		if err != nil {
-			return fmt.Errorf("failed to check model permission: %w", err)
-		}
-		if !hasAccess {
-			return types2.NewErrForbidden("user does not have permission to use model %q (%s)", model, modelID)
-		}
+	hasAccess, err := s.mapHelper.UserHasAccessToModel(req.User, modelID)
+	if err != nil {
+		return fmt.Errorf("failed to check model permission: %w", err)
+	}
+	if !hasAccess {
+		return types2.NewErrForbidden("user does not have permission to use model %q (%s)", model, modelID)
 	}
 
 	body["model"] = model
@@ -154,16 +113,9 @@ func (s *Server) dispatchLLMProxy(req api.Context) error {
 	if shouldSkipMessagePolicyEnforcement(req.Request) {
 		messagePolicyHelper = nil
 	}
-	if messagePolicyHelper != nil && token.UserID != "" {
-		userInfo := &user.DefaultInfo{
-			UID:    token.UserID,
-			Groups: token.UserGroups,
-			Extra: map[string][]string{
-				"auth_provider_groups": authProviderGroups,
-			},
-		}
+	if messagePolicyHelper != nil {
 		outputPolicies, conversationHistory, inputPolicyReplacement, err = applyMessagePolicies(
-			req.Context(), messagePolicyHelper, userInfo, req.GatewayClient, body, token.ProjectID, token.ThreadID,
+			req.Context(), messagePolicyHelper, req.User, req.GatewayClient, body, "", "",
 		)
 		if err != nil {
 			return err
@@ -178,34 +130,27 @@ func (s *Server) dispatchLLMProxy(req api.Context) error {
 	req.Request.Body = io.NopCloser(bytes.NewReader(b))
 	req.ContentLength = int64(len(b))
 
-	u, err := s.dispatcher.URLForModelProvider(req.Context(), req.GPTClient, token.Namespace, modelProvider)
+	u, err := s.dispatcher.URLForModelProvider(req.Context(), req.Namespace(), modelProvider)
 	if err != nil {
 		return fmt.Errorf("failed to get model provider: %w", err)
 	}
 
 	if err = s.db.WithContext(req.Context()).Create(&types.LLMProxyActivity{
-		UserID:         token.UserID,
-		WorkflowID:     token.WorkflowID,
-		WorkflowStepID: token.WorkflowStepID,
-		AgentID:        token.AgentID,
-		ProjectID:      token.ProjectID,
-		ThreadID:       token.ThreadID,
-		RunID:          token.RunID,
-		Path:           req.URL.Path,
+		UserID: userID,
+		Path:   req.URL.Path,
 	}).Error; err != nil {
 		return fmt.Errorf("failed to create monitor: %w", err)
 	}
 
 	(&httputil.ReverseProxy{
-		Director: llmTransformRequest(u, credEnv),
+		Director: llmTransformRequest(u),
 		ModifyResponse: (&responseModifier{
-			userID:                 token.UserID,
-			runID:                  token.RunID,
+			user:                   req.User,
 			model:                  model,
+			modelProvider:          modelProvider,
 			client:                 req.GatewayClient,
-			personalToken:          personalToken,
-			projectID:              token.ProjectID,
-			threadID:               token.ThreadID,
+			tokenUsageTracker:      newTokenUsageTracker(*m),
+			mapHelper:              s.mapHelper,
 			inputPolicyReplacement: inputPolicyReplacement,
 			messagePolicyHelper:    messagePolicyHelper,
 			outputPolicies:         outputPolicies,
@@ -252,20 +197,8 @@ func getModelFromReference(ctx context.Context, client kclient.Client, namespace
 	return nil, apierrors.NewNotFound(schema.GroupResource{Group: v1.SchemeGroupVersion.Group, Resource: "model"}, modelReference)
 }
 
-func envVarForModelProvider(modelProvider v1.ToolReference) (string, error) {
-	if modelProvider.Status.Tool == nil {
-		return "", fmt.Errorf("model provider %q is not configured", modelProvider.Name)
-	}
-
-	var providerMeta struct {
-		EnvVars []types2.ProviderConfigurationParameter
-	}
-
-	if err := json.Unmarshal([]byte(modelProvider.Status.Tool.Metadata["providerMeta"]), &providerMeta); err != nil {
-		return "", fmt.Errorf("failed to unmarshal model provider metadata: %w", err)
-	}
-
-	for _, envVar := range providerMeta.EnvVars {
+func envVarForModelProvider(modelProvider v1.ModelProvider) (string, error) {
+	for _, envVar := range modelProvider.Spec.RequiredConfigurationParameters {
 		if strings.HasSuffix(envVar.Name, "_MODEL_PROVIDER_API_KEY") {
 			return envVar.Name, nil
 		}
@@ -308,13 +241,13 @@ func rewriteModelInBody(body []byte, model string) ([]byte, error) {
 	return json.Marshal(bodyMap)
 }
 
-// copyBody returns a copy of the bytes in a request body.
-// If the copy was successful the request body is restored to its original state before returning so that
+// copyBody returns a copy of the bytes in a request or response body.
+// If the copy was successful the body is restored to its original state before returning so that
 // it can be reused.
-// The returned byte slice is safe to modify without affecting the request body.
-func copyBody(r *http.Request) ([]byte, error) {
-	b, err := io.ReadAll(r.Body)
-	r.Body.Close()
+// The returned byte slice is safe to modify without affecting the restored body.
+func copyBody(body *io.ReadCloser) ([]byte, error) {
+	b, err := io.ReadAll(*body)
+	(*body).Close()
 
 	if err != nil {
 		// b can be partial results on error, don't restore the body
@@ -322,21 +255,24 @@ func copyBody(r *http.Request) ([]byte, error) {
 	}
 
 	// Read was successful, restore the body with a copy.
-	r.Body = io.NopCloser(bytes.NewReader(slices.Clone(b)))
+	*body = io.NopCloser(bytes.NewReader(slices.Clone(b)))
 	return b, nil
 }
 
 type responseModifier struct {
-	userID, runID, model                        string
-	projectID, threadID                         string
-	personalToken                               bool
-	client                                      *client.Client
-	lock                                        sync.Mutex
-	promptTokens, completionTokens, totalTokens int
-	b                                           *bufio.Reader
-	c                                           io.Closer
-	stream                                      bool
-	leftover                                    []byte
+	user                kuser.Info
+	model               string
+	modelProvider       string
+	projectID, threadID string
+	client              *client.Client
+	b                   *bufio.Reader
+	c                   io.Closer
+	stream              bool
+	leftover            []byte
+
+	// Token usage and model access gating
+	tokenUsageTracker *threadSafeTokenUsageTracker
+	mapHelper         *modelaccesspolicy.Helper
 
 	// Input policy violation: replacement text to send back via response header.
 	inputPolicyReplacement string
@@ -349,6 +285,14 @@ type responseModifier struct {
 }
 
 func (r *responseModifier) modifyResponse(resp *http.Response) error {
+	if isModelsListRequest(resp.Request) {
+		allowedTargetModels, allowAllModels, err := r.mapHelper.GetUserAllowedTargetModels(r.user, r.modelProvider)
+		if err != nil {
+			return fmt.Errorf("failed to determine accessible models: %w", err)
+		}
+		return filterModelListResponse(resp, allowedTargetModels, allowAllModels)
+	}
+
 	if r.inputPolicyReplacement != "" {
 		resp.Header.Set("X-Obot-Message-Policy-Replacement", r.inputPolicyReplacement)
 	}
@@ -371,6 +315,101 @@ func (r *responseModifier) modifyResponse(resp *http.Response) error {
 	}
 
 	return nil
+}
+
+// filterModelListResponse rewrites a provider models-list response, dropping any
+// model whose id is not in allowedTargetModels (the set the user may use). Both
+// the Anthropic and OpenAI list endpoints return a top-level
+// {"data": [{"id": ...}, ...]} envelope, so the same filtering applies to both
+// passthroughs. Surviving entries are kept as their exact upstream bytes — no
+// map[string]any round-trip that would reorder object keys or reformat numbers.
+// The body is copied up front and restored, so any failure (or an unrecognized
+// payload) just forwards the original response untouched.
+func filterModelListResponse(resp *http.Response, allowedTargetModels map[string]bool, allowAllModels bool) error {
+	if resp.StatusCode != http.StatusOK || allowAllModels {
+		return nil
+	}
+
+	// copyBody restores resp.Body, so every early return below forwards the
+	// original response unchanged; we only swap in the filtered body once it's
+	// fully built.
+	body, err := copyBody(&resp.Body)
+	if err != nil {
+		return err
+	}
+
+	// Only rewrite a recognized {"data": [...]} list envelope.
+	data := gjson.GetBytes(body, "data")
+	if !data.IsArray() {
+		return nil
+	}
+
+	// Keep each allowed entry exactly as the provider encoded it (its raw bytes).
+	var kept []string
+	data.ForEach(func(_, entry gjson.Result) bool {
+		if allowedTargetModels[entry.Get("id").String()] {
+			kept = append(kept, entry.Raw)
+		}
+		return true
+	})
+
+	out, err := sjson.SetRawBytes(body, "data", []byte("["+strings.Join(kept, ",")+"]"))
+	if err != nil {
+		return nil
+	}
+	out, err = rewriteAnthropicListCursors(out)
+	if err != nil {
+		return nil
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(out))
+	resp.ContentLength = int64(len(out))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	resp.Header.Del("Content-Encoding")
+
+	return nil
+}
+
+// rewriteAnthropicListCursors repoints first_id/last_id at the (already filtered)
+// data array so the Anthropic pagination cursors never reference a model the user
+// can't see (the SDK paginates off last_id). OpenAI lists carry no such fields
+// and are returned unchanged. On an empty page the cursors are removed rather
+// than nulled, except last_id is kept when more pages remain so the client can
+// still advance.
+func rewriteAnthropicListCursors(body []byte) ([]byte, error) {
+	hasFirst := gjson.GetBytes(body, "first_id").Exists()
+	hasLast := gjson.GetBytes(body, "last_id").Exists()
+	if !hasFirst && !hasLast {
+		return body, nil
+	}
+
+	var err error
+	if ids := gjson.GetBytes(body, "data.#.id").Array(); len(ids) > 0 {
+		if hasFirst {
+			if body, err = sjson.SetBytes(body, "first_id", ids[0].String()); err != nil {
+				return nil, err
+			}
+		}
+		if hasLast {
+			if body, err = sjson.SetBytes(body, "last_id", ids[len(ids)-1].String()); err != nil {
+				return nil, err
+			}
+		}
+		return body, nil
+	}
+
+	// Empty page.
+	if hasFirst {
+		if body, err = sjson.DeleteBytes(body, "first_id"); err != nil {
+			return nil, err
+		}
+	}
+	if hasLast && !gjson.GetBytes(body, "has_more").Bool() {
+		if body, err = sjson.DeleteBytes(body, "last_id"); err != nil {
+			return nil, err
+		}
+	}
+	return body, nil
 }
 
 func (r *responseModifier) Read(p []byte) (int, error) {
@@ -405,7 +444,7 @@ func (r *responseModifier) Read(p []byte) (int, error) {
 		line = rest
 	}
 
-	r.extractTokenUsage(line)
+	r.tokenUsageTracker.addTokenUsage(line)
 
 	n := copy(p, prefix)
 	if n < len(prefix) {
@@ -420,40 +459,6 @@ func (r *responseModifier) Read(p []byte) (int, error) {
 	r.leftover = line[n-len(prefix):]
 
 	return n, nil
-}
-
-// extractTokenUsage extracts token counts from a JSON line (with data: prefix already stripped).
-func (r *responseModifier) extractTokenUsage(line []byte) {
-	// Extract token usage from all known locations.
-	// Providers nest usage differently:
-	//   - Anthropic message_start: "message.usage"
-	//   - Anthropic message_delta: top-level "usage" (cumulative)
-	//   - OpenAI Responses API:    "response.usage"
-	// Use max to handle cumulative token counts (e.g. Anthropic's message_delta
-	// reports cumulative output_tokens, not incremental).
-	usage := gjson.GetBytes(line, "usage")
-	promptTokens := max(usage.Get("prompt_tokens").Int(), usage.Get("input_tokens").Int())
-	completionTokens := max(usage.Get("completion_tokens").Int(), usage.Get("output_tokens").Int())
-	totalTokens := usage.Get("total_tokens").Int()
-
-	if msgUsage := gjson.GetBytes(line, "message.usage"); msgUsage.Exists() {
-		promptTokens = max(promptTokens, msgUsage.Get("input_tokens").Int())
-		completionTokens = max(completionTokens, msgUsage.Get("output_tokens").Int())
-	}
-
-	if respUsage := gjson.GetBytes(line, "response.usage"); respUsage.Exists() {
-		promptTokens = max(promptTokens, respUsage.Get("input_tokens").Int())
-		completionTokens = max(completionTokens, respUsage.Get("output_tokens").Int())
-		totalTokens = max(totalTokens, respUsage.Get("total_tokens").Int())
-	}
-
-	if promptTokens > 0 || completionTokens > 0 || totalTokens > 0 {
-		r.lock.Lock()
-		r.promptTokens = max(r.promptTokens, int(promptTokens))
-		r.completionTokens = max(r.completionTokens, int(completionTokens))
-		r.totalTokens = max(r.totalTokens, int(totalTokens))
-		r.lock.Unlock()
-	}
 }
 
 // streamAndEvaluateToolCalls reads the upstream response, streams text through immediately,
@@ -497,7 +502,7 @@ func (r *responseModifier) streamAndEvaluateToolCallsSSE(ctx context.Context, pw
 
 			rest, isData := bytes.CutPrefix(line, []byte("data: "))
 			if isData {
-				r.extractTokenUsage(rest)
+				r.tokenUsageTracker.addTokenUsage(rest)
 
 				// Anthropic format: content_block_start/content_block_delta
 				accumulateAnthropicToolCallInfo(rest, &toolCalls, anthropicBlockToTool)
@@ -520,7 +525,7 @@ func (r *responseModifier) streamAndEvaluateToolCallsSSE(ctx context.Context, pw
 			continue
 		}
 
-		r.extractTokenUsage(rest)
+		r.tokenUsageTracker.addTokenUsage(rest)
 
 		if isAnthropicToolCallEvent(rest) {
 			// Anthropic-format tool calls (content_block_start with type "tool_use").
@@ -552,7 +557,7 @@ func (r *responseModifier) streamAndEvaluateToolCallsSSE(ctx context.Context, pw
 
 	// Evaluate policies against tool calls.
 	targetMessage := buildToolCallTargetMessage(toolCalls)
-	logger.Infof("evaluating %d tool calls against %d policies", len(toolCalls), len(r.outputPolicies))
+	log.Infof("evaluating %d tool calls against %d policies", len(toolCalls), len(r.outputPolicies))
 	violations := r.messagePolicyHelper.EvaluateMessage(ctx, r.outputPolicies, r.conversationHistory, targetMessage, types2.PolicyDirectionToolCalls)
 
 	if len(violations) == 0 {
@@ -565,7 +570,7 @@ func (r *responseModifier) streamAndEvaluateToolCallsSSE(ctx context.Context, pw
 	// Log each violation.
 	blockedContent, _ := json.Marshal(toolCalls)
 	for _, v := range violations {
-		logViolation(context.Background(), r.client, v, r.userID, string(types2.PolicyDirectionToolCalls), blockedContent, r.projectID, r.threadID)
+		logViolation(context.Background(), r.client, v, r.user.GetUID(), string(types2.PolicyDirectionToolCalls), blockedContent, r.projectID, r.threadID)
 	}
 
 	// Violation — forward tool calls (to keep conversation history valid)
@@ -613,7 +618,7 @@ func (r *responseModifier) streamAndEvaluateToolCallsJSON(ctx context.Context, p
 	_, _ = io.Copy(&buf, r.b)
 	body := buf.Bytes()
 
-	r.extractTokenUsage(body)
+	r.tokenUsageTracker.addTokenUsage(body)
 
 	// Anthropic format: content array with type "tool_use"
 	anthropicContent := gjson.GetBytes(body, "content")
@@ -663,7 +668,7 @@ func (r *responseModifier) streamAndEvaluateToolCallsJSON(ctx context.Context, p
 	// Log each violation.
 	blockedContent, _ := json.Marshal(toolCalls)
 	for _, v := range violations {
-		logViolation(context.Background(), r.client, v, r.userID, string(types2.PolicyDirectionToolCalls), blockedContent, r.projectID, r.threadID)
+		logViolation(context.Background(), r.client, v, r.user.GetUID(), string(types2.PolicyDirectionToolCalls), blockedContent, r.projectID, r.threadID)
 	}
 
 	// Violation — keep tool calls but add violation marker to the JSON.
@@ -769,7 +774,7 @@ func logViolation(ctx context.Context, c *client.Client, v messagepolicy.Message
 		ProjectID:            projectID,
 		ThreadID:             threadID,
 	}); err != nil {
-		logger.Warnf("failed to log policy violation for policy %s: %v", v.PolicyID, err)
+		log.Warnf("failed to log policy violation for policy %s: %v", v.PolicyID, err)
 	}
 }
 
@@ -785,23 +790,13 @@ func buildToolCallTargetMessage(toolCalls []messagepolicy.ToolCallInfo) string {
 }
 
 func (r *responseModifier) Close() error {
-	r.lock.Lock()
-	totalTokens := r.totalTokens
-	if totalTokens == 0 {
-		totalTokens = r.promptTokens + r.completionTokens
-	}
 	activity := &types.RunTokenActivity{
-		Name:             r.runID,
-		UserID:           r.userID,
-		Model:            r.model,
-		PromptTokens:     r.promptTokens,
-		CompletionTokens: r.completionTokens,
-		TotalTokens:      totalTokens,
-		PersonalToken:    r.personalToken,
+		UserID: r.user.GetUID(),
+		Model:  r.model,
+		Usage:  r.tokenUsageTracker.getTokenUsage(),
 	}
-	r.lock.Unlock()
 	if err := r.client.InsertTokenUsage(context.Background(), activity); err != nil {
-		logger.Warnf("failed to save token usage for run %s: %v", r.runID, err)
+		log.Warnf("failed to save token usage for user %s: %v", r.user.GetUID(), err)
 	}
 	return r.c.Close()
 }
@@ -814,11 +809,31 @@ func mustParseURL(s string) *url.URL {
 	return u
 }
 
-func llmTransformRequest(u url.URL, credEnv map[string]string) func(req *http.Request) {
-	transform := dispatcher.TransformRequest(u, credEnv)
-
+func llmTransformRequest(u url.URL) func(req *http.Request) {
+	urlCopy := u // avoid mutating the original url.URL across requests
 	return func(req *http.Request) {
-		transform(req)
+		reqPath := req.PathValue("path")
+		switch {
+		case urlCopy.Path == "":
+			// Upstream base has no path. Ensure exactly one /v1 prefix in the
+			// final URL regardless of whether the client supplied it.
+			if strings.HasPrefix(reqPath, "v1/") || reqPath == "v1" {
+				urlCopy.Path = "/"
+			} else {
+				urlCopy.Path = "/v1"
+			}
+		case strings.HasSuffix(urlCopy.Path, "/v1"):
+			// Upstream base already ends in /v1 (the openai/anthropic
+			// passthrough routes). Strip a leading v1/ from the client-supplied
+			// path so we don't produce /v1/v1/...
+			reqPath = strings.TrimPrefix(reqPath, "v1/")
+			if reqPath == "v1" {
+				reqPath = ""
+			}
+		}
+		urlCopy.Path = path.Join(urlCopy.Path, reqPath)
+		req.URL = &urlCopy
+		req.Host = urlCopy.Host
 
 		// Ensure the upstream transport can transparently decode compressed responses.
 		// If we forward Accept-Encoding from the client, net/http transport will not
@@ -932,24 +947,24 @@ func extractContentString(content any) string {
 }
 
 type llmProviderProxy struct {
-	dailyUserTokenPromptTokenLimit     int
-	dailyUserTokenCompletionTokenLimit int
-	u                                  url.URL
-	modelProviderName                  string
-	modelProvider                      *v1.ToolReference
-	mapHelper                          *modelaccesspolicy.Helper
-	messagePolicyHelper                *messagepolicy.Helper
-	lock                               sync.RWMutex
+	dailyUserInputTokenLimit  int
+	dailyUserOutputTokenLimit int
+	u                         *url.URL
+	modelProviderName         string
+	modelProvider             *v1.ModelProvider
+	mapHelper                 *modelaccesspolicy.Helper
+	messagePolicyHelper       *messagepolicy.Helper
+	lock                      sync.RWMutex
 }
 
 func (s *Server) newLLMProviderProxy(u *url.URL, modelProviderName string) *llmProviderProxy {
 	return &llmProviderProxy{
-		dailyUserTokenPromptTokenLimit:     s.dailyUserTokenPromptTokenLimit,
-		dailyUserTokenCompletionTokenLimit: s.dailyUserTokenCompletionTokenLimit,
-		u:                                  *u,
-		modelProviderName:                  modelProviderName,
-		mapHelper:                          s.mapHelper,
-		messagePolicyHelper:                s.messagePolicyHelper,
+		dailyUserInputTokenLimit:  s.dailyUserInputTokenLimit,
+		dailyUserOutputTokenLimit: s.dailyUserOutputTokenLimit,
+		u:                         u,
+		modelProviderName:         modelProviderName,
+		mapHelper:                 s.mapHelper,
+		messagePolicyHelper:       s.messagePolicyHelper,
 	}
 }
 
@@ -959,7 +974,7 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 	l.lock.RUnlock()
 
 	if modelProvider == nil {
-		modelProvider = new(v1.ToolReference)
+		modelProvider = new(v1.ModelProvider)
 		if err := req.Get(modelProvider, l.modelProviderName); err != nil {
 			return fmt.Errorf("model provider %s not found: %w", l.modelProviderName, err)
 		}
@@ -970,18 +985,22 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 	}
 
 	// Attempt to get the target model
-	body, err := copyBody(req.Request)
+	body, err := copyBody(&req.Request.Body)
 	if err != nil {
 		return fmt.Errorf("failed to copy body: %w", err)
 	}
 
+	var tokenUsageTracker *threadSafeTokenUsageTracker
 	targetModel := extractModelFromBody(body)
 	if targetModel != "" {
-		model, err := getModelFromReference(req.Context(), req.Storage, l.modelProvider.Namespace, targetModel)
+		model, err := getModelFromReference(req.Context(), req.Storage, modelProvider.Namespace, targetModel)
+		if apierrors.IsNotFound(err) {
+			model, err = l.mapHelper.ResolveTargetModel(modelProvider.Name, targetModel)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to get model: %w", err)
 		}
-		if model.Spec.Manifest.ModelProvider != l.modelProvider.Name {
+		if model.Spec.Manifest.ModelProvider != modelProvider.Name {
 			return types2.NewErrBadRequest("requested model does not match configured provider %q", targetModel)
 		}
 
@@ -993,6 +1012,7 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 			return types2.NewErrForbidden("user does not have permission to use model %q", targetModel)
 		}
 
+		tokenUsageTracker = newTokenUsageTracker(*model)
 		targetModel = model.Spec.Manifest.TargetModel
 
 		// Replace the model resource name with the actual provider model name
@@ -1034,14 +1054,19 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 		}
 	}
 
-	remainingUsage, err := req.GatewayClient.RemainingTokenUsageForUser(req.Context(), req.User.GetUID(), tokenUsageTimePeriod, l.dailyUserTokenPromptTokenLimit, l.dailyUserTokenCompletionTokenLimit)
-	if err != nil {
+	if remainingUsage, err := req.GatewayClient.RemainingTokenUsageForUser(
+		req.Context(),
+		req.User.GetUID(),
+		tokenUsageTimePeriod,
+		l.dailyUserInputTokenLimit,
+		l.dailyUserOutputTokenLimit,
+	); err != nil {
 		return err
-	} else if !remainingUsage.UnlimitedPromptTokens && remainingUsage.PromptTokens <= 0 || !remainingUsage.UnlimitedCompletionTokens && remainingUsage.CompletionTokens <= 0 {
-		return types2.NewErrHTTP(http.StatusTooManyRequests, fmt.Sprintf("no tokens remaining (prompt tokens remaining: %d, completion tokens remaining: %d)", remainingUsage.PromptTokens, remainingUsage.CompletionTokens))
+	} else if remainingUsage.IsDepleted() {
+		return types2.NewErrHTTP(http.StatusTooManyRequests, fmt.Sprintf("no tokens remaining (input tokens remaining: %d, output tokens remaining: %d)", remainingUsage.InputTokens, remainingUsage.OutputTokens))
 	}
 
-	credEnv, err := dispatcher.CredentialEnvForModelProvider(req.Context(), req.GPTClient, *modelProvider)
+	credEnv, err := dispatcher.CredentialEnvForModelProvider(req.Context(), req.GatewayClient, *modelProvider)
 	if err != nil {
 		return fmt.Errorf("failed to get credential environment for model provider: %w", err)
 	}
@@ -1058,11 +1083,14 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 	}
 
 	(&httputil.ReverseProxy{
-		Director: llmTransformRequest(l.u, nil),
+		Director: llmTransformRequest(*l.u),
 		ModifyResponse: (&responseModifier{
-			userID:                 req.User.GetUID(),
+			user:                   req.User,
 			model:                  targetModel,
+			modelProvider:          l.modelProviderName,
 			client:                 req.GatewayClient,
+			tokenUsageTracker:      tokenUsageTracker,
+			mapHelper:              l.mapHelper,
 			inputPolicyReplacement: inputPolicyReplacement,
 			messagePolicyHelper:    messagePolicyHelper,
 			outputPolicies:         outputPolicies,
@@ -1073,6 +1101,16 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 	return nil
 }
 
+// isModelsListRequest reports whether req targets the provider models-list
+// endpoint (GET .../v1/models) on the passthrough routes.
+func isModelsListRequest(req *http.Request) bool {
+	if req.Method != http.MethodGet {
+		return false
+	}
+	// The {path...} route value holds the client path, e.g. "v1/models".
+	return strings.TrimPrefix(req.PathValue("path"), "v1/") == "models"
+}
+
 // applyMessagePolicies evaluates input and output message policies against body, modifying
 // it in-place if an input policy is violated (replacing the last user message with an LLM
 // refusal). Returns the output policies to enforce on the response, the conversation history
@@ -1081,7 +1119,7 @@ func (l *llmProviderProxy) proxy(req api.Context) error {
 func applyMessagePolicies(
 	ctx context.Context,
 	helper *messagepolicy.Helper,
-	userInfo user.Info,
+	userInfo kuser.Info,
 	gatewayClient *client.Client,
 	body map[string]any,
 	projectID, threadID string,

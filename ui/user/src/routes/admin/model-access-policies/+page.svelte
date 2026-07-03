@@ -1,17 +1,17 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { tooltip } from '$lib/actions/tooltip.svelte';
 	import Confirm from '$lib/components/Confirm.svelte';
 	import Layout from '$lib/components/Layout.svelte';
 	import ModelAccessPolicyForm from '$lib/components/admin/ModelAccessPolicyForm.svelte';
+	import IconButton from '$lib/components/primitives/IconButton.svelte';
 	import Table from '$lib/components/table/Table.svelte';
 	import { PAGE_TRANSITION_DURATION } from '$lib/constants.js';
 	import { type ModelAccessPolicy } from '$lib/services/admin/types';
 	import { AdminService } from '$lib/services/index.js';
-	import { profile } from '$lib/stores/index.js';
+	import { accessibleModels, profile } from '$lib/stores/index.js';
 	import { goto, clearUrlParams } from '$lib/url';
 	import { openUrl } from '$lib/utils.js';
-	import { LockKeyhole, Plus, Trash2 } from 'lucide-svelte';
+	import { LockKeyhole, Plus, Trash2 } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { fly } from 'svelte/transition';
 
@@ -35,6 +35,7 @@
 	let isReadonly = $derived(profile.current.isAdminReadonly?.());
 
 	async function navigateToCreated(policy: ModelAccessPolicy) {
+		await accessibleModels.refresh();
 		clearUrlParams(['new']);
 		goto(`/admin/model-access-policies/${policy.id}`, { replaceState: false });
 	}
@@ -60,9 +61,9 @@
 			>
 				{#if modelAccessPolicies.length === 0}
 					<div class="mt-12 flex w-md flex-col items-center gap-4 self-center text-center">
-						<LockKeyhole class="text-on-surface1 size-24 opacity-25" />
-						<h4 class="text-on-surface1 text-lg font-semibold">No model access policies</h4>
-						<p class="text-on-surface1 text-sm font-light">
+						<LockKeyhole class="text-base-content/80 size-24 opacity-25" />
+						<h4 class="text-muted-content text-lg font-semibold">No model access policies</h4>
+						<p class="text-muted-content text-sm font-light">
 							Looks like you don't have any model access policies created yet. <br />
 							{#if !isReadonly}
 								Click the button below to get started.
@@ -112,16 +113,16 @@
 	>
 		{#snippet actions(d)}
 			{#if !isReadonly}
-				<button
-					class="icon-button hover:text-red-500"
+				<IconButton
+					variant="danger"
 					onclick={(e) => {
 						e.stopPropagation();
 						policyToDelete = d;
 					}}
-					use:tooltip={'Delete Policy'}
+					tooltip={{ text: 'Delete Policy' }}
 				>
 					<Trash2 class="size-4" />
-				</button>
+				</IconButton>
 			{/if}
 		{/snippet}
 		{#snippet onRenderColumn(property, d)}
@@ -137,12 +138,12 @@
 {#snippet addPolicyButton()}
 	{#if !profile.current.isAdminReadonly?.()}
 		<button
-			class="button-primary flex items-center gap-1 text-sm"
+			class="btn btn-primary flex items-center gap-1 text-sm"
 			onclick={() => {
 				goto(`/admin/model-access-policies?new=true`);
 			}}
 		>
-			<Plus class="size-4" /> Add New Policy
+			<Plus class="size-4" /> Add Access Policy
 		</button>
 	{/if}
 {/snippet}
@@ -164,6 +165,7 @@
 		if (!policyToDelete) return;
 		await AdminService.deleteModelAccessPolicy(policyToDelete.id);
 		modelAccessPolicies = await AdminService.listModelAccessPolicies();
+		await accessibleModels.refresh();
 		policyToDelete = undefined;
 	}}
 	oncancel={() => (policyToDelete = undefined)}

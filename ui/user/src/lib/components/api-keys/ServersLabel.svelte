@@ -1,8 +1,8 @@
 <script lang="ts">
 	import { tooltip } from '$lib/actions/tooltip.svelte';
-	import { compileAvailableMcpServers } from '$lib/services/chat/mcp';
+	import { compileAvailableMcpServers, getMCPDisplayName } from '$lib/services/user/mcp';
 	import { mcpServersAndEntries } from '$lib/stores';
-	import { TriangleAlert } from 'lucide-svelte';
+	import { TriangleAlert } from '@lucide/svelte';
 
 	interface Props {
 		mcpServerIds: string[];
@@ -29,9 +29,9 @@
 		return mcpServerIds
 			.map((id) => {
 				const server = serverMap.get(id);
-				return server?.alias || server?.manifest.name || null;
+				return getMCPDisplayName(server, '');
 			})
-			.filter((name): name is string => name !== null);
+			.filter((name): name is string => name !== '');
 	});
 
 	type DisplayItem = { name: string; deleted: boolean };
@@ -46,7 +46,7 @@
 </script>
 
 {#snippet serverName(item: DisplayItem)}
-	{#if item.deleted}<i class="text-on-surface1 font-light italic">({item.name})</i
+	{#if item.deleted}<i class="text-muted-content font-light italic">({item.name})</i
 		>{:else}{item.name}{/if}
 {/snippet}
 
@@ -70,7 +70,7 @@
 			class="inline-block"
 			use:tooltip={`Includes ${deletedServersCount} deleted server${deletedServersCount === 1 ? '' : 's'}.`}
 		>
-			<TriangleAlert class="size-3 text-yellow-500" />
+			<TriangleAlert class="size-3 text-warning" />
 		</span>
 	{/if}
 </div>

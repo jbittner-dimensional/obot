@@ -1,8 +1,10 @@
 <script lang="ts">
-	import { ChatService, type MCPCatalogServer } from '$lib/services';
+	import Loading from '$lib/icons/Loading.svelte';
+	import { UserService, type MCPCatalogServer } from '$lib/services';
+	import { getMCPDisplayName } from '$lib/services/user/mcp';
 	import { errors } from '$lib/stores';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
-	import { LoaderCircle, Server } from 'lucide-svelte';
+	import { Server } from '@lucide/svelte';
 
 	interface Props {
 		server?: MCPCatalogServer;
@@ -17,7 +19,7 @@
 	let saving = $state(false);
 
 	export function open() {
-		const name = server?.alias || server?.manifest?.name || '';
+		const name = getMCPDisplayName(server, '');
 		newName = name;
 		originalName = name;
 		dialog?.open();
@@ -33,7 +35,7 @@
 
 		try {
 			saving = true;
-			await ChatService.updateSingleOrRemoteMcpServerAlias(server.id, trimmedName);
+			await UserService.updateSingleOrRemoteMcpServerAlias(server.id, trimmedName);
 			dialog?.close();
 			onUpdateConfigure?.();
 		} catch (err) {
@@ -54,18 +56,18 @@
 >
 	{#snippet titleContent()}
 		<div class="flex items-center gap-2">
-			<div class="bg-surface1 rounded-sm p-1 dark:bg-gray-600">
+			<div class="bg-base-200 rounded-sm p-1 dark:bg-base-300">
 				{#if server?.manifest?.icon}
 					<img
 						src={server.manifest.icon}
-						alt={newName || server?.alias || server?.manifest?.name}
+						alt={newName || getMCPDisplayName(server, '')}
 						class="size-8"
 					/>
 				{:else}
 					<Server class="size-8" />
 				{/if}
 			</div>
-			{newName || server?.alias || server?.manifest?.name || 'Server'}
+			{newName || getMCPDisplayName(server, 'Server')}
 		</div>
 	{/snippet}
 
@@ -91,12 +93,12 @@
 
 	<div class="flex justify-end gap-2">
 		<button
-			class="button-primary"
+			class="btn btn-primary"
 			onclick={handleSave}
 			disabled={saving || !newName.trim() || newName.trim() === originalName}
 		>
 			{#if saving}
-				<LoaderCircle class="size-4 animate-spin" />
+				<Loading class="size-4" />
 			{:else}
 				Update
 			{/if}

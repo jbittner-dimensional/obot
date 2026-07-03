@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ChevronsLeft, ChevronsRight } from 'lucide-svelte';
+	import { ChevronsLeft, ChevronsRight } from '@lucide/svelte';
 
 	interface Props {
 		pageIndex: number;
@@ -28,7 +28,7 @@
 	>
 		<ChevronsLeft class="size-4" /> Previous
 	</button>
-	<p class="text-on-surface1 text-xs">
+	<p class="text-muted-content text-xs">
 		{pageIndex + 1} of {lastPageIndex + 1}{#if itemLabelSingular}
 			· {total}
 			{itemLabelSingular}{total === 1 ? '' : 's'}{/if}

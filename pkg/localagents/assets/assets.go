@@ -10,24 +10,24 @@ import (
 	"text/template"
 )
 
-//go:embed claude/skills/*/SKILL.md.tmpl
+//go:embed files/skills/*/SKILL.md.tmpl
 var templateFS embed.FS
 
-var claudeSkillTemplates = []string{
-	"claude/skills/obot/SKILL.md.tmpl",
-	"claude/skills/obot-search-skills/SKILL.md.tmpl",
-	"claude/skills/obot-install-skill/SKILL.md.tmpl",
-	"claude/skills/obot-scan/SKILL.md.tmpl",
+var fileSkillTemplates = []string{
+	"files/skills/obot/SKILL.md.tmpl",
+	"files/skills/obot-search-skills/SKILL.md.tmpl",
+	"files/skills/obot-search-mcp-servers/SKILL.md.tmpl",
+	"files/skills/obot-install-skill/SKILL.md.tmpl",
 }
 
-// TemplateData is the agent-specific data used to render bootstrap
+// TemplateData is the client-specific data used to render bootstrap
 // assets.
 type TemplateData struct {
-	AgentID         string
-	InstallAgentArg string
+	AgentID            string
+	InstallDestination string
 }
 
-// SkillAsset is one rendered skill file relative to an agent skills
+// SkillAsset is one rendered skill file relative to a client skills
 // root directory.
 type SkillAsset struct {
 	SkillName string
@@ -39,20 +39,28 @@ type SkillAsset struct {
 // Code installs.
 func ClaudeCodeTemplateData() TemplateData {
 	return TemplateData{
-		AgentID:         "claude-code",
-		InstallAgentArg: "claude-code",
+		AgentID:            "claude-code",
+		InstallDestination: "~/.claude/skills",
 	}
 }
 
-// RenderClaudeSkills renders all Claude-compatible Obot bootstrap skill
-// assets.
-func RenderClaudeSkills(data TemplateData) ([]SkillAsset, error) {
+// SharedAgentsTemplateData returns the template data for direct installs
+// into the shared ~/.agents skills directory.
+func SharedAgentsTemplateData() TemplateData {
+	return TemplateData{
+		AgentID:            "agents",
+		InstallDestination: "~/.agents/skills",
+	}
+}
+
+// RenderAgentSkills renders all Obot bootstrap skill assets.
+func RenderAgentSkills(data TemplateData) ([]SkillAsset, error) {
 	if err := validateTemplateData(data); err != nil {
 		return nil, err
 	}
 
-	assets := make([]SkillAsset, 0, len(claudeSkillTemplates))
-	for _, templatePath := range claudeSkillTemplates {
+	assets := make([]SkillAsset, 0, len(fileSkillTemplates))
+	for _, templatePath := range fileSkillTemplates {
 		content, err := renderTemplate(templatePath, data)
 		if err != nil {
 			return nil, err
@@ -74,10 +82,10 @@ func RenderClaudeSkills(data TemplateData) ([]SkillAsset, error) {
 
 func validateTemplateData(data TemplateData) error {
 	if strings.TrimSpace(data.AgentID) == "" {
-		return fmt.Errorf("agent ID is required")
+		return fmt.Errorf("client ID is required")
 	}
-	if strings.TrimSpace(data.InstallAgentArg) == "" {
-		return fmt.Errorf("install agent arg is required")
+	if strings.TrimSpace(data.InstallDestination) == "" {
+		return fmt.Errorf("install destination is required")
 	}
 	return nil
 }

@@ -1,7 +1,12 @@
 <script lang="ts">
 	import SearchUsers from '$lib/components/admin/SearchUsers.svelte';
-	import { AdminService, NanobotService } from '$lib/services';
-	import type { AccessControlRuleSubject, OrgGroup, OrgUser } from '$lib/services/admin/types';
+	import {
+		NanobotService,
+		UserService,
+		type AccessControlRuleSubject,
+		type OrgGroup,
+		type OrgUser
+	} from '$lib/services';
 	import type {
 		PublishedArtifactVersion,
 		PublishedArtifactUpdateRequest
@@ -11,7 +16,7 @@
 	import { getUserDisplayName } from '$lib/utils';
 	import MarkdownEditor from './MarkdownEditor.svelte';
 	import { hasAllUsersSubject } from './publishedArtifactSubjects';
-	import { ChevronLeft, CircleAlert, Plus, Trash2 } from 'lucide-svelte';
+	import { ChevronLeft, CircleAlert, Plus, Trash2 } from '@lucide/svelte';
 	import { fly } from 'svelte/transition';
 	import { twMerge } from 'tailwind-merge';
 
@@ -54,8 +59,8 @@
 
 	$effect(() => {
 		Promise.all([
-			AdminService.listUsers().catch(() => []),
-			AdminService.listGroups().catch(() => [])
+			UserService.listUsers().catch(() => []),
+			UserService.listGroups().catch(() => [])
 		]).then(([loadedUsers, loadedGroups]) => {
 			users = loadedUsers;
 			groups = loadedGroups;
@@ -143,7 +148,7 @@
 		</div>
 
 		<div class="bg-primary/10 mt-2 flex items-center gap-2 rounded-md px-4 py-2">
-			<CircleAlert class="text-primary size-5 flex-shrink-0" />
+			<CircleAlert class="text-primary size-5 shrink-0" />
 			<p class="text-base-content mt-1 text-sm font-light">
 				{#if !activeVersion}
 					Select a version to manage sharing.
@@ -162,7 +167,7 @@
 		</div>
 
 		{#if versions.length === 0}
-			<div class="text-base-content/50 my-4 text-center text-sm">
+			<div class="text-muted-content my-4 text-center text-sm">
 				<p class="font-medium">No versions found.</p>
 			</div>
 		{:else}
@@ -301,7 +306,7 @@
 					<MarkdownEditor value={versionContents} readonly />
 				</div>
 			{:else}
-				<div class="text-base-content/50 py-8 text-center text-sm">No version contents found.</div>
+				<div class="text-muted-content py-8 text-center text-sm">No version contents found.</div>
 			{/if}
 		</div>
 	</div>

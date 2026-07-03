@@ -1,37 +1,43 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
-	import { resolve } from '$app/paths';
 	import { dialogAnimation } from '$lib/actions/dialogAnimation';
 	import {
-		ChatService,
-		EditorService,
+		AdminService,
+		UserService,
 		type MCPCatalogEntry,
 		type MCPCatalogServer,
+		type MCPAllowedSecretBindingTarget,
+		type MCPSubField,
 		type MCPServerInstance
 	} from '$lib/services';
 	import { EventStreamService } from '$lib/services/admin/eventstream.svelte';
 	import {
 		convertCompositeLaunchFormDataToPayload,
 		convertEnvHeadersToRecord,
-		createProjectMcp,
 		getSecretBindingEngineError,
+		isMultiUserServer,
 		isKubernetesRuntimeBackend,
-		hasEditableConfiguration
-	} from '$lib/services/chat/mcp';
-	import { version } from '$lib/stores';
-	import CopyButton from '../CopyButton.svelte';
-	import PageLoading from '../PageLoading.svelte';
+		hasEditableConfiguration,
+		getMCPDisplayName,
+		hasSecretBinding
+	} from '$lib/services/user/mcp';
+	import { errors, mcpServersAndEntries, version } from '$lib/stores';
+	import Confirm from '../Confirm.svelte';
+	import CopyField from '../CopyField.svelte';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
+	import IconButton from '../primitives/IconButton.svelte';
 	import CatalogConfigureForm, {
 		type CompositeLaunchFormData,
 		type LaunchFormData
 	} from './CatalogConfigureForm.svelte';
 	import HowToConnect from './HowToConnect.svelte';
-	import { ExternalLink, Plus, Server, X } from 'lucide-svelte';
+	import { Server, X, CircleAlert } from '@lucide/svelte';
 	import { onMount } from 'svelte';
+	import { fade } from 'svelte/transition';
+	import { twMerge } from 'tailwind-merge';
 
 	interface Props {
-		userConfiguredServers: MCPCatalogServer[];
+		catalogID?: string;
+		workspaceID?: string;
 		onConnect?: ({
 			server,
 			entry,
@@ -43,39 +49,96 @@
 		}) => void;
 		onClose?: () => void;
 		skipConnectDialog?: boolean;
-		hideActions?: boolean;
+		renderIntroText?: ({
+			entry,
+			server
+		}: {
+			entry?: MCPCatalogEntry;
+			server?: MCPCatalogServer;
+		}) => string;
+		introTitle?: string;
 	}
 
-	let { userConfiguredServers, onConnect, onClose, skipConnectDialog, hideActions }: Props =
-		$props();
+	let {
+		catalogID,
+		workspaceID,
+		onConnect,
+		onClose,
+		skipConnectDialog,
+		renderIntroText,
+		introTitle
+	}: Props = $props();
 
 	let server = $state<MCPCatalogServer>();
 	let entry = $state<MCPCatalogEntry>();
 	let instance = $state<MCPServerInstance>();
+	let userConfiguredServers = $derived(mcpServersAndEntries.current.userConfiguredServers);
+
 	let manifest = $derived(server?.manifest || entry?.manifest);
 	let isConfigured = $derived(Boolean((entry && server) || (server && instance)));
+	let isDeployingMultiUserCatalogEntry = $derived(
+		Boolean(entry && !server && isMultiUserCatalogEntry(entry))
+	);
+	let canBindSecretsForCatalogEntry = $derived(
+		Boolean(
+			isDeployingMultiUserCatalogEntry &&
+			catalogID &&
+			!workspaceID &&
+			isKubernetesRuntimeBackend(version.current.engine)
+		)
+	);
 	let secretBindingEngineError = $derived(
 		isKubernetesRuntimeBackend(version.current.engine)
 			? undefined
 			: getSecretBindingEngineError(manifest)
 	);
 
+	let showIntroDialog = $state(false);
+
 	let connectDialog = $state<ReturnType<typeof ResponsiveDialog>>();
 	let configDialog = $state<ReturnType<typeof CatalogConfigureForm>>();
 	let configureForm = $state<LaunchFormData | CompositeLaunchFormData>();
 	let configureFormTitle = $state<string>();
-
-	let chatLoading = $state(false);
-	let chatLoadingProgress = $state(0);
-	let chatLaunchError = $state<string>();
+	let configureInstance = $state(false);
+	let secretBindingTargets = $state<MCPAllowedSecretBindingTarget[]>([]);
+	let secretBindingTargetsLoaded = $state(false);
+	let loadingSecretBindingTargets = $state(false);
 
 	let launchError = $state<string>();
 	let launchProgress = $state<number>(0);
 	let launchLogsEventStream = $state<EventStreamService<string>>();
 	let launchLogs = $state<string[]>([]);
 	let launchState = $state<'relaunching' | 'launching' | undefined>();
+	let launchMissingSecretBinding = $state(false);
 	let error = $state<string>();
 	let saving = $state(false);
+
+	let shouldShowAlias = $derived(
+		isDeployingMultiUserCatalogEntry ||
+			(isConfigured && !isMultiUserServer(server) && launchState !== 'relaunching')
+	);
+
+	async function loadSecretBindingTargets() {
+		if (
+			!canBindSecretsForCatalogEntry ||
+			loadingSecretBindingTargets ||
+			secretBindingTargetsLoaded
+		) {
+			return;
+		}
+		loadingSecretBindingTargets = true;
+		try {
+			secretBindingTargets = await AdminService.listMCPSecretBindingTargets({
+				dontLogErrors: true
+			});
+		} catch (err) {
+			errors.append(`Failed to load Kubernetes Secrets for binding: ${err}`);
+			secretBindingTargets = [];
+		} finally {
+			secretBindingTargetsLoaded = true;
+			loadingSecretBindingTargets = false;
+		}
+	}
 
 	let oauthDialog = $state<HTMLDialogElement>();
 	let oauthURL = $state<string>('');
@@ -87,20 +150,24 @@
 			.filter(Boolean)
 			.map((name) => name.toLowerCase())
 	);
-	let name = $derived(server?.alias || server?.manifest.name || '');
-	let copyButtonController = $state<ReturnType<typeof CopyButton>>();
+
+	let howToConnect = $state<ReturnType<typeof HowToConnect>>();
+	let connectionUrlField = $state<ReturnType<typeof CopyField>>();
 
 	function handleOnClose() {
-		copyButtonController?.clearButtonText();
+		howToConnect?.resetCopied();
+		connectionUrlField?.clear();
 		onClose?.();
 	}
 
-	function handleConnect() {
+	function handleConnect(skipOnConnect?: boolean) {
+		launchState = undefined;
+		configDialog?.close();
 		if (!skipConnectDialog) {
 			connectDialog?.open();
 		}
 
-		if (onConnect) {
+		if (onConnect && !skipOnConnect) {
 			onConnect({ server, entry, instance });
 		}
 	}
@@ -143,17 +210,65 @@
 			name: '',
 			envs: item.manifest?.env?.map((env) => ({
 				...env,
-				value: ''
+				value: '',
+				isStatic: env.value !== '',
+				secretBindingReadonly: hasSecretBinding(env)
 			})),
 			headers: item.manifest?.remoteConfig?.headers?.map((header) => ({
 				...header,
 				value: '',
-				isStatic: header.value !== ''
+				isStatic: header.value !== '',
+				secretBindingReadonly: hasSecretBinding(header)
 			})),
 			...(item.manifest?.remoteConfig?.hostname
 				? { hostname: item.manifest.remoteConfig?.hostname, url: '' }
 				: {})
 		};
+	}
+
+	function secretBoundFields(fields?: MCPSubField[]) {
+		// Whitelist the API manifest properties so UI-only runtime fields
+		// (e.g. isStatic, secretBindingReadonly) don't leak into the request payload.
+		return (fields ?? [])
+			.filter((field) => hasSecretBinding(field))
+			.map((field) => ({
+				key: field.key,
+				name: field.name,
+				description: field.description,
+				required: field.required,
+				sensitive: field.sensitive,
+				file: field.file,
+				prefix: field.prefix,
+				secretBinding: field.secretBinding,
+				value: ''
+			}));
+	}
+
+	type TemplateDeployManifest = {
+		env?: MCPSubField[];
+		remoteConfig?: {
+			url?: string;
+			headers?: MCPSubField[];
+		};
+	};
+
+	function buildTemplateSecretBindingManifest(
+		form?: LaunchFormData
+	): TemplateDeployManifest | undefined {
+		const env = secretBoundFields(form?.envs);
+		const headers = secretBoundFields(form?.headers);
+		const url = form?.url?.trim();
+		const manifest: TemplateDeployManifest = {};
+		if (env.length > 0) {
+			manifest.env = env;
+		}
+		if (url || headers.length > 0) {
+			manifest.remoteConfig = {
+				...(url ? { url } : {}),
+				...(headers.length > 0 ? { headers } : {})
+			};
+		}
+		return Object.keys(manifest).length > 0 ? manifest : undefined;
 	}
 
 	async function initMultiUserInstanceForm(
@@ -164,7 +279,7 @@
 		let values: Record<string, string> = {};
 		if (currentInstance) {
 			try {
-				values = await ChatService.revealMcpServerInstance(currentInstance.id, {
+				values = await UserService.revealMcpServerInstance(currentInstance.id, {
 					dontLogErrors: true
 				});
 			} catch (_error) {
@@ -183,6 +298,10 @@
 
 	function hasMultiUserInstanceConfiguration(item?: MCPCatalogServer) {
 		return (item?.manifest?.multiUserConfig?.userDefinedHeaders?.length ?? 0) > 0;
+	}
+
+	function isMultiUserCatalogEntry(item?: MCPCatalogEntry) {
+		return item?.manifest?.serverUserType === 'multiUser';
 	}
 
 	function initCompositeForm(item: MCPCatalogEntry) {
@@ -220,7 +339,8 @@
 						: (m.env ?? []).map((e) => ({
 								...(e as unknown as Record<string, unknown>),
 								key: e.key,
-								value: ''
+								value: '',
+								isStatic: e.value !== ''
 							})),
 					headers: isMultiUser
 						? (m.multiUserConfig?.userDefinedHeaders ?? []).map((h) => ({
@@ -260,6 +380,7 @@
 		}
 
 		launchError = undefined;
+		launchMissingSecretBinding = false;
 		launchProgress = 0;
 		launchState = existing ? 'relaunching' : 'launching';
 
@@ -278,9 +399,37 @@
 		return { timeout1, timeout2, timeout3 };
 	}
 
+	function missingSecretBindingConfigMessage(mcpServer: MCPCatalogServer) {
+		if (mcpServer.manifest.runtime === 'composite') {
+			const missing = [
+				...(mcpServer.missingRequiredEnvVars ?? []),
+				...(mcpServer.missingRequiredHeader ?? [])
+			];
+			return missing.length > 0
+				? `Missing Kubernetes Secret required by this MCP server: ${missing.join(', ')}`
+				: undefined;
+		}
+
+		const missingEnvKeys = new Set(mcpServer.missingRequiredEnvVars ?? []);
+		const missingHeaderKeys = new Set(mcpServer.missingRequiredHeader ?? []);
+		const missing = [
+			...(mcpServer.manifest.env ?? [])
+				.filter((env) => env.secretBinding && missingEnvKeys.has(env.key))
+				.map((env) => env.key),
+			...(mcpServer.manifest.remoteConfig?.headers ?? [])
+				.filter((header) => header.secretBinding && missingHeaderKeys.has(header.key))
+				.map((header) => header.key)
+		];
+		if (missing.length === 0) return undefined;
+
+		return `Missing Kubernetes Secret required by this MCP server: ${missing.join(', ')}`;
+	}
+
 	async function getOauthURL() {
 		if (!server) return '';
-		const oauthURL = await ChatService.getMcpServerOauthURL(server.id);
+		// Multi-user server OAuth is admin-managed; per-user connect flow doesn't use it.
+		if (isMultiUserServer(server)) return '';
+		const oauthURL = await UserService.getMcpServerOauthURL(server.id);
 		return oauthURL || '';
 	}
 
@@ -310,11 +459,60 @@
 			launchState = undefined;
 			launchProgress = 0;
 			if (oauthURL) {
+				configDialog?.close();
 				oauthDialog?.showModal();
 			} else {
 				handleConnect();
 			}
 		}, 1000);
+	}
+
+	async function validateConfiguredServerAndConnect(configuredResponse: MCPCatalogServer) {
+		server = configuredResponse;
+		const missingConfigMessage = missingSecretBindingConfigMessage(configuredResponse);
+		if (missingConfigMessage) {
+			launchMissingSecretBinding = true;
+			launchError = missingConfigMessage;
+			launchProgress = 100;
+			return;
+		}
+
+		const launchResponse = await UserService.validateSingleOrRemoteMcpServerLaunched(
+			configuredResponse.id
+		);
+		if (!launchResponse.success) {
+			launchError = launchResponse.message;
+			listLaunchLogs(configuredResponse.id);
+		}
+
+		if (!launchError) {
+			verifyOauthOrConnect();
+		}
+	}
+
+	async function handleRelaunchExistingServer() {
+		if (!server || !entry || !configureForm) return;
+
+		const { timeout1, timeout2, timeout3 } = initUpdatingOrLaunchProgress();
+		try {
+			let configuredResponse: MCPCatalogServer;
+			if (entry.manifest?.runtime === 'composite') {
+				const payload = convertCompositeLaunchFormDataToPayload(
+					configureForm as CompositeLaunchFormData
+				);
+				configuredResponse = await UserService.configureCompositeMcpServer(server.id, payload);
+			} else {
+				await updateExistingRemoteOrSingleUser(configureForm as LaunchFormData);
+				configuredResponse = server;
+			}
+			await validateConfiguredServerAndConnect(configuredResponse);
+		} catch (err) {
+			launchError = err instanceof Error ? err.message : 'An unknown error occurred';
+		} finally {
+			clearTimeout(timeout1);
+			clearTimeout(timeout2);
+			clearTimeout(timeout3);
+		}
 	}
 
 	async function handleLaunchCatalogEntry() {
@@ -340,11 +538,12 @@
 
 		let response: MCPCatalogServer | undefined = undefined;
 		try {
-			response = await ChatService.createSingleOrRemoteMcpServer({
+			response = await UserService.createSingleOrRemoteMcpServer({
 				catalogEntryID: entry.id,
 				manifest: url ? { remoteConfig: { url } } : {},
 				alias: aliasToUse
 			});
+			server = response;
 		} catch (err) {
 			console.error('error: ', err);
 			launchError = err instanceof Error ? err.message : 'An unknown error occurred';
@@ -354,23 +553,11 @@
 			try {
 				const lf = configureForm as LaunchFormData | undefined;
 				const envs = convertEnvHeadersToRecord(lf?.envs, lf?.headers);
-				const configuredResponse = await ChatService.configureSingleOrRemoteMcpServer(
+				const configuredResponse = await UserService.configureSingleOrRemoteMcpServer(
 					response.id,
 					envs
 				);
-				server = configuredResponse;
-
-				const launchResponse = await ChatService.validateSingleOrRemoteMcpServerLaunched(
-					configuredResponse.id
-				);
-				if (!launchResponse.success) {
-					launchError = launchResponse.message;
-					listLaunchLogs(configuredResponse.id);
-				}
-
-				if (!launchError) {
-					verifyOauthOrConnect();
-				}
+				await validateConfiguredServerAndConnect(configuredResponse);
 			} catch (err) {
 				launchError = err instanceof Error ? err.message : 'An unknown error occurred';
 			} finally {
@@ -450,7 +637,7 @@
 				payload[id] = { config, url, disabled: comp.disabled ?? false };
 			}
 
-			const created = await ChatService.createCompositeMcpServer({
+			const created = await UserService.createCompositeMcpServer({
 				catalogEntryID: entry.id,
 				alias: aliasToUse,
 				manifest: {
@@ -459,16 +646,8 @@
 			});
 			server = created;
 
-			await ChatService.configureCompositeMcpServer(created.id, payload);
-
-			const launchResponse = await ChatService.validateSingleOrRemoteMcpServerLaunched(created.id);
-			if (!launchResponse.success) {
-				launchError = launchResponse.message;
-			}
-
-			if (!launchError) {
-				verifyOauthOrConnect();
-			}
+			const configured = await UserService.configureCompositeMcpServer(created.id, payload);
+			await validateConfiguredServerAndConnect(configured);
 		} catch (err) {
 			launchError = err instanceof Error ? err.message : 'An unknown error occurred';
 		} finally {
@@ -479,18 +658,97 @@
 	}
 
 	async function handleMultiUserServer() {
-		if (!server || server.catalogEntryID) return;
+		if (!server) return;
 		try {
 			if (hasMultiUserInstanceConfiguration(server)) {
 				await initMultiUserInstanceForm(server);
 				return;
 			}
 
-			const response = await ChatService.createMcpServerInstance(server.id);
+			const response = await UserService.createMcpServerInstance(server.id);
 			instance = response;
 			await finishMultiUserServerConnect();
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'An unknown error occurred';
+		}
+	}
+
+	async function handleLaunchMultiUserCatalogEntry() {
+		if (!entry) return;
+		if (!catalogID && !workspaceID) {
+			error = 'A catalog or workspace is required to deploy a multi-user catalog entry.';
+			return;
+		}
+
+		let created: MCPCatalogServer | undefined;
+		let launchHandedOff = false;
+		const { timeout1, timeout2, timeout3 } = initUpdatingOrLaunchProgress();
+		try {
+			const lf = configureForm as LaunchFormData | undefined;
+			const aliasToUse = lf?.name?.trim() || getUniqueAlias(entry.manifest.name || '');
+			const manifest = canBindSecretsForCatalogEntry
+				? buildTemplateSecretBindingManifest(lf)
+				: lf?.url?.trim()
+					? { remoteConfig: { url: lf.url.trim() } }
+					: undefined;
+			const serverPayload = {
+				...(manifest ? { manifest } : {}),
+				alias: aliasToUse
+			};
+			if (workspaceID) {
+				created = await UserService.deployWorkspaceMultiUserCatalogEntry(
+					workspaceID,
+					entry.id,
+					serverPayload
+				);
+			} else {
+				created = await AdminService.deployMultiUserCatalogEntry(
+					catalogID!,
+					entry.id,
+					serverPayload
+				);
+			}
+			server = created;
+
+			const staticEnvValues =
+				entry.manifest.env?.reduce<Record<string, string>>((acc, env) => {
+					if (env.value) {
+						acc[env.key] = env.value;
+					}
+					return acc;
+				}, {}) ?? {};
+			const envs = convertEnvHeadersToRecord(lf?.envs, lf?.headers, staticEnvValues);
+			server = workspaceID
+				? await UserService.configureWorkspaceMCPCatalogServer(workspaceID, created.id, envs)
+				: await AdminService.configureMCPCatalogServer(catalogID!, created.id, envs);
+
+			instance = undefined;
+			launchHandedOff = true;
+			launchState = undefined;
+			launchProgress = 100;
+
+			await new Promise((resolve) => setTimeout(resolve, 1000));
+			configDialog?.close();
+			onConnect?.({ server, entry });
+		} catch (err) {
+			if (created && !launchHandedOff) {
+				try {
+					if (workspaceID) {
+						await UserService.deleteWorkspaceMCPCatalogServer(workspaceID, created.id);
+					} else if (catalogID) {
+						await AdminService.deleteMCPCatalogServer(catalogID, created.id);
+					}
+					server = undefined;
+					instance = undefined;
+				} catch (cleanupErr) {
+					console.error('Failed to clean up partially-created multi-user server', cleanupErr);
+				}
+			}
+			error = err instanceof Error ? err.message : 'An unknown error occurred';
+		} finally {
+			clearTimeout(timeout1);
+			clearTimeout(timeout2);
+			clearTimeout(timeout3);
 		}
 	}
 
@@ -507,8 +765,14 @@
 		error = undefined;
 		saving = true;
 		try {
-			if (entry && entry.manifest?.runtime === 'composite') {
+			if (entry && isMultiUserCatalogEntry(entry) && !server) {
+				await handleLaunchMultiUserCatalogEntry();
+			} else if (entry && entry.manifest?.runtime === 'composite') {
 				await handleLaunchCompositeServer();
+			} else if (isMultiUserServer(server)) {
+				// Deployed multi-user servers (including catalog entry deployments) always
+				// create an MCPServerInstance, regardless of whether entry is also set.
+				await handleMultiUserServer();
 			} else if (entry) {
 				await handleLaunchCatalogEntry();
 			} else {
@@ -521,16 +785,31 @@
 		}
 	}
 
+	async function deleteCatalogEntryServer() {
+		if (server && entry) {
+			if (isMultiUserServer(server)) {
+				if (workspaceID) {
+					await UserService.deleteWorkspaceMCPCatalogServer(workspaceID, server.id);
+				} else if (catalogID) {
+					await AdminService.deleteMCPCatalogServer(catalogID, server.id);
+				}
+			} else {
+				await UserService.deleteSingleOrRemoteMcpServer(server.id);
+			}
+		}
+	}
+
 	async function handleCancelLaunch() {
 		if (launchLogsEventStream) {
 			launchLogsEventStream.disconnect();
 		}
-		if (server && entry) {
-			await ChatService.deleteSingleOrRemoteMcpServer(server.id);
-		}
+		await deleteCatalogEntryServer();
 
 		launchState = undefined;
 		launchError = undefined;
+		launchMissingSecretBinding = false;
+
+		configDialog?.close();
 	}
 
 	async function updateExistingRemoteOrSingleUser(lf: LaunchFormData) {
@@ -541,13 +820,13 @@
 			entry.manifest.remoteConfig?.hostname &&
 			lf?.url
 		) {
-			await ChatService.updateRemoteMcpServerUrl(server.id, lf.url.trim());
+			await UserService.updateRemoteMcpServerUrl(server.id, lf.url.trim());
 		}
 
 		const envs = convertEnvHeadersToRecord(lf.envs, lf.headers);
-		await ChatService.configureSingleOrRemoteMcpServer(server.id, envs);
+		await UserService.configureSingleOrRemoteMcpServer(server.id, envs);
 
-		server = await ChatService.getSingleOrRemoteMcpServer(server.id);
+		server = await UserService.getSingleOrRemoteMcpServer(server.id);
 	}
 
 	async function updateExistingComposite(lf: CompositeLaunchFormData) {
@@ -555,20 +834,21 @@
 		// Composite flow using CatalogConfigureForm data
 		if ('componentConfigs' in lf) {
 			const payload = convertCompositeLaunchFormDataToPayload(lf);
-			await ChatService.configureCompositeMcpServer(server.id, payload);
+			await UserService.configureCompositeMcpServer(server.id, payload);
 		}
 	}
 
 	async function handleConfigureForm() {
 		if (!configureForm) return;
-		if (server && !entry && hasMultiUserInstanceConfiguration(server)) {
+		if (isMultiUserServer(server) && hasMultiUserInstanceConfiguration(server)) {
 			try {
+				if (!server) return;
 				saving = true;
 				const lf = configureForm as LaunchFormData;
 				if (!instance) {
-					instance = await ChatService.createMcpServerInstance(server.id);
+					instance = await UserService.createMcpServerInstance(server.id);
 				}
-				const configuredInstance = await ChatService.configureMcpServerInstance(
+				const configuredInstance = await UserService.configureMcpServerInstance(
 					instance.id,
 					convertEnvHeadersToRecord(undefined, lf.headers)
 				);
@@ -584,14 +864,18 @@
 		}
 
 		if (launchState === 'relaunching' && server && entry) {
-			configDialog?.close();
-			await handleLaunchCatalogEntry();
+			saving = true;
+			try {
+				await handleRelaunchExistingServer();
+			} finally {
+				saving = false;
+			}
 			return;
 		}
 
 		try {
 			if (server?.id) {
-				configDialog?.close();
+				saving = true;
 				const { timeout1, timeout2, timeout3 } = initUpdatingOrLaunchProgress(true);
 				// updating existing
 				if (entry?.id === 'composite') {
@@ -607,12 +891,11 @@
 				clearTimeout(timeout3);
 				// onUpdate?.();
 
-				setTimeout(() => {
-					launchState = undefined;
-				}, 1000);
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+				launchState = undefined;
+				saving = false;
 			} else {
 				// launching new
-				configDialog?.close();
 				await new Promise((resolve) => setTimeout(resolve, 300));
 				await handleLaunch();
 			}
@@ -622,43 +905,42 @@
 		}
 	}
 
-	function initCatalogEntry() {
+	async function initCatalogEntry() {
 		if (!entry) return;
 		error = secretBindingEngineError;
 		if (secretBindingEngineError && entry.manifest?.runtime === 'composite') {
+			await loadSecretBindingTargets();
 			initCompositeForm(entry);
 			return;
 		}
 		if (secretBindingEngineError) {
+			await loadSecretBindingTargets();
 			initConfigureForm(entry);
 			configDialog?.open();
 			return;
 		}
 		if (hasEditableConfiguration(entry) && entry.manifest?.runtime === 'composite') {
+			await loadSecretBindingTargets();
 			initCompositeForm(entry);
-		} else if (hasEditableConfiguration(entry)) {
+		} else if (hasEditableConfiguration(entry) || isMultiUserCatalogEntry(entry)) {
+			await loadSecretBindingTargets();
 			initConfigureForm(entry);
 			configDialog?.open();
 		} else {
+			configDialog?.open();
 			handleLaunch();
 		}
 	}
 
-	export function open({
-		server: initServer,
-		entry: initEntry,
-		instance: initInstance,
-		configureInstance
-	}: {
-		server?: MCPCatalogServer;
-		entry?: MCPCatalogEntry;
-		instance?: MCPServerInstance;
-		configureInstance?: boolean;
-	}) {
-		server = initServer;
+	export function setupNewInstance(initEntry: MCPCatalogEntry) {
 		entry = initEntry;
-		instance = initInstance;
+		server = undefined;
+		instance = undefined;
+		showIntroDialog = true;
+	}
 
+	function handleLaunchOrConfigure() {
+		showIntroDialog = false;
 		ensureOauthVisibilityListener();
 
 		if (server && instance && configureInstance && hasMultiUserInstanceConfiguration(server)) {
@@ -670,10 +952,12 @@
 			hasMultiUserInstanceConfiguration(server)
 		) {
 			initMultiUserInstanceForm(server, instance);
+		} else if (isMultiUserServer(server) && !instance) {
+			handleLaunch();
 		} else if ((entry && server) || (server && instance)) {
 			handleConnect();
 		} else {
-			if (initEntry && !initServer) {
+			if (entry && !server) {
 				initCatalogEntry();
 			} else {
 				handleLaunch();
@@ -681,69 +965,47 @@
 		}
 	}
 
-	export async function handleSetupChat(
-		connectedServer: MCPCatalogServer,
-		instance?: MCPServerInstance
-	) {
-		connectDialog?.close();
-		chatLaunchError = undefined;
-		chatLoading = true;
-		chatLoadingProgress = 0;
+	export function open({
+		server: initServer,
+		entry: initEntry,
+		instance: initInstance,
+		configureInstance: initConfigureInstance
+	}: {
+		server?: MCPCatalogServer;
+		entry?: MCPCatalogEntry;
+		instance?: MCPServerInstance;
+		configureInstance?: boolean;
+	}) {
+		server = initServer;
+		entry = initEntry;
+		instance = initInstance;
+		configureInstance = initConfigureInstance ?? false;
 
-		let timeout1 = setTimeout(() => {
-			chatLoadingProgress = 10;
-		}, 1000);
-		let timeout2 = setTimeout(() => {
-			chatLoadingProgress = 50;
-		}, 5000);
-		let timeout3 = setTimeout(() => {
-			chatLoadingProgress = 80;
-		}, 10000);
-
-		const projects = await ChatService.listProjects();
-		const name = [
-			connectedServer.alias || connectedServer.manifest.name || '',
-			connectedServer.id
-		].join(' - ');
-		const match = projects.items.find((project) => project.name === name);
-
-		let project = match;
-		if (!match) {
-			// if no project match, create a new one w/ mcp server connected to it
-			project = await EditorService.createObot({
-				name: name
-			});
+		if (server && instance && configureInstance && hasMultiUserInstanceConfiguration(server)) {
+			initMultiUserInstanceForm(server, instance);
+		} else if (
+			entry?.connectURL ||
+			server?.connectURL ||
+			(entry && server) ||
+			(server && instance)
+		) {
+			connectDialog?.open();
+		} else {
+			showIntroDialog = true;
 		}
-
-		try {
-			const mcpId = instance ? instance.id : connectedServer.id;
-			if (
-				project &&
-				!(await ChatService.listProjectMCPs(project.assistantID, project.id)).find(
-					(mcp) => mcp.mcpID === mcpId
-				)
-			) {
-				await createProjectMcp(project, mcpId);
-			}
-		} catch (err) {
-			chatLaunchError = err instanceof Error ? err.message : 'An unknown error occurred';
-		} finally {
-			clearTimeout(timeout1);
-			clearTimeout(timeout2);
-			clearTimeout(timeout3);
-		}
-
-		chatLoadingProgress = 100;
-		setTimeout(() => {
-			chatLoading = false;
-			goto(resolve(`/o/${project?.id}`));
-		}, 1000);
 	}
 
 	function handleOauthClose() {
 		oauthDialog?.close();
 		oauthURL = '';
 		handleConnect();
+	}
+
+	function generateIdFromName(name: string) {
+		return name
+			.toLowerCase()
+			.replace(/ /g, '-')
+			.replace(/[^a-z0-9-_]/g, '');
 	}
 
 	onMount(() => {
@@ -754,189 +1016,193 @@
 	});
 </script>
 
-<ResponsiveDialog bind:this={connectDialog} animate="slide" onClose={handleOnClose}>
-	{#snippet titleContent()}
-		{#if server}
-			{@const icon = server.manifest.icon ?? ''}
+{#snippet dialogTitle(item?: MCPCatalogServer | MCPCatalogEntry)}
+	{#if item}
+		{@const name = getMCPDisplayName(item)}
+		{@const icon = item.manifest.icon ?? ''}
 
-			<div class="bg-surface1 rounded-sm p-1 dark:bg-gray-600">
-				{#if icon}
-					<img src={icon} alt={name} class="size-8" />
-				{:else}
-					<Server class="size-8" />
-				{/if}
-			</div>
-			{name}
-		{/if}
-	{/snippet}
-
-	{#if server}
-		{@const url = instance ? instance.connectURL : server.connectURL}
-		<div class="flex items-center gap-4 md:p-0 p-4">
-			<div class="mb-4 flex grow flex-col gap-1">
-				<label for="connectURL" class="font-light">Connection URL</label>
-				<div class="mock-input-btn flex w-full items-center justify-between gap-2 shadow-inner">
-					<div class="relative flex h-5 flex-1 overflow-hidden">
-						<p class="absolute inset-0 truncate">
-							{url}
-						</p>
-					</div>
-					<CopyButton
-						bind:this={copyButtonController}
-						showTextLeft
-						text={url}
-						classes={{
-							button: 'flex-shrink-0 flex items-center gap-1 text-xs font-light hover:text-blue-500'
-						}}
-					/>
-				</div>
-			</div>
-			{#if !hideActions && version.current.disableLegacyChat !== true}
-				<div class="w-32">
-					<button
-						class="button-primary flex h-fit w-full grow items-center justify-center gap-2 text-sm"
-						onclick={() => handleSetupChat(server!, instance)}
-					>
-						Chat <ExternalLink class="size-4" />
-					</button>
-				</div>
+		<div class="bg-base-200 rounded-sm p-1 dark:bg-base-300">
+			{#if icon}
+				<img src={icon} alt={name} class="size-8" />
+			{:else}
+				<Server class="size-8" />
 			{/if}
 		</div>
+		{name}
+	{/if}
+{/snippet}
 
+<ResponsiveDialog bind:this={connectDialog} animate="slide" onClose={handleOnClose}>
+	{#snippet titleContent()}
+		{@render dialogTitle(server || entry)}
+	{/snippet}
+
+	{#if entry?.connectURL || server?.connectURL || instance?.connectURL}
+		{@const url = instance?.connectURL || server?.connectURL || entry?.connectURL}
+		{@const displayName = getMCPDisplayName(server, entry?.manifest?.name ?? '')}
 		{#if url}
-			<HowToConnect />
-		{/if}
-
-		{#if entry && !hideActions}
-			<p
-				class="text-on-surface1 flex items-center justify-end gap-2 text-sm font-light md:px-0 px-4"
-			>
-				Need to set up a different instance?
-				<button
-					class="button-small button-primary hover:bg-primary px-3 text-xs"
-					onclick={() => {
-						server = undefined;
-						initCatalogEntry();
-						connectDialog?.close();
-					}}
-				>
-					<Plus class="size-3" /> Connect to New Server
-				</button>
-			</p>
+			<div class="flex flex-col gap-1 md:p-0 pb-0 p-4">
+				<CopyField
+					bind:this={connectionUrlField}
+					value={url}
+					id="connectURL"
+					label="Connection URL"
+				/>
+			</div>
+			<HowToConnect
+				bind:this={howToConnect}
+				{url}
+				id={generateIdFromName(displayName)}
+				{displayName}
+			/>
 		{/if}
 	{/if}
 </ResponsiveDialog>
 
-<PageLoading
-	show={chatLoading}
-	isProgressBar
-	progress={chatLoadingProgress}
-	text="Loading chat..."
-	error={chatLaunchError}
-	longLoadMessage="Connecting MCP Server to chat..."
-	longLoadDuration={10000}
-	onClose={() => {
-		chatLoading = false;
-	}}
-/>
+<Confirm
+	show={showIntroDialog}
+	onsuccess={handleLaunchOrConfigure}
+	submitText="Continue"
+	type="info"
+	title={introTitle ?? (isMultiUserCatalogEntry(entry) ? 'Launch Server' : 'Connect To Server')}
+	oncancel={() => (showIntroDialog = false)}
+	hideCancelButton
+>
+	{#snippet msgContent()}
+		<div class="flex items-center gap-2 text-lg font-semibold mb-2">
+			{@render dialogTitle(entry || server)}
+		</div>
+	{/snippet}
+	{#snippet note()}
+		<p>
+			{#if renderIntroText}
+				{renderIntroText({ entry, server })}
+			{:else if isMultiUserCatalogEntry(entry)}
+				You are about to launch a new server.
+			{:else}
+				This will begin the initial setup process for this server.
+			{/if}
+			{#if (entry && hasEditableConfiguration(entry)) || (server && hasMultiUserInstanceConfiguration(server))}
+				Additional configuration details may also be required before the server can be used.
+			{:else}
+				<br />Click below to begin.
+			{/if}
+		</p>
+	{/snippet}
+</Confirm>
 
 <CatalogConfigureForm
 	bind:this={configDialog}
 	bind:form={configureForm}
 	{error}
 	icon={manifest?.icon}
-	name={server?.alias || manifest?.name || ''}
+	name={getMCPDisplayName(server, entry?.manifest?.name ?? '')}
 	onSave={handleConfigureForm}
-	submitText={isConfigured ? 'Update' : 'Launch'}
-	loading={saving}
+	submitText={isDeployingMultiUserCatalogEntry
+		? 'Create Server'
+		: isConfigured
+			? 'Update'
+			: 'Launch'}
+	loading={saving || launchState === 'launching'}
 	disableSave={!!secretBindingEngineError}
 	isNew={!isConfigured}
-	showAlias={isConfigured}
+	showAlias={shouldShowAlias}
 	configurationTitle={configureFormTitle}
-/>
-
-<PageLoading
-	isProgressBar
-	show={typeof launchState !== 'undefined'}
-	text="Configuring and initializing server..."
-	progress={launchProgress}
-	error={launchError}
-	errorClasses={{
-		root: 'md:w-[95vw]'
-	}}
-	onClose={handleCancelLaunch}
+	secretBindingTargets={canBindSecretsForCatalogEntry ? secretBindingTargets : undefined}
+	disableEnvSecretBindings={manifest?.runtime === 'remote'}
 >
-	{#snippet errorPreContent()}
-		<h4 class="text-xl font-semibold">MCP Server Launch Failed</h4>
-	{/snippet}
-	{#snippet errorPostContent()}
-		{#if launchLogs.length > 0}
-			<div
-				class="default-scrollbar-thin bg-surface1 max-h-[50vh] w-full overflow-y-auto rounded-lg p-4 shadow-inner"
-			>
-				{#each launchLogs as log, i (i)}
-					<div class="font-mono text-sm">
-						<span class="text-on-surface1">{log}</span>
+	{#snippet loadingContent()}
+		<div in:fade class="h-full w-full flex items-center justify-center">
+			{#if launchError}
+				<div class="flex flex-col gap-1 mb-4 w-full h-full" in:fade>
+					<div class="notification-error flex items-center gap-2">
+						<CircleAlert class="size-6 text-error" />
+						<h4 class="text-md font-medium">MCP Server Launch Failed</h4>
 					</div>
-				{/each}
-			</div>
-		{:else}
-			<p class="text-md self-start">An issue occurred while launching the MCP server.</p>
-		{/if}
+					{#if launchLogs.length > 0}
+						<div
+							class="default-scrollbar-thin bg-base-200 max-h-[50vh] w-full overflow-y-auto rounded-lg p-4 shadow-inner"
+						>
+							{#each launchLogs as log, i (i)}
+								<div class="font-mono text-sm">
+									<span class="text-muted-content">{log}</span>
+								</div>
+							{/each}
+						</div>
+					{:else}
+						<p class="text-sm self-start">An issue occurred while launching the MCP server.</p>
+					{/if}
 
-		<div class="flex w-full flex-col items-center gap-2 md:flex-row">
-			{#if entry}
-				<button
-					class="button-primary w-full md:w-1/2 md:flex-1"
-					onclick={() => {
-						launchState = 'relaunching';
-						launchError = undefined;
-						if (hasEditableConfiguration(entry!)) {
-							configDialog?.open();
-						} else {
-							handleLaunch();
-						}
-					}}
-				>
-					Update Configuration and Try Again
-				</button>
+					<div class="flex w-full flex-col items-center gap-2 md:flex-row mt-2">
+						{#if entry && hasEditableConfiguration(entry) && !launchMissingSecretBinding}
+							<button
+								class="btn btn-primary w-full md:w-1/2 md:flex-1"
+								onclick={() => {
+									launchState = 'relaunching';
+									launchError = undefined;
+									launchProgress = 0;
+									launchLogs = [];
+									saving = false;
+								}}
+							>
+								Update Configuration and Try Again
+							</button>
+						{/if}
+						<button
+							class="btn btn-secondary w-full md:w-1/2 md:flex-1"
+							onclick={handleCancelLaunch}
+						>
+							Cancel and Delete Server
+						</button>
+					</div>
+				</div>
+			{:else}
+				<div class="flex flex-col gap-1 mb-4">
+					<div class="w-full text-xl font-extralight text-center">
+						{Math.round(launchProgress ?? 0)}%
+					</div>
+
+					<div class="bg-base-400 h-3 w-full overflow-hidden rounded-full">
+						<div
+							class={twMerge('bg-primary h-full rounded-full transition-all duration-500 ease-out')}
+							style="width: {launchProgress ?? 0}%"
+						></div>
+					</div>
+
+					<div class="flex w-md flex-col justify-center gap-2 text-center">
+						<p class="text-xs font-light">Launching MCP server...</p>
+					</div>
+				</div>
 			{/if}
-			<button class="button w-full md:w-1/2 md:flex-1" onclick={handleCancelLaunch}>
-				Cancel and Delete Server
-			</button>
 		</div>
 	{/snippet}
-</PageLoading>
+</CatalogConfigureForm>
 
 <dialog bind:this={oauthDialog} class="dialog" use:dialogAnimation={{ type: 'slide' }}>
 	<div class="dialog-container md:w-sm">
 		<div class="flex flex-col gap-4 p-4">
 			{#if oauthURL}
 				<div class="absolute top-2 right-2">
-					<button class="icon-button" onclick={handleOauthClose}>
+					<IconButton onclick={handleOauthClose}>
 						<X class="size-4" />
-					</button>
+					</IconButton>
 				</div>
 				<div class="flex items-center gap-2">
-					<div class="h-fit flex-shrink-0 self-start rounded-md bg-gray-50 p-1 dark:bg-gray-600">
+					<div class="h-fit shrink-0 self-start rounded-md bg-base-200 p-1 dark:bg-base-300">
 						{#if server?.manifest.icon}
-							<img
-								src={server?.manifest.icon}
-								alt={server.alias || server?.manifest.name}
-								class="size-6"
-							/>
+							<img src={server?.manifest.icon} alt={getMCPDisplayName(server)} class="size-6" />
 						{:else}
 							<Server class="size-6" />
 						{/if}
 					</div>
 					<h3 class="text-lg leading-5.5 font-semibold">
-						{server?.alias || server?.manifest.name}
+						{getMCPDisplayName(server)}
 					</h3>
 				</div>
 
 				<p>
-					In order to use {server?.alias || server?.manifest.name}, authentication with the MCP
-					server is required.
+					In order to use {getMCPDisplayName(server)}, authentication with the MCP server is
+					required.
 				</p>
 
 				<p>Click the link below to authenticate.</p>
@@ -946,7 +1212,7 @@
 					href={oauthURL}
 					rel="external"
 					target="_blank"
-					class="button-primary text-center text-sm outline-none"
+					class="btn btn-primary text-center text-sm outline-none"
 					onclick={() => {
 						oauthVerifying = true;
 					}}

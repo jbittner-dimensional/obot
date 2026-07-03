@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/fatih/color"
 	"github.com/google/uuid"
+	"github.com/obot-platform/obot/apiclient"
 	types2 "github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/cli/internal/credentials"
 	"github.com/obot-platform/obot/pkg/cli/internal/localconfig"
@@ -22,8 +25,51 @@ import (
 	"github.com/pkg/browser"
 )
 
-var credentialStore credentials.Store = credentials.NewKeyringStore()
-var openBrowser = browser.OpenURL
+var (
+	credentialStore credentials.Store = credentials.NewKeyringStore()
+	openBrowser                       = browser.OpenURL
+)
+
+const TokenEnvVar = "OBOT_TOKEN"
+
+func init() {
+	// Browser launchers (e.g. xdg-open) may write to stdout; keep stdout
+	// reserved for machine-readable output like `login --print-token`.
+	browser.Stdout = os.Stderr
+}
+
+type nonInteractiveContextKey struct{}
+type outputWriterContextKey struct{}
+
+// WithNonInteractive marks ctx as safe for GUI orchestration: token acquisition
+// must not prompt or read from stdin.
+func WithNonInteractive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nonInteractiveContextKey{}, true)
+}
+
+// WithOutputWriter routes token-acquisition user messages to w. They default
+// to stderr to keep stdout reserved for machine-readable output like
+// `login --print-token`.
+func WithOutputWriter(ctx context.Context, w io.Writer) context.Context {
+	if w == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, outputWriterContextKey{}, w)
+}
+
+func isNonInteractive(ctx context.Context) bool {
+	v, _ := ctx.Value(nonInteractiveContextKey{}).(bool)
+	return v
+}
+
+func outputWriter(ctx context.Context) io.Writer {
+	if w, _ := ctx.Value(outputWriterContextKey{}).(io.Writer); w != nil {
+		return w
+	}
+	// User-facing auth prompts go to stderr so stdout stays clean for
+	// piping (e.g. `obot login --print-token`).
+	return os.Stderr
+}
 
 // AppURLForAPIBaseURL returns the app URL that owns credentials for an
 // API base URL.
@@ -51,6 +97,48 @@ func Logout(appURL string) (bool, error) {
 	return true, credentialStore.Delete(appURL)
 }
 
+// StoredTokenValid reports whether a stored token for appURL authenticates
+// successfully. It never initiates login or prompts for user input.
+func StoredTokenValid(ctx context.Context, appURL string) (bool, error) {
+	appURL, err := localconfig.NormalizeAppURL(appURL)
+	if err != nil {
+		return false, err
+	}
+
+	token, err := credentialStore.Get(appURL)
+	if err != nil {
+		if credentials.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return testToken(ctx, localconfig.APIBaseURL(appURL), token), nil
+}
+
+func ExistingToken(ctx context.Context, baseURL string) (string, error) {
+	if testToken(ctx, baseURL, "") {
+		return "", nil
+	}
+
+	appURL, err := AppURLForAPIBaseURL(baseURL)
+	if err != nil {
+		return "", err
+	}
+
+	token, err := credentialStore.Get(appURL)
+	if err != nil {
+		if credentials.IsNotFound(err) {
+			return "", fmt.Errorf("no existing login for %s", appURL)
+		}
+		return "", err
+	}
+	if !testToken(ctx, baseURL, token) {
+		return "", fmt.Errorf("stored login for %s is not valid", appURL)
+	}
+	return token, nil
+}
+
 func enter(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -69,7 +157,7 @@ func enter(ctx context.Context) error {
 	}
 }
 
-func Token(ctx context.Context, baseURL string, noExpiration, forceRefresh bool) (string, error) {
+func Token(ctx context.Context, baseURL string, opts apiclient.TokenFetchOptions) (string, error) {
 	// Check to see if authentication is required for this baseURL
 	if testToken(ctx, baseURL, "") {
 		return "", nil
@@ -81,11 +169,12 @@ func Token(ctx context.Context, baseURL string, noExpiration, forceRefresh bool)
 	}
 
 	token, tokenErr := credentialStore.Get(appURL)
-	hasStoredToken := tokenErr == nil
 	if tokenErr != nil && !credentials.IsNotFound(tokenErr) {
 		return "", tokenErr
 	}
-	if hasStoredToken && !forceRefresh && testToken(ctx, baseURL, token) {
+
+	hasStoredToken := tokenErr == nil
+	if hasStoredToken && !opts.ForceRefresh && testToken(ctx, baseURL, token, opts.Scopes...) {
 		return token, nil
 	}
 
@@ -99,34 +188,46 @@ func Token(ctx context.Context, baseURL string, noExpiration, forceRefresh bool)
 	ctx, sigCancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer sigCancel()
 
-	provider, err := userSelectAuthProvider(authProviders)
+	provider, err := userSelectAuthProvider(ctx, authProviders)
 	if err != nil {
 		return "", err
 	}
 
 	uuid := uuid.NewString()
-	loginURL, err := create(ctx, baseURL, uuid, provider.ID, provider.Namespace, noExpiration)
+	loginURL, err := create(ctx, baseURL, uuid, provider.ID, provider.Namespace, opts.Name, opts.Description, opts.NoExpiration, opts.Scopes)
 	if err != nil {
 		return "", fmt.Errorf("failed to create login request: %w", err)
 	}
 
+	w := outputWriter(ctx)
+	nonInteractive := isNonInteractive(ctx)
 	if !hasStoredToken {
-		fmt.Println()
-		fmt.Println(color.GreenString("Authentication is needed"))
-		fmt.Println(color.GreenString("========================"))
-		fmt.Println()
-		fmt.Println(color.CyanString(provider.Name) + " is used for authentication using the browser. This can be bypassed by setting")
-		fmt.Println("the env var " + color.CyanString("OBOT_API_KEY") + " to your API key.")
-		fmt.Println()
-		fmt.Println(color.GreenString("Press ENTER to continue (CTRL+C to exit)"))
-		if err := enter(ctx); err != nil {
-			return "", err
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, color.GreenString("Authentication is needed"))
+		fmt.Fprintln(w, color.GreenString("========================"))
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, color.CyanString(provider.Name), "is used for authentication using the browser.")
+		fmt.Fprintln(w, "This can be bypassed by setting the env var", color.CyanString(TokenEnvVar), "to your API key.")
+		fmt.Fprintln(w)
+
+		if !nonInteractive {
+			fmt.Fprintln(w, color.GreenString("Press ENTER to continue (CTRL+C to exit)"))
+			if err := enter(ctx); err != nil {
+				return "", err
+			}
+			fmt.Fprintln(w)
 		}
-		fmt.Println()
 	}
 
-	fmt.Printf("Opening browser to %s. if there is an issue paste this link into a browser manually\n", loginURL)
-	_ = openBrowser(loginURL)
+	fmt.Fprintln(w, "Opening browser to", loginURL, "for authentication.")
+	if err := openBrowser(loginURL); err != nil {
+		if nonInteractive {
+			return "", fmt.Errorf("failed to open browser: %w", err)
+		}
+
+		fmt.Fprintln(w, "Failed to open browser:", err.Error())
+		fmt.Fprintln(w, "To finish authenticating, paste", loginURL, "into your browser manually.")
+	}
 
 	ctx, timeoutCancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer timeoutCancel()
@@ -140,23 +241,39 @@ func Token(ctx context.Context, baseURL string, noExpiration, forceRefresh bool)
 }
 
 type createRequest struct {
-	ProviderName      string `json:"providerName,omitempty"`
-	ProviderNamespace string `json:"providerNamespace,omitempty"`
-	ID                string `json:"id,omitempty"`
-	NoExpiration      bool   `json:"noExpiration,omitempty"`
+	Name              string             `json:"name,omitempty"`
+	Description       string             `json:"description,omitempty"`
+	ProviderName      string             `json:"providerName,omitempty"`
+	ProviderNamespace string             `json:"providerNamespace,omitempty"`
+	ID                string             `json:"id,omitempty"`
+	NoExpiration      bool               `json:"noExpiration,omitempty"`
+	Scopes            types.APIKeyScopes `json:"scopes,omitempty"`
 }
 
 type createResponse struct {
 	TokenPath string `json:"token-path,omitempty"`
 }
 
-func create(ctx context.Context, baseURL, uuid, providerName, providerNamespace string, noExpiration bool) (string, error) {
+func create(ctx context.Context, baseURL, uuid, providerName, providerNamespace, tokenName, tokenDescription string, noExpiration bool, scopes []string) (string, error) {
+	apiScopes := types.APIKeyScopes{
+		CanAccessAPI:                slices.Contains(scopes, types2.APIKeyScopeAPI),
+		CanAccessSkills:             slices.Contains(scopes, types2.APIKeyScopeSkills),
+		CanAccessDeviceScans:        slices.Contains(scopes, types2.APIKeyScopeDeviceScans),
+		CanAccessLLMProxy:           slices.Contains(scopes, types2.APIKeyScopeLLM),
+		CanAccessPublishedArtifacts: slices.Contains(scopes, types2.APIKeyScopePublishedArtifacts),
+	}
+	if slices.Contains(scopes, types2.APIKeyScopeAllMCP) {
+		apiScopes.MCPServerIDs = []string{"*"}
+	}
 	var data bytes.Buffer
 	if err := json.NewEncoder(&data).Encode(createRequest{
+		Name:              tokenName,
+		Description:       tokenDescription,
 		ID:                uuid,
 		ProviderName:      providerName,
 		ProviderNamespace: providerNamespace,
 		NoExpiration:      noExpiration,
+		Scopes:            apiScopes,
 	}); err != nil {
 		return "", err
 	}
@@ -218,7 +335,7 @@ func get(ctx context.Context, baseURL, uuid string) (string, error) {
 	}
 }
 
-func testToken(ctx context.Context, baseURL, token string) bool {
+func testToken(ctx context.Context, baseURL, token string, scopes ...string) bool {
 	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/me", nil)
 	if err != nil {
 		return false
@@ -238,7 +355,17 @@ func testToken(ctx context.Context, baseURL, token string) bool {
 		return false
 	}
 
-	return resp.StatusCode == 200 && user.Username != "anonymous"
+	if resp.StatusCode != http.StatusOK || user.Username == "anonymous" {
+		return false
+	}
+
+	if len(scopes) == 0 || token == "" {
+		// If no scopes are specified or the request passed without a token,
+		// then we don't need to check the token's scopes.
+		return true
+	}
+
+	return apiclient.TokenHasScopes(ctx, baseURL, token, scopes) == nil
 }
 
 func getAuthProviderServiceInfo(ctx context.Context, baseURL string) ([]types2.AuthProvider, error) {
@@ -265,7 +392,7 @@ func getAuthProviderServiceInfo(ctx context.Context, baseURL string) ([]types2.A
 	return authProviders.Items, nil
 }
 
-func userSelectAuthProvider(authProviders []types2.AuthProvider) (types2.AuthProvider, error) {
+func userSelectAuthProvider(ctx context.Context, authProviders []types2.AuthProvider) (types2.AuthProvider, error) {
 	var configuredAuthProviders []types2.AuthProvider
 	for _, provider := range authProviders {
 		if provider.Configured {
@@ -278,17 +405,21 @@ func userSelectAuthProvider(authProviders []types2.AuthProvider) (types2.AuthPro
 	} else if len(configuredAuthProviders) == 1 {
 		return configuredAuthProviders[0], nil
 	}
+	if isNonInteractive(ctx) {
+		return types2.AuthProvider{}, fmt.Errorf("multiple configured auth providers found; interactive provider selection is not available in non-interactive mode")
+	}
 
 	sort.Slice(configuredAuthProviders, func(i, j int) bool {
 		return configuredAuthProviders[i].Name < configuredAuthProviders[j].Name
 	})
-	fmt.Println()
-	fmt.Println(color.CyanString("Select an authentication provider:"))
+	w := outputWriter(ctx)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, color.CyanString("Select an authentication provider:"))
 	for i, provider := range configuredAuthProviders {
-		fmt.Printf("  %d. %s\n", i+1, provider.Name)
+		fmt.Fprintf(w, "  %d. %s\n", i+1, provider.Name)
 	}
-	fmt.Println()
-	fmt.Println(color.GreenString("Enter the number of the provider you want to use:"))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, color.GreenString("Enter the number of the provider you want to use:"))
 
 	var choice int
 	if _, err := fmt.Scanln(&choice); err != nil {

@@ -2,19 +2,17 @@ package mcp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 
-	"github.com/gptscript-ai/gptscript/pkg/hash"
-	"github.com/gptscript-ai/gptscript/pkg/types"
-	otypes "github.com/obot-platform/obot/apiclient/types"
+	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
-	"github.com/obot-platform/obot/pkg/storage"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
+	"github.com/obot-platform/obot/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -25,13 +23,16 @@ import (
 var log = logger.Package()
 
 type Options struct {
-	MCPBaseImage                      string   `usage:"The base image to use for MCP containers" default:"ghcr.io/obot-platform/mcp-images/stdio-wrapper:v0.20.5"`
-	MCPHTTPWebhookBaseImage           string   `usage:"The base image to use for HTTP-based MCP webhook containers" default:"ghcr.io/obot-platform/mcp-images/http-webhook-mcp-converter:v0.20.4"`
-	MCPRemoteShimBaseImage            string   `usage:"The base image to use for MCP remote shim containers" default:"ghcr.io/obot-platform/nanobot:v0.0.80"`
+	MCPBaseImage                      string   `usage:"The base image to use for MCP containers" default:"ghcr.io/obot-platform/mcp-images/stdio-wrapper:v0.24.0"`
+	MCPHTTPWebhookBaseImage           string   `usage:"The base image to use for HTTP-based MCP webhook containers" default:"ghcr.io/obot-platform/mcp-images/http-webhook-mcp-converter:v0.24.0"`
+	MCPRemoteShimBaseImage            string   `usage:"The base image to use for MCP remote shim containers" default:"ghcr.io/obot-platform/nanobot:v0.0.87"`
 	MCPNamespace                      string   `usage:"The namespace to use for MCP containers" default:"obot-mcp"`
 	MCPClusterDomain                  string   `usage:"The cluster domain to use for MCP containers" default:"cluster.local"`
-	DisallowLocalhostMCP              bool     `usage:"Allow MCP containers to run on localhost"`
-	MCPRuntimeBackend                 string   `usage:"The runtime backend to use for running MCP servers: docker, kubernetes, or local. Defaults to docker." default:"docker"`
+	DisallowLocalhostMCP              bool     `usage:"Disallow MCP containers from connecting to localhost" default:"true"`
+	DisallowPrivateIPMCP              bool     `usage:"Disallow MCP containers from connecting to private IPs" default:"true"`
+	DisallowLinkLocalMCP              bool     `usage:"Disallow MCP containers from connecting to link-local addresses" default:"true"`
+	MCPRuntimeBackend                 string   `usage:"The runtime backend to use for running MCP servers: docker, kubernetes, or k8s. Defaults to docker" default:"docker"`
+	MCPSecretBindingAllowedLabel      string   `usage:"Kubernetes Secret label key required for admin UI secret-binding lookup and save-time validation" default:"obot.obot.ai/allow-secret-binding"`
 	MCPCACertFile                     string   `usage:"Path to a PEM CA certificate file to mount into MCP containers for custom TLS trust (Docker backend only)"`
 	MCPCACertSecretName               string   `usage:"Name of a Kubernetes Secret holding a PEM CA bundle to mount into MCP pods for custom TLS trust (Kubernetes backend only)"`
 	MCPCACertSecretKey                string   `usage:"Key within MCPCACertSecretName that holds the PEM CA bundle" default:"ca-bundle.crt"`
@@ -41,12 +42,17 @@ type Options struct {
 	IdleAgentShutdownHours            int      `usage:"The interval in hours to check for idle agents and shut them down, set to -1 to disable" default:"72"`
 
 	// Kubernetes settings from Helm
-	MCPK8sSettingsAffinity             string `usage:"Affinity rules for MCP server pods (JSON)"`
-	MCPK8sSettingsTolerations          string `usage:"Tolerations for MCP server pods (JSON)"`
-	MCPK8sSettingsResources            string `usage:"Resource requests/limits for MCP server pods (JSON)"`
-	MCPK8sSettingsRuntimeClassName     string `usage:"RuntimeClass name for MCP server pods (e.g., gvisor, kata)"`
-	MCPK8sSettingsStorageClassName     string `usage:"StorageClass name for nanobot workspace volumes"`
-	MCPK8sSettingsNanobotWorkspaceSize string `usage:"Nanobot workspace size for MCP server pods (e.g., 1Gi)"`
+	MCPK8sSettingsAffinity              string `usage:"Affinity rules for MCP server pods (JSON)"`
+	MCPK8sSettingsTolerations           string `usage:"Tolerations for MCP server pods (JSON)"`
+	MCPK8sSettingsResources             string `usage:"Resource requests/limits for MCP server pods (JSON)"`
+	MCPK8sSettingsNanobotAgentResources string `usage:"Resource requests/limits for NanobotAgent pods (JSON)"`
+	MCPK8sSettingsRuntimeClassName      string `usage:"RuntimeClass name for MCP server pods (e.g., gvisor, kata)"`
+	MCPK8sSettingsStorageClassName      string `usage:"StorageClass name for nanobot workspace volumes"`
+	MCPK8sSettingsNanobotWorkspaceSize  string `usage:"Nanobot workspace size for MCP server pods (e.g., 1Gi)"`
+	MCPK8sMaxCPURequest                 string `usage:"Maximum CPU request allowed for normal MCP server pods"`
+	MCPK8sMaxCPULimit                   string `usage:"Maximum CPU limit allowed for normal MCP server pods"`
+	MCPK8sMaxMemoryRequest              string `usage:"Maximum memory request allowed for normal MCP server pods"`
+	MCPK8sMaxMemoryLimit                string `usage:"Maximum memory limit allowed for normal MCP server pods"`
 
 	// Obot service configuration for constructing internal service FQDN
 	ServiceName      string `usage:"The Kubernetes service name for the obot server"`
@@ -71,16 +77,24 @@ type Options struct {
 }
 
 type SessionManager struct {
-	backend           backend
-	contextLock       sync.Mutex
-	sessionCtx        context.Context
-	cancel            func()
-	sessions          sync.Map
-	tokenService      TokenService
-	baseURL           string
-	allowLocalhostMCP bool
+	backend                   backend
+	runtimeBackend            string
+	contextLock               sync.Mutex
+	sessionCtx                context.Context
+	cancel                    func()
+	sessions                  sync.Map
+	tokenService              TokenService
+	baseURL                   string
+	remoteURLValidationConfig RemoteMCPURLValidationConfig
+	resourceMaximums          ResourceMaximums
 
 	webhookHelper *WebhookHelper
+}
+
+type RemoteMCPURLValidationConfig struct {
+	AllowLocalhostMCP bool
+	AllowPrivateIPMCP bool
+	AllowLinkLocalMCP bool
 }
 
 const streamableHTTPHealthcheckBody string = `{
@@ -97,25 +111,24 @@ const streamableHTTPHealthcheckBody string = `{
     }
 }`
 
-func NewSessionManager(ctx context.Context, tokenService TokenService, baseURL string, httpListenPort int, opts Options, webhookHelper *WebhookHelper, localK8sConfig *rest.Config, obotStorageClient storage.Client) (*SessionManager, error) {
+func NewSessionManager(ctx context.Context, authEnabled bool, tokenService TokenService, baseURL string, httpListenPort int, opts Options, webhookHelper *WebhookHelper, localK8sConfig *rest.Config, client, cachedClient, obotStorageClient kclient.WithWatch) (*SessionManager, error) {
 	var backend backend
+	resourceMaximums, err := ParseResourceMaximums(opts)
+	if err != nil {
+		return nil, err
+	}
 
 	switch opts.MCPRuntimeBackend {
-	case "docker":
-		dockerBackend, err := newDockerBackend(ctx, httpListenPort, opts)
+	case runtimeBackendDocker:
+		dockerBackend, err := newDockerBackend(ctx, authEnabled, httpListenPort, opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize Docker backend: %w", err)
 		}
 
 		backend = dockerBackend
-	case "kubernetes", "k8s":
+	case RuntimeBackendKubernetes, runtimeBackendKubernetesShort:
 		if localK8sConfig == nil {
 			return nil, fmt.Errorf("use of Kubernetes backend requested but no local K8s config available")
-		}
-
-		client, err := kclient.NewWithWatch(localK8sConfig, kclient.Options{})
-		if err != nil {
-			return nil, err
 		}
 
 		namespace := &corev1.Namespace{
@@ -137,7 +150,7 @@ func NewSessionManager(ctx context.Context, tokenService TokenService, baseURL s
 			namespace.Labels["pod-security.kubernetes.io/warn-version"] = opts.MCPPodSecurityWarnVersion
 		}
 
-		if err = kclient.IgnoreAlreadyExists(client.Create(ctx, namespace)); err != nil {
+		if err := kclient.IgnoreAlreadyExists(client.Create(ctx, namespace)); err != nil {
 			log.Warnf("failed to create MCP namespace, namespace must exist for MCP deployments to work: %v", err)
 		}
 
@@ -146,38 +159,58 @@ func NewSessionManager(ctx context.Context, tokenService TokenService, baseURL s
 			return nil, err
 		}
 
-		backend = newKubernetesBackend(clientset, client, obotStorageClient, opts)
+		backend = newKubernetesBackend(authEnabled, clientset, client, cachedClient, obotStorageClient, opts, resourceMaximums)
 	default:
 		return nil, fmt.Errorf("unknown runtime backend: %s", opts.MCPRuntimeBackend)
 	}
 
 	return &SessionManager{
-		webhookHelper:     webhookHelper,
-		tokenService:      tokenService,
-		backend:           backend,
-		baseURL:           baseURL,
-		allowLocalhostMCP: !opts.DisallowLocalhostMCP,
+		webhookHelper:    webhookHelper,
+		tokenService:     tokenService,
+		backend:          backend,
+		runtimeBackend:   opts.MCPRuntimeBackend,
+		baseURL:          baseURL,
+		resourceMaximums: resourceMaximums,
+		remoteURLValidationConfig: RemoteMCPURLValidationConfig{
+			AllowLocalhostMCP: !opts.DisallowLocalhostMCP,
+			AllowPrivateIPMCP: !opts.DisallowPrivateIPMCP,
+			AllowLinkLocalMCP: !opts.DisallowLinkLocalMCP,
+		},
 	}, nil
+}
+
+func (sm *SessionManager) MCPRuntimeBackend() string {
+	return sm.runtimeBackend
+}
+
+func (sm *SessionManager) RemoteMCPURLValidationConfig() RemoteMCPURLValidationConfig {
+	return sm.remoteURLValidationConfig
+}
+
+func (sm *SessionManager) ResourceMaximums() ResourceMaximums {
+	if sm == nil {
+		return ResourceMaximums{}
+	}
+	return sm.resourceMaximums
+}
+
+func (sm *SessionManager) KubernetesResourceMaximums() ResourceMaximums {
+	if sm == nil || !IsKubernetesBackend(sm.runtimeBackend) {
+		return ResourceMaximums{}
+	}
+	return sm.resourceMaximums
 }
 
 func (sm *SessionManager) TransformObotHostname(hostname string) string {
 	return sm.backend.transformObotHostname(hostname)
 }
 
-// Load is used by GPTScript to load tools from dynamic MCP server tool definitions.
-// Obot is responsible for loading these tools and managing the clients and sessions.
-// Error here to catch any server tools that slipped through. This should never be called.
-func (sm *SessionManager) Load(_ context.Context, t types.Tool) ([]types.Tool, error) {
-	return nil, fmt.Errorf("MCP servers must be loaded in Obot: %s", t.Name)
-}
-
 // Close does nothing with the deployments and services. It just closes the local session.
-// This should return an error to satisfy the GPTScript loader interface.
-func (sm *SessionManager) Close() error {
+func (sm *SessionManager) Close() {
 	sm.contextLock.Lock()
 	if sm.sessionCtx == nil {
 		sm.contextLock.Unlock()
-		return nil
+		return
 	}
 	sm.contextLock.Unlock()
 
@@ -199,17 +232,10 @@ func (sm *SessionManager) Close() error {
 		})
 		return true
 	})
-
-	return nil
 }
 
 // CloseClient will close the client for this MCP server, but leave the deployment running.
 func (sm *SessionManager) CloseClient(ctx context.Context, server ServerConfig, clientScope string) error {
-	if server.ProjectMCPServer {
-		sm.closeClient(server, clientScope)
-		return nil
-	}
-
 	serverConfig, err := sm.backend.transformConfig(ctx, server)
 	if err != nil {
 		return fmt.Errorf("failed to transform MCP server config: %w", err)
@@ -250,10 +276,6 @@ func (sm *SessionManager) closeClient(server ServerConfig, clientScope string) {
 
 // LaunchServer will ensure that the server is deployed
 func (sm *SessionManager) LaunchServer(ctx context.Context, serverConfig ServerConfig) (string, error) {
-	if serverConfig.ProjectMCPServer {
-		return "", errors.New("cannot launch project MCP server")
-	}
-
 	c, err := sm.ensureDeployment(ctx, serverConfig, true)
 	return c.URL, err
 }
@@ -309,7 +331,7 @@ func (sm *SessionManager) RestartServerDeployment(ctx context.Context, server Se
 
 func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerConfig, transformRemote bool) (ServerConfig, error) {
 	var webhooks []Webhook
-	if (server.Runtime != otypes.RuntimeRemote || transformRemote) && !server.ComponentMCPServer && !server.SystemMCPServer {
+	if (server.Runtime != types.RuntimeRemote || transformRemote) && !server.ComponentMCPServer && !server.SystemMCPServer {
 		// Don't get webhooks for servers that are components of composite servers.
 		// The webhooks would be called at the composite level.
 		var err error
@@ -328,32 +350,16 @@ func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerCon
 		})
 	}
 
-	if server.Runtime == otypes.RuntimeRemote {
+	if server.Runtime == types.RuntimeRemote {
 		if server.URL == "" {
 			return ServerConfig{}, fmt.Errorf("MCP server %s needs to update its URL", server.MCPServerDisplayName)
 		}
 
-		if !sm.allowLocalhostMCP && !server.ProjectMCPServer && server.URL != "" {
-			// Ensure the URL is not a localhost URL.
-			u, err := url.Parse(server.URL)
-			if err != nil {
-				return ServerConfig{}, fmt.Errorf("failed to parse MCP server URL: %w", err)
-			}
-
-			// LookupHost will properly detect IP addresses.
-			addrs, err := net.DefaultResolver.LookupHost(ctx, u.Hostname())
-			if err != nil {
-				return ServerConfig{}, fmt.Errorf("failed to resolve MCP server URL hostname: %w", err)
-			}
-
-			for _, addr := range addrs {
-				if ip := net.ParseIP(addr); ip != nil && ip.IsLoopback() {
-					return ServerConfig{}, fmt.Errorf("MCP server URL must not be a localhost URL: %s", server.URL)
-				}
-			}
+		if err := ValidateRemoteMCPURL(ctx, server.URL, sm.RemoteMCPURLValidationConfig()); err != nil {
+			return ServerConfig{}, err
 		}
 
-		if !transformRemote || server.ProjectMCPServer {
+		if !transformRemote {
 			// If we aren't transforming the remote MCP server, then return it as is.
 			return server, nil
 		}
@@ -363,6 +369,51 @@ func (sm *SessionManager) ensureDeployment(ctx context.Context, server ServerCon
 	defer cancel()
 
 	return sm.backend.ensureServerDeployment(ctx, server, webhooks)
+}
+
+// ValidateRemoteMCPURL rejects remote MCP URLs that resolve to blocked local address ranges.
+func ValidateRemoteMCPURL(ctx context.Context, rawURL string, config RemoteMCPURLValidationConfig) error {
+	if strings.TrimSpace(rawURL) == "" {
+		return nil
+	}
+	if config.AllowLocalhostMCP && config.AllowPrivateIPMCP && config.AllowLinkLocalMCP {
+		return nil
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("failed to parse MCP server URL: %w", err)
+	}
+
+	hostname := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if !config.AllowLocalhostMCP && (hostname == "localhost" || strings.HasSuffix(hostname, ".localhost")) {
+		return fmt.Errorf("MCP server URL must not be a localhost URL: %s", rawURL)
+	}
+
+	// LookupHost handles literal IP addresses and hostnames consistently.
+	addrs, err := net.DefaultResolver.LookupHost(ctx, hostname)
+	if err != nil {
+		return fmt.Errorf("failed to resolve MCP server URL hostname: %w", err)
+	}
+
+	for _, addr := range addrs {
+		ip := net.ParseIP(addr)
+		if ip == nil {
+			continue
+		}
+
+		if !config.AllowLocalhostMCP && ip.IsLoopback() {
+			return fmt.Errorf("MCP server URL must not be a localhost URL: %s", rawURL)
+		}
+		if !config.AllowPrivateIPMCP && ip.IsPrivate() {
+			return fmt.Errorf("MCP server URL must not resolve to a private IP address: %s", rawURL)
+		}
+		if !config.AllowLinkLocalMCP && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+			return fmt.Errorf("MCP server URL must not resolve to a link-local address: %s", rawURL)
+		}
+	}
+
+	return nil
 }
 
 func serverID(server ServerConfig) string {
@@ -385,16 +436,16 @@ func serverID(server ServerConfig) string {
 	}
 	server.Files = files
 
-	return "mcp" + hash.Digest(server)
+	return "mcp" + utils.Digest(server)
 }
 
 func clientID(server ServerConfig, clientScope string) string {
-	return serverID(server) + hash.Digest(server.PassthroughHeaderValues) + clientScope
+	return serverID(server) + utils.Digest(server.PassthroughHeaderValues) + clientScope
 }
 
 // GenerateToolPreviews creates a temporary MCP server from a catalog entry, lists its tools,
 // then shuts it down and returns the tool preview data.
-func (sm *SessionManager) GenerateToolPreviews(ctx context.Context, tempMCPServer v1.MCPServer, serverConfig ServerConfig) ([]otypes.MCPServerTool, error) {
+func (sm *SessionManager) GenerateToolPreviews(ctx context.Context, tempMCPServer v1.MCPServer, serverConfig ServerConfig) ([]types.MCPServerTool, error) {
 	// Ensure cleanup happens regardless of success or failure
 	defer func() {
 		if cleanupErr := sm.ShutdownServer(ctx, serverConfig.MCPServerName); cleanupErr != nil {
@@ -416,14 +467,14 @@ func (sm *SessionManager) GenerateToolPreviews(ctx context.Context, tempMCPServe
 		return nil, fmt.Errorf("failed to list tools: %w", err)
 	}
 
-	return ConvertTools(tools.Tools, []string{"*"}, nil)
+	return ConvertTools(tools.Tools, nil)
 }
 
 // GetCapacityInfo returns capacity information for the MCP namespace.
 // Only available when using the Kubernetes backend.
-func (sm *SessionManager) GetCapacityInfo(ctx context.Context) (otypes.MCPCapacityInfo, error) {
+func (sm *SessionManager) GetCapacityInfo(ctx context.Context) (types.MCPCapacityInfo, error) {
 	if k8sBackend, ok := sm.backend.(*kubernetesBackend); ok {
 		return k8sBackend.GetCapacityInfo(ctx), nil
 	}
-	return otypes.MCPCapacityInfo{}, &ErrNotSupportedByBackend{Feature: "capacity info", Backend: "docker"}
+	return types.MCPCapacityInfo{}, &ErrNotSupportedByBackend{Feature: "capacity info", Backend: "docker"}
 }

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	types2 "github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/gateway/client"
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
@@ -27,25 +26,21 @@ func NewAPIKeyAuthenticator(client *client.Client) *APIKeyAuthenticator {
 
 // AuthenticateRequest implements authenticator.Request.
 func (a *APIKeyAuthenticator) AuthenticateRequest(req *http.Request) (*authenticator.Response, bool, error) {
-	// Extract Bearer token from Authorization header
-	authHeader := req.Header.Get("Authorization")
+	authHeader := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 	if authHeader == "" {
-		return nil, false, nil
-	}
-
-	bearer := strings.TrimPrefix(authHeader, "Bearer ")
-	if bearer == authHeader {
-		// No "Bearer " prefix
-		return nil, false, nil
+		authHeader = req.Header.Get("X-API-Key")
+		if authHeader == "" {
+			return nil, false, nil
+		}
 	}
 
 	// Check if this is an API key (starts with ok1-)
-	if !strings.HasPrefix(bearer, apiKeyAuthPrefix) {
+	if !strings.HasPrefix(authHeader, apiKeyAuthPrefix) {
 		return nil, false, nil
 	}
 
 	// Validate the API key
-	apiKey, err := a.client.ValidateAPIKey(req.Context(), bearer)
+	apiKey, err := a.client.ValidateAPIKey(req.Context(), authHeader)
 	if err != nil {
 		// Return false, nil to let other authenticators try
 		// This allows the chain to continue if the key is invalid
@@ -59,8 +54,7 @@ func (a *APIKeyAuthenticator) AuthenticateRequest(req *http.Request) (*authentic
 	}
 
 	extra := map[string][]string{
-		"email":                           {u.Email},
-		types2.APIKeySkillsAccessExtraKey: {fmt.Sprintf("%t", apiKey.CanAccessSkills)},
+		"email": {u.Email},
 	}
 
 	// Look up auth provider group memberships so that group-based access
@@ -70,13 +64,11 @@ func (a *APIKeyAuthenticator) AuthenticateRequest(req *http.Request) (*authentic
 		extra["auth_provider_groups"] = authGroupIDs
 	}
 
-	// IMPORTANT: API key users only get GroupAPIKey, not the full user groups.
-	// This restricts them to MCP-connect routes and /api/me only.
 	return &authenticator.Response{
 		User: &user.DefaultInfo{
 			Name:   u.Username,
 			UID:    fmt.Sprintf("%d", u.ID),
-			Groups: []string{types2.GroupAPIKey},
+			Groups: apiKey.Groups(u),
 			Extra:  extra,
 		},
 	}, true, nil

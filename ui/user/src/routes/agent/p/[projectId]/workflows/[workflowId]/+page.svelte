@@ -16,11 +16,11 @@
 	} from '$lib/services/nanobot/types';
 	import { PROJECT_LAYOUT_CONTEXT } from '$lib/services/nanobot/types';
 	import { hasNewerVersion } from '$lib/services/nanobot/versioning';
-	import { profile, responsive, timePreference } from '$lib/stores';
+	import { profile, responsive, userDeviceSettings } from '$lib/stores';
 	import { nanobotChat } from '$lib/stores/nanobotChat.svelte';
 	import { formatTimeAgo } from '$lib/time';
 	import { goto } from '$lib/url';
-	import { PencilLine, Play, Workflow, Eye, FolderInput, Trash2 } from 'lucide-svelte';
+	import { PencilLine, Play, Workflow, Eye, FolderInput, Trash2 } from '@lucide/svelte';
 	import { getContext, untrack } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -317,14 +317,14 @@
 							</td>
 							<td
 								><p class="truncate text-nowrap break-all">
-									{formatFileTime(resource.annotations?.lastModified, timePreference.timeFormat)
+									{formatFileTime(resource.annotations?.lastModified, userDeviceSettings.timeFormat)
 										.formatted || '-'}
 								</p></td
 							>
 							<td>
 								<div class="w-full min-w-0">
 									<p
-										class="text-base-content/50 w-full min-w-0 truncate text-sm font-light break-all italic"
+										class="text-muted-content w-full min-w-0 truncate text-sm font-light break-all italic"
 									>
 										{resource.uri}
 									</p>
@@ -617,12 +617,8 @@
 		tr.list-row {
 			cursor: pointer;
 			&:hover {
-				background-color: color-mix(in oklch, var(--color-base-100) 95%, var(--color-black));
+				background-color: var(--color-base-200);
 				transition: background-color 0.2s ease;
-			}
-
-			.dark &:hover {
-				background-color: color-mix(in oklch, var(--color-base-100) 80%, var(--color-white));
 			}
 		}
 	}

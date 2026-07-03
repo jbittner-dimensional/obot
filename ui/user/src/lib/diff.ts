@@ -1,4 +1,165 @@
 // json diff utility functions
+import type { MCPCatalogEntryServerManifest } from '$lib/services/admin/types';
+import type { MCPServer } from '$lib/services/user/types';
+
+type ManifestDiff = MCPCatalogEntryServerManifest | MCPServer;
+
+/**
+ * Strips fields from a manifest that should not be considered when computing
+ * configuration drift. These are either informational metadata or fields that
+ * differ structurally between catalog entry and runtime manifest types.
+ *
+ * - `repoURL`: tracks the source repository, not server configuration
+ * - `serverUserType`: exists only on catalog entry manifests
+ * - `remoteConfig.fixedURL`: catalog-only field translated to `url` at deploy time
+ * - `remoteConfig.url`: runtime-only field derived from catalog's `fixedURL`
+ * - `remoteConfig.isTemplate`: runtime-only field not present on catalog manifests
+ * - `secretBinding.adminAdded`: runtime-only ownership metadata
+ *
+ * For composite manifests, the same fields are stripped from each component's
+ * nested manifest at `compositeConfig.componentServers[].manifest`. Nested
+ * composites are not possible — the backend rejects them — so a single pass over
+ * the component list is sufficient.
+ */
+export function stripManifestMetadata<T>(
+	manifest: T,
+	options?: { keepSecretBindingMetadata?: boolean }
+): T {
+	if (!manifest || typeof manifest !== 'object') return manifest;
+
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	const clone: any = JSON.parse(JSON.stringify(manifest));
+
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	const stripFields = (m: any) => {
+		if (!m || typeof m !== 'object') return;
+		delete m.repoURL;
+		delete m.serverUserType;
+		if (m.remoteConfig) {
+			delete m.remoteConfig.fixedURL;
+			delete m.remoteConfig.url;
+			delete m.remoteConfig.isTemplate;
+		}
+		if (!options?.keepSecretBindingMetadata) stripSecretBindingMetadata(m);
+	};
+
+	stripFields(clone);
+	for (const component of clone.compositeConfig?.componentServers ?? []) {
+		stripFields(component?.manifest);
+	}
+
+	return clone as T;
+}
+
+export function normalizeManifestsForDiff<T>(currentManifest: T, newManifest: T): [T, T] {
+	const current = stripManifestMetadata(currentManifest, {
+		keepSecretBindingMetadata: true
+	}) as ManifestDiff;
+	const next = stripManifestMetadata(newManifest, {
+		keepSecretBindingMetadata: true
+	}) as ManifestDiff;
+
+	// stripManifestMetadata returns undefined for an undefined manifest. Bail out before
+	// dereferencing so callers fall through to their "unable to compare" fallback UI
+	// instead of throwing on current.compositeConfig.
+	if (!current || !next) {
+		return [current as T, next as T];
+	}
+
+	const normalize = (currentShape?: ManifestDiff, nextShape?: ManifestDiff) => {
+		if (!currentShape || !nextShape) return;
+		normalizeFieldList(currentShape.env, nextShape.env);
+		normalizeFieldList(currentShape.remoteConfig?.headers, nextShape.remoteConfig?.headers);
+		normalizeFieldList(
+			currentShape.multiUserConfig?.userDefinedHeaders,
+			nextShape.multiUserConfig?.userDefinedHeaders
+		);
+	};
+
+	normalize(current, next);
+	for (let i = 0; i < (current.compositeConfig?.componentServers ?? []).length; i++) {
+		const currentComponent = current.compositeConfig?.componentServers?.[i];
+		const nextComponent = next.compositeConfig?.componentServers?.[i];
+		normalize(currentComponent?.manifest, nextComponent?.manifest);
+	}
+
+	stripSecretBindingMetadata(current);
+	stripSecretBindingMetadata(next);
+	return [current as T, next as T];
+}
+
+type DiffField = {
+	key: string;
+	value?: unknown;
+	secretBinding?: {
+		adminAdded?: boolean;
+	};
+};
+
+function normalizeFieldList(
+	currentFields: DiffField[] | undefined,
+	nextFields: DiffField[] | undefined
+) {
+	removeAdminAddedOnlyFields(currentFields, nextFields);
+	removeAdminAddedOnlyFields(nextFields, currentFields);
+	normalizeAdminAddedFieldBindings(currentFields, nextFields);
+	normalizeAdminAddedFieldBindings(nextFields, currentFields);
+}
+
+function removeAdminAddedOnlyFields(
+	currentFields: DiffField[] | undefined,
+	nextFields: DiffField[] | undefined
+) {
+	if (!currentFields) return;
+	const nextByKey = new Map((nextFields ?? []).map((field) => [field.key, field]));
+
+	for (let i = currentFields.length - 1; i >= 0; i--) {
+		const currentField = currentFields[i];
+		if (currentField?.secretBinding?.adminAdded && !nextByKey.has(currentField.key)) {
+			currentFields.splice(i, 1);
+		}
+	}
+}
+
+function normalizeAdminAddedFieldBindings(
+	currentFields: DiffField[] | undefined,
+	nextFields: DiffField[] | undefined
+) {
+	if (!currentFields || !nextFields) return;
+	const nextByKey = new Map(nextFields.map((field) => [field.key, field]));
+
+	for (const currentField of currentFields) {
+		if (!currentField?.secretBinding?.adminAdded) continue;
+
+		const nextField = nextByKey.get(currentField.key);
+		if (!nextField?.secretBinding || nextField.secretBinding.adminAdded) {
+			delete currentField.secretBinding;
+			currentField.value = nextField?.value;
+		}
+	}
+}
+
+function stripSecretBindingMetadata(manifest?: ManifestDiff) {
+	if (!manifest || typeof manifest !== 'object') return;
+
+	const stripFields = (m?: ManifestDiff) => {
+		for (const field of m?.env ?? []) {
+			if (field.secretBinding) delete field.secretBinding.adminAdded;
+		}
+		for (const field of m?.remoteConfig?.headers ?? []) {
+			if (field.secretBinding) delete field.secretBinding.adminAdded;
+		}
+		for (const field of m?.multiUserConfig?.userDefinedHeaders ?? []) {
+			if (field.secretBinding) delete field.secretBinding.adminAdded;
+		}
+	};
+
+	stripFields(manifest);
+	for (const component of manifest.compositeConfig?.componentServers ?? []) {
+		stripFields(component?.manifest);
+	}
+}
+
 export function formatJsonWithHighlighting(json: unknown): string {
 	try {
 		const formatted = JSON.stringify(json, null, 2);
@@ -22,14 +183,14 @@ export function formatJsonWithHighlighting(json: unknown): string {
 		);
 
 		// Replace null
-		highlighted = highlighted.replace(/: (null)/g, ': <span class="text-on-surface1">$1</span>');
+		highlighted = highlighted.replace(/: (null)/g, ': <span class="text-muted-content">$1</span>');
 
 		// Replace brackets and braces
 		highlighted = highlighted.replace(/(".*?")|([{}[\]])/g, (match, stringContent, bracket) => {
 			if (stringContent) {
 				return stringContent;
 			}
-			return `<span class="text-on-background">${bracket}</span>`;
+			return `<span class="text-base-content">${bracket}</span>`;
 		});
 
 		return highlighted;
@@ -196,13 +357,13 @@ export function formatTextWithDiffHighlighting(
 		const escaped = escapeHtml(op.line);
 		let lineClass = 'text-base-content';
 		if (op.type === 'removed') {
-			lineClass = 'bg-red-500/20 text-red-700 dark:text-red-400';
+			lineClass = 'bg-error/20 text-error';
 		} else if (op.type === 'added') {
-			lineClass = 'bg-green-500/20 text-green-700 dark:text-green-400';
+			lineClass = 'bg-success/20 text-success';
 		} else if (op.type === 'modified') {
-			lineClass = 'bg-yellow-500/20 text-yellow-800 dark:text-yellow-300';
+			lineClass = 'bg-warning/20 text-warning';
 		}
-		html += `<div class="font-mono text-sm whitespace-pre-wrap break-words ${lineClass} px-2 py-0.5 border-l-2 border-transparent">${escaped}</div>`;
+		html += `<div class="font-mono text-sm whitespace-pre-wrap wrap-break-word ${lineClass} px-2 py-0.5 border-l-2 border-transparent">${escaped}</div>`;
 	}
 	return html;
 }
@@ -256,10 +417,10 @@ export function formatDiffLine(line: string, type: 'added' | 'removed' | 'unchan
 	const baseClass = 'font-mono text-sm';
 	const typeClass =
 		type === 'added'
-			? 'bg-green-500/10 dark:bg-green-900/30 text-green-500'
+			? 'bg-success/10 text-success'
 			: type === 'removed'
-				? 'bg-red-500/10 text-red-500'
-				: 'text-gray-700 dark:text-gray-300';
+				? 'bg-error/10 text-error'
+				: 'text-muted-content';
 
 	return `<div class="${baseClass} ${typeClass} px-2 py-0.5">${prefix}${line}</div>`;
 }
@@ -297,12 +458,12 @@ export function formatJsonWithDiffHighlighting(
 			const line = op.line;
 
 			// Determine line styling based on operation type
-			let lineClass = 'text-gray-700 dark:text-gray-300';
+			let lineClass = 'text-muted-content';
 
 			if (op.type === 'removed') {
-				lineClass = 'bg-red-500/10 text-red-500';
+				lineClass = 'bg-error/10 text-error';
 			} else if (op.type === 'added') {
-				lineClass = 'bg-green-500/10 text-green-500';
+				lineClass = 'bg-success/10 text-success';
 			}
 
 			// Apply JSON syntax highlighting
@@ -329,13 +490,13 @@ export function formatJsonWithDiffHighlighting(
 			// Replace string values
 			highlightedLine = highlightedLine.replace(
 				/: "([^"]+)"/g,
-				': <span class="text-gray-600 dark:text-gray-300 whitespace-normal break-words">"$1"</span>'
+				': <span class="text-gray-600 dark:text-gray-300 whitespace-normal wrap-break-word">"$1"</span>'
 			);
 
 			// Replace null
 			highlightedLine = highlightedLine.replace(
 				/: (null)/g,
-				': <span class="text-on-surface1">$1</span>'
+				': <span class="text-muted-content">$1</span>'
 			);
 
 			// Replace brackets and braces
@@ -345,7 +506,7 @@ export function formatJsonWithDiffHighlighting(
 					if (stringContent) {
 						return stringContent;
 					}
-					return `<span class="text-on-background">${bracket}</span>`;
+					return `<span class="text-base-content">${bracket}</span>`;
 				}
 			);
 

@@ -1,26 +1,28 @@
 <script lang="ts">
-	import Confirm from '$lib/components/Confirm.svelte';
 	import CopyButton from '$lib/components/CopyButton.svelte';
 	import Layout from '$lib/components/Layout.svelte';
 	import ResponsiveDialog from '$lib/components/ResponsiveDialog.svelte';
 	import ProviderCard from '$lib/components/admin/ProviderCard.svelte';
 	import ProviderConfigure from '$lib/components/admin/ProviderConfigure.svelte';
+	import ProviderDeconfigureConfirm from '$lib/components/admin/ProviderDeconfigureConfirm.svelte';
+	import LicenseProviderDialog from '$lib/components/admin/license/LicenseProviderDialog.svelte';
 	import {
 		CommonAuthProviderIds,
 		PAGE_TRANSITION_DURATION,
 		RecommendedModelProviders
 	} from '$lib/constants';
+	import { HttpError } from '$lib/errors.js';
+	import { AdminService, UserService } from '$lib/services';
 	import type { AuthProvider } from '$lib/services/admin/types.js';
-	import { AdminService, Role } from '$lib/services/index.js';
+	import { errors, license, profile } from '$lib/stores';
 	import { adminConfigStore } from '$lib/stores/adminConfig.svelte.js';
-	import { darkMode, errors, profile } from '$lib/stores/index.js';
-	import { AlertTriangle, Info } from 'lucide-svelte';
+	import { TriangleAlert, Info } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
-	import { twMerge } from 'tailwind-merge';
 
 	let { data } = $props();
 	let authProviders = $state(untrack(() => data.authProviders));
+	let licenseRequiredProvider = $state<AuthProvider>();
 
 	function sortAuthProviders(authProviders: AuthProvider[]) {
 		return [...authProviders].sort((a, b) => {
@@ -61,20 +63,22 @@
 	let loading = $state(false);
 	let configureError = $state<string>();
 
+	let deconfigureAuthProviderDialog = $state<ReturnType<typeof ProviderDeconfigureConfirm>>();
 	let confirmDeconfigureAuthProvider = $state<AuthProvider>();
+
+	let isBootstrapUser = $derived(profile.current.isBootstrapUser?.());
 
 	const duration = PAGE_TRANSITION_DURATION;
 
 	const prepareOwnerSetup = async () => {
-		const configuredAuthProvider = authProviders.find((provider) => provider.configured);
+		const configuredAuthProvider = authProviders.find(
+			(provider) => provider.configured && (provider.missingEntitlements || []).length === 0
+		);
 		if (!configuredAuthProvider) return;
 
-		const users = await AdminService.listUsers();
-		const isOwnerExist = users.some((user) => user.role === Role.OWNER);
+		const bootstrapStatus = await UserService.getBootstrapStatus();
+		if (!bootstrapStatus.setupEnabled) return;
 
-		if (isOwnerExist) return;
-
-		// Only proceed if user is bootstrap user (not yet a real owner) and has a configured provider and owner does not exist
 		if (!setupLoading && !setupTempLoginUrl) {
 			configuringAuthProvider = configuredAuthProvider;
 			handleOwnerSetup();
@@ -82,14 +86,12 @@
 	};
 
 	$effect(() => {
-		const isBootstrapUser = profile.current.isBootstrapUser?.();
 		if (!isBootstrapUser) return;
 
 		prepareOwnerSetup();
 	});
 
 	$effect(() => {
-		const isBootstrapUser = profile.current.isBootstrapUser?.();
 		if (!isBootstrapUser) return;
 
 		if (!atLeastOneConfigured) return;
@@ -107,24 +109,30 @@
 		};
 	});
 
+	function getDocumentationUrl(authProviderId?: string) {
+		if (!authProviderId) return undefined;
+		const idRef = {
+			[CommonAuthProviderIds.GOOGLE]: 'google',
+			[CommonAuthProviderIds.GITHUB]: 'github',
+			[CommonAuthProviderIds.OKTA]: 'okta-enterprise-only',
+			[CommonAuthProviderIds.ENTRA]: 'entra-enterprise-only',
+			[CommonAuthProviderIds.AUTH0]: 'auth0-enterprise-only',
+			[CommonAuthProviderIds.JUMPCLOUD]: 'jumpcloud-enterprise-only'
+		};
+		return idRef[authProviderId as keyof typeof idRef]
+			? `https://docs.obot.ai/configuration/auth-providers/#${idRef[authProviderId as keyof typeof idRef]}`
+			: undefined;
+	}
+
 	async function handleOwnerSetup() {
 		if (!configuringAuthProvider || setupLoading) return;
-
-		try {
-			const users = await AdminService.listUsers();
-			const isOwnerExist = users.some((user) => user.role === Role.OWNER);
-
-			if (isOwnerExist) return;
-		} catch (err) {
-			errors.append(err);
-		}
 
 		setupLoading = true;
 
 		try {
 			await AdminService.cancelTempLogin();
 		} catch (err) {
-			if (err instanceof Error && err.message.includes('404')) {
+			if (err instanceof HttpError && err.statusCode === 404) {
 				// ignore, no current temp login to cancel
 			} else {
 				errors.append(err);
@@ -155,7 +163,7 @@
 				authProviders = await AdminService.listAuthProviders();
 				adminConfigStore.updateAuthProviders(authProviders);
 				providerConfigure?.close();
-				if (profile.current.isBootstrapUser?.()) {
+				if (isBootstrapUser) {
 					await handleOwnerSetup();
 				}
 			} catch (err: unknown) {
@@ -173,6 +181,29 @@
 			}
 		}
 	}
+
+	async function handleDeconfigureAuthProvider() {
+		if (!confirmDeconfigureAuthProvider) {
+			console.error('No auth provider to deconfigure');
+			return;
+		}
+		loading = true;
+		try {
+			await AdminService.deconfigureAuthProvider(confirmDeconfigureAuthProvider.id);
+			if (isBootstrapUser) {
+				window.location.reload();
+			} else {
+				authProviders = await AdminService.listAuthProviders();
+				adminConfigStore.updateAuthProviders(authProviders);
+			}
+		} catch (err) {
+			errors.append(err);
+		} finally {
+			deconfigureAuthProviderDialog?.close();
+			confirmDeconfigureAuthProvider = undefined;
+			loading = false;
+		}
+	}
 </script>
 
 <Layout title="Auth Providers">
@@ -181,7 +212,7 @@
 			{#if !atLeastOneConfigured}
 				<div class="notification-alert mb-4 flex flex-col gap-2">
 					<div class="flex items-center gap-2">
-						<AlertTriangle class="size-6 flex-shrink-0 self-start text-yellow-500" />
+						<TriangleAlert class="size-6 shrink-0 self-start text-warning" />
 						<p class="my-0.5 flex flex-col text-sm font-semibold">No Auth Providers Configured!</p>
 					</div>
 					<span class="text-sm font-light break-all">
@@ -191,13 +222,18 @@
 				</div>
 			{/if}
 		</div>
-		<div class="grid grid-cols-1 gap-4 px-8 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+		<div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
 			{#each sortedAuthProviders as authProvider (authProvider.id)}
 				<ProviderCard
 					disableConfigure={atLeastOneConfigured && !authProvider.configured}
 					provider={authProvider}
 					recommended={RecommendedModelProviders.includes(authProvider.id)}
 					onConfigure={async () => {
+						if (authProvider.missingEntitlements && authProvider.missingEntitlements.length > 0) {
+							licenseRequiredProvider = authProvider;
+							return;
+						}
+
 						configuringAuthProvider = authProvider;
 						try {
 							configuringAuthProviderValues = await AdminService.revealAuthProvider(
@@ -205,7 +241,7 @@
 							);
 						} catch (err) {
 							// if 404, ignore, it means no credentials are set
-							if (err instanceof Error && !err.message.includes('404')) {
+							if (!(err instanceof HttpError) || err.statusCode !== 404) {
 								console.error('An error occurred while revealing auth provider credentials', err);
 							} else {
 								// no credentials set, set initial default value for allowed domains
@@ -218,8 +254,10 @@
 					}}
 					onDeconfigure={async () => {
 						confirmDeconfigureAuthProvider = authProvider;
+						deconfigureAuthProviderDialog?.open();
 					}}
 					readonly={profile.current.isAdminReadonly?.()}
+					licenseKey={license.current.licenseKey}
 				/>
 			{/each}
 		</div>
@@ -236,6 +274,7 @@
 	readonly={profile.current.isAdminReadonly?.()}
 >
 	{#snippet note()}
+		{@const documentationUrl = getDocumentationUrl(configuringAuthProvider?.id)}
 		{@const callbackUrl = window.location.protocol + '//' + window.location.host + '/'}
 		<div class="notification-info p-3 text-sm font-light">
 			<div class="flex items-center gap-3">
@@ -254,52 +293,29 @@
 				</p>
 			</div>
 		</div>
+		{#if documentationUrl}
+			<div class="notification-info p-3 text-xs font-light">
+				For more details, please review <a
+					class="text-link"
+					href={documentationUrl}
+					rel="external noopener noreferrer"
+					target="_blank">the documentation</a
+				> for configuring this auth provider.
+			</div>
+		{/if}
 	{/snippet}
 </ProviderConfigure>
 
-<Confirm
-	show={!!confirmDeconfigureAuthProvider}
-	{loading}
-	onsuccess={async () => {
-		if (confirmDeconfigureAuthProvider) {
-			loading = true;
-			await AdminService.deconfigureAuthProvider(confirmDeconfigureAuthProvider.id);
-			authProviders = await AdminService.listAuthProviders();
-			adminConfigStore.updateAuthProviders(authProviders);
-			confirmDeconfigureAuthProvider = undefined;
-			loading = false;
-		}
+<ProviderDeconfigureConfirm
+	bind:this={deconfigureAuthProviderDialog}
+	providers={confirmDeconfigureAuthProvider ? [confirmDeconfigureAuthProvider] : undefined}
+	onConfirm={handleDeconfigureAuthProvider}
+	onCancel={() => {
+		deconfigureAuthProviderDialog?.close();
+		confirmDeconfigureAuthProvider = undefined;
 	}}
-	oncancel={() => (confirmDeconfigureAuthProvider = undefined)}
-	title="Confirm Deconfiguration"
->
-	{#snippet msgContent()}
-		<div class="flex items-center gap-2">
-			<img
-				src={darkMode.isDark && confirmDeconfigureAuthProvider?.iconDark
-					? confirmDeconfigureAuthProvider.iconDark
-					: confirmDeconfigureAuthProvider?.icon}
-				alt={confirmDeconfigureAuthProvider?.name}
-				class={twMerge(
-					'size-6 rounded-sm p-0.5',
-					!confirmDeconfigureAuthProvider?.iconDark && 'bg-surface1 dark:bg-gray-600'
-				)}
-			/>
-			<h3 class="text-lg font-semibold">Deconfigure {confirmDeconfigureAuthProvider?.name}</h3>
-		</div>
-	{/snippet}
-	{#snippet note()}
-		<div class="flex flex-col gap-2 text-left">
-			<p class="text-sm font-light">
-				Deconfiguring this auth provider will sign out all users who are using it and reset it to
-				its unconfigured state. You will need to set up the auth provider once again to use it.
-			</p>
-			<p class="text-sm font-light">
-				Are you sure you want to deconfigure <b>Google</b>?
-			</p>
-		</div>
-	{/snippet}
-</Confirm>
+	{loading}
+/>
 
 <ResponsiveDialog bind:this={setupSignInDialog} class="w-md">
 	{#snippet titleContent()}
@@ -332,10 +348,10 @@
 
 		<div class="my-4 flex flex-col gap-2">
 			<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- external temp login URL -->
-			<a class="button-auth group" href={setupTempLoginUrl} rel="external">
+			<a class="btn btn-secondary w-full" href={setupTempLoginUrl} rel="external">
 				{#if configuringAuthProvider?.icon}
 					<img
-						class="h-6 w-6 rounded-full bg-transparent p-1 dark:bg-gray-600"
+						class="h-6 w-6 rounded-full bg-base-100 p-1 dark:bg-gray-600"
 						src={configuringAuthProvider.icon}
 						alt={configuringAuthProvider.name}
 					/>
@@ -347,6 +363,11 @@
 		</div>
 	</div>
 </ResponsiveDialog>
+
+<LicenseProviderDialog
+	bind:provider={licenseRequiredProvider}
+	licenseKey={license.current.licenseKey}
+/>
 
 <svelte:head>
 	<title>Obot | Auth Providers</title>

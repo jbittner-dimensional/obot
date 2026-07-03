@@ -13,6 +13,8 @@ import (
 	"github.com/obot-platform/obot/apiclient/types"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // MaxMCPServerStartupTimeout is the maximum value allowed to be used in ServerConfig.StartupTimeout
@@ -49,6 +51,7 @@ type ServerConfig struct {
 	ContainerImage string `json:"containerImage"`
 	ContainerPort  int    `json:"containerPort"`
 	ContainerPath  string `json:"containerPath"`
+	HealthzPath    string `json:"healthzPath,omitempty"`
 
 	// Composite configuration.
 	Components []ComponentServer `json:"components"`
@@ -62,7 +65,6 @@ type ServerConfig struct {
 	MCPCatalogEntryName  string `json:"mcpCatalogEntryName"`
 	MCPServerDisplayName string `json:"mcpServerDisplayName"`
 	NanobotAgentName     string `json:"nanobotAgentName"`
-	ProjectMCPServer     bool   `json:"projectMCPServer"`
 	ComponentMCPServer   bool   `json:"componentMCPServer"`
 	SystemMCPServer      bool   `json:"systemMCPServer"`
 
@@ -79,7 +81,56 @@ type ServerConfig struct {
 	AuditLogEndpoint string `json:"auditLogEndpoint"`
 	AuditLogMetadata string `json:"auditLogMetadata"`
 
-	StartupTimeout time.Duration `json:"startupTimeout,omitempty"`
+	StartupTimeout time.Duration                `json:"startupTimeout,omitempty"`
+	Resources      *corev1.ResourceRequirements `json:"resources,omitempty"`
+}
+
+func (s ServerConfig) NeedsShim() bool {
+	return s.NanobotAgentName == ""
+}
+
+func CoreResourceRequirements(resources *types.MCPResourceRequirements) (*corev1.ResourceRequirements, error) {
+	if resources == nil {
+		return nil, nil
+	}
+
+	result := new(corev1.ResourceRequirements)
+	if resources.Requests.CPU != "" || resources.Requests.Memory != "" {
+		result.Requests = corev1.ResourceList{}
+		if resources.Requests.CPU != "" {
+			cpu, err := resource.ParseQuantity(resources.Requests.CPU)
+			if err != nil {
+				return result, fmt.Errorf("invalid CPU request %q: %w", resources.Requests.CPU, err)
+			}
+			result.Requests[corev1.ResourceCPU] = cpu
+		}
+		if resources.Requests.Memory != "" {
+			memory, err := resource.ParseQuantity(resources.Requests.Memory)
+			if err != nil {
+				return result, fmt.Errorf("invalid memory request %q: %w", resources.Requests.Memory, err)
+			}
+			result.Requests[corev1.ResourceMemory] = memory
+		}
+	}
+	if resources.Limits.CPU != "" || resources.Limits.Memory != "" {
+		result.Limits = corev1.ResourceList{}
+		if resources.Limits.CPU != "" {
+			cpu, err := resource.ParseQuantity(resources.Limits.CPU)
+			if err != nil {
+				return result, fmt.Errorf("invalid CPU limit %q: %w", resources.Limits.CPU, err)
+			}
+			result.Limits[corev1.ResourceCPU] = cpu
+		}
+		if resources.Limits.Memory != "" {
+			memory, err := resource.ParseQuantity(resources.Limits.Memory)
+			if err != nil {
+				return result, fmt.Errorf("invalid memory limit %q: %w", resources.Limits.Memory, err)
+			}
+			result.Limits[corev1.ResourceMemory] = memory
+		}
+	}
+
+	return result, nil
 }
 
 type File struct {
@@ -129,6 +180,7 @@ func configureUVXRuntime(serverConfig *ServerConfig, uvxConfig *types.UVXRuntime
 		return fmt.Errorf("uvx runtime requires uvx config")
 	}
 
+	serverConfig.HealthzPath = "/healthz"
 	serverConfig.Command = "uvx"
 	if uvxConfig.Command != "" {
 		serverConfig.Args = []string{"--from", uvxConfig.Package, expandEnvVars(uvxConfig.Command, credEnv, fileEnvVars)}
@@ -148,6 +200,7 @@ func configureNPXRuntime(serverConfig *ServerConfig, npxConfig *types.NPXRuntime
 		return fmt.Errorf("npx runtime requires npx config")
 	}
 
+	serverConfig.HealthzPath = "/healthz"
 	serverConfig.Command = "npx"
 	serverConfig.Args = []string{npxConfig.Package}
 	for _, arg := range npxConfig.Args {
@@ -168,6 +221,7 @@ func configureContainerizedRuntime(serverConfig *ServerConfig, containerizedConf
 	}
 	serverConfig.ContainerPort = containerizedConfig.Port
 	serverConfig.ContainerPath = containerizedConfig.Path
+	serverConfig.HealthzPath = containerizedConfig.HealthzPath
 	serverConfig.Command = expandEnvVars(containerizedConfig.Command, credEnv, fileEnvVars)
 	for _, arg := range containerizedConfig.Args {
 		serverConfig.Args = append(serverConfig.Args, expandEnvVars(arg, credEnv, fileEnvVars))
@@ -181,9 +235,11 @@ func configureRemoteRuntime(serverConfig *ServerConfig, remoteConfig *types.Remo
 		return nil, fmt.Errorf("remote runtime requires remote config")
 	}
 
-	var missingRequiredNames []string
+	serverConfig.HealthzPath = "/healthz"
 	serverConfig.URL = remoteConfig.URL
 	serverConfig.Headers = make([]string, 0, len(remoteConfig.Headers))
+
+	var missingRequiredNames []string
 	for _, header := range remoteConfig.Headers {
 		val := header.Value
 		if val == "" {
@@ -209,6 +265,7 @@ func configureRemoteRuntime(serverConfig *ServerConfig, remoteConfig *types.Remo
 }
 
 func configureCompositeRuntime(serverConfig ServerConfig) (ServerConfig, []string, error) {
+	serverConfig.HealthzPath = "/healthz"
 	return serverConfig, nil, nil
 }
 
@@ -330,6 +387,11 @@ func ServerToServerConfig(mcpServer v1.MCPServer, audiences []string, issuer, us
 		}
 	}
 
+	resources, err := CoreResourceRequirements(mcpServer.Spec.Manifest.Resources)
+	if err != nil {
+		return ServerConfig{}, nil, err
+	}
+
 	serverConfig := ServerConfig{
 		Env:                       make([]string, 0, len(mcpServer.Spec.Manifest.Env)),
 		UserID:                    userID,
@@ -352,6 +414,7 @@ func ServerToServerConfig(mcpServer v1.MCPServer, audiences []string, issuer, us
 		ComponentMCPServer:        mcpServer.Spec.CompositeName != "",
 		NanobotAgentName:          mcpServer.Spec.NanobotAgentID,
 		StartupTimeout:            startupTimeout,
+		Resources:                 resources,
 	}
 
 	if mcpServer.Spec.CompositeName == "" {
@@ -417,20 +480,6 @@ func ServerToServerConfig(mcpServer v1.MCPServer, audiences []string, issuer, us
 	return serverConfig, missingRequiredNames, nil
 }
 
-func ProjectServerToConfig(projectMCPServer v1.ProjectMCPServer, publicBaseURL, internalBaseURL, userID string) (ServerConfig, error) {
-	return ServerConfig{
-		URL:                projectMCPServer.ConnectURL(internalBaseURL),
-		UserID:             userID,
-		OwnerUserID:        projectMCPServer.Spec.UserID,
-		MCPServerNamespace: projectMCPServer.Namespace,
-		MCPServerName:      projectMCPServer.Spec.Manifest.MCPID,
-		Scope:              fmt.Sprintf("%s-%s", projectMCPServer.Name, userID),
-		Runtime:            types.RuntimeRemote,
-		Audiences:          []string{projectMCPServer.Audience(publicBaseURL)},
-		ProjectMCPServer:   true,
-	}, nil
-}
-
 // SystemServerToServerConfig converts a v1.SystemMCPServer to a ServerConfig for deployment
 func SystemServerToServerConfig(systemServer v1.SystemMCPServer, audiences []string, issuer string, credEnv, secretsCred map[string]string) (ServerConfig, []string, error) {
 	fileEnvVars := make(map[string]struct{})
@@ -449,6 +498,11 @@ func SystemServerToServerConfig(systemServer v1.SystemMCPServer, audiences []str
 	startupTimeout := time.Duration(startupTimeoutSeconds) * time.Second
 	if startupTimeout > MaxMCPServerStartupTimeout {
 		return ServerConfig{}, nil, fmt.Errorf("input %d exceeds the max of %s", startupTimeoutSeconds, MaxMCPServerStartupTimeout)
+	}
+
+	resources, err := CoreResourceRequirements(systemServer.Spec.Manifest.Resources)
+	if err != nil {
+		return ServerConfig{}, nil, err
 	}
 
 	serverConfig := ServerConfig{
@@ -470,6 +524,7 @@ func SystemServerToServerConfig(systemServer v1.SystemMCPServer, audiences []str
 		AuditLogMetadata:          fmt.Sprintf("mcpID=%s,mcpServerDisplayName=%s", systemServer.Name, displayName),
 		SystemMCPServer:           true,
 		StartupTimeout:            startupTimeout,
+		Resources:                 resources,
 	}
 
 	var missingRequiredNames []string

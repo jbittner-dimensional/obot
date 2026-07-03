@@ -1,6 +1,7 @@
 package mcpgateway
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,13 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gptscript-ai/gptscript/pkg/hash"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/api"
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/utils"
 	"k8s.io/apimachinery/pkg/fields"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -28,10 +29,9 @@ func NewAuditLogHandler() *AuditLogHandler {
 }
 
 // getOwnServerMCPIDs returns the MCP server IDs for servers that the user owns directly
-// (not through a workspace or catalog). These are servers where:
+// (not through a workspace or catalog). These are single-user servers where:
 // - Spec.UserID == user's ID
-// - Spec.MCPCatalogID == ""
-// - Spec.PowerUserWorkspaceID == ""
+// - Spec.IsSingleUser() == true
 func getOwnServerMCPIDs(req api.Context) ([]string, error) {
 	var mcpServers v1.MCPServerList
 	if err := req.List(&mcpServers, &kclient.ListOptions{
@@ -42,7 +42,7 @@ func getOwnServerMCPIDs(req api.Context) ([]string, error) {
 
 	var mcpIDs []string
 	for _, server := range mcpServers.Items {
-		if server.Spec.MCPCatalogID == "" && server.Spec.PowerUserWorkspaceID == "" {
+		if server.Spec.IsSingleUser() {
 			mcpIDs = append(mcpIDs, server.Name)
 		}
 	}
@@ -81,6 +81,44 @@ type auditLogInput struct {
 	gatewaytypes.MCPAuditLog `json:",inline"`
 	Metadata                 map[string]string `json:"metadata"`
 	Subject                  string            `json:"subject"`
+}
+
+func (a *auditLogInput) UnmarshalJSON(data []byte) error {
+	// This custom unmarshaling logic allows us to accept the old, flat structure for MCP audit logs.
+	type auditLogInputJSON struct {
+		ID                             uint                     `json:"id"`
+		CreatedAt                      time.Time                `json:"createdAt"`
+		SourceType                     types.AuditLogSourceType `json:"sourceType"`
+		UserID                         string                   `json:"userID"`
+		ClientIP                       string                   `json:"clientIP"`
+		ResponseReceived               bool                     `json:"responseReceived"`
+		Encrypted                      bool                     `json:"encrypted"`
+		Metadata                       map[string]string        `json:"metadata"`
+		Subject                        string                   `json:"subject"`
+		gatewaytypes.MCPAuditLogFields `json:",inline"`
+	}
+
+	var in auditLogInputJSON
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	if in.SourceType == "" {
+		in.SourceType = types.AuditLogSourceTypeMCP
+	}
+
+	a.MCPAuditLog = gatewaytypes.MCPAuditLog{
+		ID:         in.ID,
+		CreatedAt:  in.CreatedAt,
+		SourceType: in.SourceType,
+		UserID:     in.UserID,
+		ClientIP:   in.ClientIP,
+		MCPFields:  &in.MCPAuditLogFields,
+		Encrypted:  in.Encrypted,
+	}
+	a.MCPFields.ResponseReceived = in.ResponseReceived
+	a.Metadata = in.Metadata
+	a.Subject = in.Subject
+	return nil
 }
 
 // parseAuditLogOpts parses the query parameters common to ListAuditLogs and ListAuditLogFilterOptions.
@@ -151,7 +189,7 @@ func (h *AuditLogHandler) SubmitAuditLogs(req api.Context) error {
 	}
 
 	// Get the MCP server ID from the token
-	tokenHash := hash.Digest(token)
+	tokenHash := utils.Digest(token)
 	var mcpServers v1.MCPServerList
 	if err := req.List(&mcpServers, &kclient.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("auditLogTokenHash", tokenHash),
@@ -188,10 +226,15 @@ func (h *AuditLogHandler) SubmitAuditLogs(req api.Context) error {
 	}
 
 	for _, auditLog := range auditLogs {
-		if auditLog.MCPID == "" {
-			auditLog.MCPID = auditLog.Metadata["mcpID"]
+		if auditLog.SourceType != "" && auditLog.SourceType != types.AuditLogSourceTypeMCP {
+			return types.NewErrBadRequest("MCP audit log endpoint only accepts sourceType %q", types.AuditLogSourceTypeMCP)
 		}
-		if auditLog.MCPID != mcpServerName {
+		auditLog.NormalizeMCPFields()
+		mcp := auditLog.MCP()
+		if mcp.MCPID == "" {
+			mcp.MCPID = auditLog.Metadata["mcpID"]
+		}
+		if mcp.MCPID != mcpServerName {
 			return types.NewErrForbidden("audit log does not belong to MCP server %q", mcpServerName)
 		}
 		if auditLog.UserID == "" {
@@ -202,14 +245,17 @@ func (h *AuditLogHandler) SubmitAuditLogs(req api.Context) error {
 		if auditLog.UserID == "" && nanobotAgentID != "" {
 			auditLog.UserID = userID
 		}
-		if auditLog.MCPServerCatalogEntryName == "" {
-			auditLog.MCPServerCatalogEntryName = auditLog.Metadata["mcpServerCatalogEntryName"]
+		if mcp.MCPServerCatalogEntryName == "" {
+			mcp.MCPServerCatalogEntryName = auditLog.Metadata["mcpServerCatalogEntryName"]
 		}
-		if auditLog.PowerUserWorkspaceID == "" {
-			auditLog.PowerUserWorkspaceID = auditLog.Metadata["powerUserWorkspaceID"]
+		if mcp.PowerUserWorkspaceID == "" {
+			mcp.PowerUserWorkspaceID = auditLog.Metadata["powerUserWorkspaceID"]
 		}
-		if auditLog.MCPServerDisplayName == "" {
-			auditLog.MCPServerDisplayName = auditLog.Metadata["mcpServerDisplayName"]
+		if mcp.MCPServerDisplayName == "" {
+			mcp.MCPServerDisplayName = auditLog.Metadata["mcpServerDisplayName"]
+		}
+		if err := auditLog.ValidateSourceFields(); err != nil {
+			return types.NewErrBadRequest("invalid audit log source fields: %v", err)
 		}
 
 		req.GatewayClient.LogMCPAuditEntry(auditLog.MCPAuditLog)
@@ -306,17 +352,18 @@ func (h *AuditLogHandler) GetAuditLog(req api.Context) error {
 
 	canAccessFullPayload := req.UserIsAuditor()
 	if !req.UserIsAuditor() {
+		mcp := log.MCP()
 		ownServerMCPIDs, err := getOwnServerMCPIDs(req)
 		if err != nil {
 			return fmt.Errorf("failed to get own server MCPIDs: %w", err)
 		}
 
-		isOwnServer := slices.Contains(ownServerMCPIDs, log.MCPID)
+		isOwnServer := mcp != nil && slices.Contains(ownServerMCPIDs, mcp.MCPID)
 
 		isInWorkspace := false
-		if req.UserIsPowerUser() {
+		if req.UserIsPowerUser() && mcp != nil {
 			workspaceID := system.GetPowerUserWorkspaceID(req.User.GetUID())
-			isInWorkspace = log.PowerUserWorkspaceID == workspaceID
+			isInWorkspace = mcp.PowerUserWorkspaceID == workspaceID
 		}
 
 		// Admins can see all logs.

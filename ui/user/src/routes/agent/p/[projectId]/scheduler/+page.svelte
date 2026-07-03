@@ -11,11 +11,11 @@
 		ScheduledTask
 	} from '$lib/services/nanobot/types';
 	import { PROJECT_LAYOUT_CONTEXT } from '$lib/services/nanobot/types';
-	import { errors, timePreference } from '$lib/stores';
+	import { errors, userDeviceSettings } from '$lib/stores';
 	import { nanobotChat } from '$lib/stores/nanobotChat.svelte';
 	import { goto } from '$lib/url';
 	import ConfirmScheduleToggle from './ConfirmScheduleToggle.svelte';
-	import { EllipsisVertical, Play, Plus, Search, Timer, TimerOff, Trash2 } from 'lucide-svelte';
+	import { EllipsisVertical, Play, Plus, Search, Timer, TimerOff, Trash2 } from '@lucide/svelte';
 	import { getContext } from 'svelte';
 
 	let { data } = $props();
@@ -96,7 +96,7 @@
 			const summary = scheduleSummary(
 				String(taskMeta(task)?.schedule ?? ''),
 				taskMeta(task)?.expiration,
-				timePreference.timeFormat
+				userDeviceSettings.timeFormat
 			).toLowerCase();
 			return (task.name ?? '').toLowerCase().includes(query) || summary.includes(query);
 		});
@@ -273,7 +273,7 @@
 			aria-label="Create schedule"
 			onclick={() => createDialog?.open()}
 		>
-			<Plus class="size-5" />
+			<Plus class="size-5 text-primary-content" />
 		</button>
 	</div>
 
@@ -306,7 +306,7 @@
 							{scheduleSummary(
 								String(taskMeta(task)?.schedule ?? ''),
 								taskMeta(task)?.expiration,
-								timePreference.timeFormat
+								userDeviceSettings.timeFormat
 							)}
 						</td>
 						<td>
@@ -318,7 +318,7 @@
 						</td>
 						<td class="text-right" onclick={(event) => event.stopPropagation()}>
 							<DotDotDot
-								class="icon-button hover:bg-base-200 dark:hover:bg-surface3"
+								class="hover:bg-base-200 dark:hover:bg-base-400"
 								placement="bottom-end"
 								disablePortal
 								classes={{
@@ -331,7 +331,7 @@
 								{#snippet children({ toggle })}
 									<button
 										type="button"
-										class="hover:bg-base-200 dark:hover:bg-surface3 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors"
+										class="hover:bg-base-200 dark:hover:bg-base-400 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors"
 										disabled={mutatingTaskURI === task.uri}
 										onclick={async (event) => {
 											event.preventDefault();
@@ -345,7 +345,7 @@
 									</button>
 									<button
 										type="button"
-										class="hover:bg-base-200 dark:hover:bg-surface3 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors"
+										class="hover:bg-base-200 dark:hover:bg-base-400 flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors"
 										disabled={mutatingTaskURI === task.uri}
 										onclick={async (event) => {
 											event.preventDefault();
@@ -390,7 +390,7 @@
 				{/each}
 			{:else}
 				<tr>
-					<td colspan="4" class="text-base-content/50 text-center text-sm font-light italic">
+					<td colspan="4" class="text-muted-content text-center text-sm font-light italic">
 						{taskQuery.trim() ? 'No schedules found.' : 'No schedules yet.'}
 					</td>
 				</tr>

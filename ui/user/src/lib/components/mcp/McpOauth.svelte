@@ -1,27 +1,26 @@
 <script lang="ts">
 	import { parseErrorContent } from '$lib/errors';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
 		AdminService,
-		ChatService,
+		UserService,
 		type MCPCatalogEntry,
-		type MCPCatalogServer,
-		type Project,
-		type ProjectMCP
+		type MCPCatalogServer
 	} from '$lib/services';
-	import { Info, LoaderCircle } from 'lucide-svelte';
+	import { Info } from '@lucide/svelte';
 	import { onMount } from 'svelte';
 
 	interface Props {
-		entry: MCPCatalogEntry | MCPCatalogServer | ProjectMCP;
+		entry: MCPCatalogEntry | MCPCatalogServer;
 		onAuthenticate?: () => void;
 		error?: string;
-		project?: Project;
 		text?: string;
 		entity?: 'workspace' | 'catalog';
 		id?: string;
 	}
 
-	let { onAuthenticate, error = $bindable(), project, entry, text, entity, id }: Props = $props();
+	// eslint-disable-next-line no-useless-assignment -- bindable prop default is read by the parent via two-way binding
+	let { onAuthenticate, error = $bindable(), entry, text, entity, id }: Props = $props();
 
 	let oauthURL = $state<string>('');
 	let showRefresh = $state(false);
@@ -51,25 +50,16 @@
 		error = '';
 
 		try {
-			if (project) {
-				oauthURL = await ChatService.getProjectMcpServerOauthURL(
-					project.assistantID,
-					project.id,
-					entry.id,
-					{
-						signal: abortController.signal
-					}
-				);
-			} else if ('mcpCatalogID' in entry) {
+			if ('mcpCatalogID' in entry) {
 				oauthURL = await AdminService.getMCPCatalogServerOAuthURL(entry.mcpCatalogID, entry.id, {
 					signal: abortController.signal
 				});
 			} else if (entity === 'workspace' && id) {
-				oauthURL = await ChatService.getWorkspaceMcpServerOauthURL(id, entry.id, {
+				oauthURL = await UserService.getWorkspaceMcpServerOauthURL(id, entry.id, {
 					signal: abortController.signal
 				});
 			} else {
-				oauthURL = await ChatService.getMcpServerOauthURL(entry.id, {
+				oauthURL = await UserService.getMcpServerOauthURL(entry.id, {
 					signal: abortController.signal
 				});
 			}
@@ -108,7 +98,7 @@
 {#if oauthURL}
 	<div class="notification-info flex w-full flex-row justify-between p-3 text-sm font-light">
 		<div class="flex items-center gap-3">
-			<Info class="size-6 flex-shrink-0" />
+			<Info class="size-6 shrink-0" />
 			{#if text}
 				<p>{text}</p>
 			{:else}
@@ -117,7 +107,7 @@
 		</div>
 		{#if showRefresh && loading}
 			<div class="flex items-center gap-2 text-sm font-light">
-				<LoaderCircle class="size-4 animate-spin" />
+				<Loading class="size-4" />
 				Authenticating...
 			</div>
 		{:else}
@@ -126,7 +116,7 @@
 				target="_blank"
 				href={oauthURL}
 				rel="external"
-				class="button-primary text-center text-sm"
+				class="btn btn-primary text-center text-sm"
 				onclick={() => {
 					setTimeout(() => {
 						showRefresh = true;

@@ -14,14 +14,7 @@ check_postgres_active() {
   exit 1
 }
 
-source /obot-tools/.envrc.tools
-export PATH=$TOOLS_VENV_BIN:$PATH
-
-# double echo to remove trailing whitespace
-export OBOT_SERVER_VERSIONS="$(cat <<VERSIONS
-chrome=$(echo $(/opt/google/chrome/chrome --version)),${OBOT_SERVER_VERSIONS}
-VERSIONS
-)"
+source /obot-providers/.envrc.providers
 
 mkdir -p /data/cache
 
@@ -30,10 +23,11 @@ if [ -z "$OBOT_SERVER_DSN" ]; then
 
   # Start PostgreSQL in the background
   echo "Starting PostgreSQL server..."
+
   /usr/bin/docker-entrypoint.sh postgres &
 
   check_postgres_active
-  export OBOT_SERVER_DSN="postgresql://obot:obot@localhost:5432/obot"
+  export OBOT_SERVER_DSN="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:5432/${POSTGRES_DB}"
 fi
 
 exec tini -- obot server

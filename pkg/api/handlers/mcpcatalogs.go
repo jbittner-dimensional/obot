@@ -9,17 +9,17 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/gptscript-ai/go-gptscript"
-	"github.com/gptscript-ai/gptscript/pkg/hash"
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	"github.com/obot-platform/obot/pkg/api"
 	mcpcataloghandler "github.com/obot-platform/obot/pkg/controller/handlers/mcpcatalog"
 	gclient "github.com/obot-platform/obot/pkg/gateway/client"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/utils"
 	"github.com/obot-platform/obot/pkg/validation"
 	"golang.org/x/crypto/bcrypt"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,24 +30,26 @@ import (
 var dnsLabelRegex = regexp.MustCompile("[^a-z0-9-]+")
 
 type MCPCatalogHandler struct {
-	defaultCatalogPath string
-	serverURL          string
-	mcpBackend         string
-	sessionManager     *mcp.SessionManager
-	oauthChecker       MCPOAuthChecker
-	gatewayClient      *gclient.Client
-	acrHelper          *accesscontrolrule.Helper
+	defaultCatalogPath        string
+	serverURL                 string
+	mcpBackend                string
+	sessionManager            *mcp.SessionManager
+	oauthChecker              MCPOAuthChecker
+	gatewayClient             *gclient.Client
+	acrHelper                 *accesscontrolrule.Helper
+	secretBindingAllowedLabel string
 }
 
-func NewMCPCatalogHandler(defaultCatalogPath string, serverURL string, mcpBackend string, sessionManager *mcp.SessionManager, oauthChecker MCPOAuthChecker, gatewayClient *gclient.Client, acrHelper *accesscontrolrule.Helper) *MCPCatalogHandler {
+func NewMCPCatalogHandler(defaultCatalogPath string, serverURL string, mcpBackend string, sessionManager *mcp.SessionManager, oauthChecker MCPOAuthChecker, gatewayClient *gclient.Client, acrHelper *accesscontrolrule.Helper, secretBindingAllowedLabel string) *MCPCatalogHandler {
 	return &MCPCatalogHandler{
-		defaultCatalogPath: defaultCatalogPath,
-		serverURL:          serverURL,
-		mcpBackend:         mcpBackend,
-		sessionManager:     sessionManager,
-		oauthChecker:       oauthChecker,
-		gatewayClient:      gatewayClient,
-		acrHelper:          acrHelper,
+		defaultCatalogPath:        defaultCatalogPath,
+		serverURL:                 serverURL,
+		mcpBackend:                mcpBackend,
+		sessionManager:            sessionManager,
+		oauthChecker:              oauthChecker,
+		gatewayClient:             gatewayClient,
+		acrHelper:                 acrHelper,
+		secretBindingAllowedLabel: secretBindingAllowedLabel,
 	}
 }
 
@@ -70,6 +72,31 @@ func (*MCPCatalogHandler) List(req api.Context) error {
 	return req.Write(types.MCPCatalogList{
 		Items: items,
 	})
+}
+
+// validateEntryScope checks that a catalog entry strictly belongs to the scope indicated by the request path.
+// Use this for mutating operations (update, delete) where cross-scope access should not be allowed.
+func validateEntryScope(entry v1.MCPServerCatalogEntry, catalogName, workspaceID string) error {
+	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
+		return types.NewErrBadRequest("entry does not belong to catalog")
+	}
+	if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
+		return types.NewErrBadRequest("entry does not belong to workspace")
+	}
+	return nil
+}
+
+// validateEntryVisibleFromScope checks that a catalog entry is visible from the scope indicated by the request path.
+// Unlike validateEntryScope, workspace-scoped routes also allow global catalog entries (MCPCatalogName set)
+// so PowerUserPlus users can read and deploy servers from global catalog entries into their workspace.
+func validateEntryVisibleFromScope(entry v1.MCPServerCatalogEntry, catalogName, workspaceID string) error {
+	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
+		return types.NewErrBadRequest("entry does not belong to catalog")
+	}
+	if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID && entry.Spec.MCPCatalogName == "" {
+		return types.NewErrBadRequest("entry does not belong to workspace")
+	}
+	return nil
 }
 
 // Get returns a specific catalog by ID.
@@ -124,12 +151,12 @@ func (h *MCPCatalogHandler) Update(req api.Context) error {
 	}
 
 	// Reveal the existing single credential that holds all source-URL tokens.
-	existingCred, err := req.GPTClient.RevealCredential(req.Context(), []string{catalog.Name}, mcpcataloghandler.CatalogCredentialToolName)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	existingCred, err := req.GatewayClient.RevealCredential(req.Context(), []string{catalog.Name}, mcpcataloghandler.CatalogCredentialToolName)
+	if err != nil && !errors.As(err, &gclient.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to reveal catalog credentials: %w", err)
 	}
 
-	newTokens := mergeCatalogTokens(manifest.SourceURLs, manifest.SourceURLCredentials, existingCred.Env)
+	newTokens := mergeCatalogTokens(manifest.SourceURLs, manifest.SourceURLCredentials, existingCred.Secrets)
 
 	catalog.Spec.SourceURLs = manifest.SourceURLs
 
@@ -137,7 +164,7 @@ func (h *MCPCatalogHandler) Update(req api.Context) error {
 		return fmt.Errorf("failed to update catalog: %w", err)
 	}
 
-	if err := storeCatalogTokens(req, catalog.Name, newTokens, existingCred.Env); err != nil {
+	if err := storeCatalogTokens(req, catalog.Name, newTokens, existingCred.Secrets); err != nil {
 		return err
 	}
 
@@ -183,7 +210,7 @@ func (h *MCPCatalogHandler) ListEntries(req api.Context) error {
 	if (req.UserIsAdmin() || req.UserIsAuditor()) && req.URL.Query().Get("all") == "true" {
 		entries := make([]types.MCPServerCatalogEntry, 0, len(list.Items))
 		for _, entry := range list.Items {
-			entries = append(entries, ConvertMCPServerCatalogEntryWithWorkspace(entry, workspaceID, powerUserID))
+			entries = append(entries, ConvertMCPServerCatalogEntryWithWorkspace(entry, workspaceID, powerUserID, h.serverURL))
 		}
 		return req.Write(types.MCPServerCatalogEntryList{Items: entries})
 	}
@@ -212,7 +239,7 @@ func (h *MCPCatalogHandler) ListEntries(req api.Context) error {
 			if !req.UserIsAdmin() && entryRequiresStaticOAuthCreds(entry) {
 				continue
 			}
-			entries = append(entries, ConvertMCPServerCatalogEntryWithWorkspace(entry, workspaceID, powerUserID))
+			entries = append(entries, ConvertMCPServerCatalogEntryWithWorkspace(entry, workspaceID, powerUserID, h.serverURL))
 		}
 	}
 
@@ -243,11 +270,8 @@ func (h *MCPCatalogHandler) GetEntry(req api.Context) error {
 		return fmt.Errorf("failed to get entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryVisibleFromScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
 
 	// For workspace entries, include powerUserId in the response
@@ -256,10 +280,10 @@ func (h *MCPCatalogHandler) GetEntry(req api.Context) error {
 		if err := req.Get(&workspace, workspaceID); err != nil {
 			return fmt.Errorf("failed to get workspace for powerUserId: %w", err)
 		}
-		return req.Write(ConvertMCPServerCatalogEntryWithWorkspace(entry, workspaceID, workspace.Spec.UserID))
+		return req.Write(ConvertMCPServerCatalogEntryWithWorkspace(entry, workspaceID, workspace.Spec.UserID, h.serverURL))
 	}
 
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 // CreateEntry creates a new entry for a catalog or workspace.
@@ -284,17 +308,21 @@ func (h *MCPCatalogHandler) CreateEntry(req api.Context) error {
 	if err := req.Read(&manifest); err != nil {
 		return types.NewErrBadRequest("failed to read entry manifest: %v", err)
 	}
+	if manifest.ServerUserType == "" {
+		manifest.ServerUserType = types.ServerUserTypeSingleUser
+	}
 	// Handle composite catalog entries
 	if manifest.Runtime == types.RuntimeComposite && manifest.CompositeConfig != nil {
 		if err := h.populateComponentManifests(req, &manifest, catalogName, workspaceID); err != nil {
 			return err
 		}
 	}
-	if err := validation.ValidateCatalogEntryManifest(manifest); err != nil {
+	if err := validation.ValidateCatalogEntryManifest(req.Context(), manifest, false, ValidationOptionsWithResourceMaximums(h.sessionManager)); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
-	// UI-created catalog entries are never git-managed, so secretBinding is forbidden.
-	if err := validation.ValidateSecretBindingsCatalogEntry(manifest, false, h.mcpBackend); err != nil {
+	// UI-created catalog entries are never git-managed, but multi-user catalog
+	// entries may still define secretBinding as part of their shared template.
+	if err := validation.ValidateSecretBindingsCatalogEntry(manifest, false, req.UserIsAdmin(), h.mcpBackend); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 	if err := validation.ValidateTemplateReferencesCatalogEntry(manifest); err != nil {
@@ -327,7 +355,7 @@ func (h *MCPCatalogHandler) CreateEntry(req api.Context) error {
 		return fmt.Errorf("failed to create entry: %w", err)
 	}
 
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 func (h *MCPCatalogHandler) UpdateEntry(req api.Context) error {
@@ -353,11 +381,8 @@ func (h *MCPCatalogHandler) UpdateEntry(req api.Context) error {
 		return fmt.Errorf("failed to get entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
 
 	if !entry.Spec.Editable {
@@ -368,12 +393,17 @@ func (h *MCPCatalogHandler) UpdateEntry(req api.Context) error {
 	if err := req.Read(&manifest); err != nil {
 		return types.NewErrBadRequest("failed to read entry manifest: %v", err)
 	}
-	if err := validation.ValidateCatalogEntryManifest(manifest); err != nil {
+	if manifest.ServerUserType == "" {
+		manifest.ServerUserType = types.ServerUserTypeSingleUser
+	}
+	if err := validation.ValidateCatalogEntryManifest(req.Context(), manifest, false, ValidationOptionsWithResourceMaximums(h.sessionManager)); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 	// UI-updated catalog entries are never git-managed at this call site. The
 	// git-sync controller reconciles git-managed entries through a separate path.
-	if err := validation.ValidateSecretBindingsCatalogEntry(manifest, false, h.mcpBackend); err != nil {
+	// Multi-user catalog entries may still define secretBinding as part of their
+	// shared template.
+	if err := validation.ValidateSecretBindingsCatalogEntry(manifest, false, req.UserIsAdmin(), h.mcpBackend); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 	if err := validation.ValidateTemplateReferencesCatalogEntry(manifest); err != nil {
@@ -390,7 +420,7 @@ func (h *MCPCatalogHandler) UpdateEntry(req api.Context) error {
 		return fmt.Errorf("failed to update entry: %w", err)
 	}
 
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 func (h *MCPCatalogHandler) DeleteEntry(req api.Context) error {
@@ -416,11 +446,8 @@ func (h *MCPCatalogHandler) DeleteEntry(req api.Context) error {
 		return fmt.Errorf("failed to get entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
 
 	if !entry.Spec.Editable {
@@ -467,18 +494,19 @@ func (h *MCPCatalogHandler) AdminListServersForEntryInCatalog(req api.Context) e
 		}
 
 		var credCtx string
-		if server.Spec.MCPCatalogID != "" {
+		if server.Spec.IsCatalogServer() {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name)
+		} else if server.Spec.IsPowerUserWorkspaceServer() {
+			credCtx = fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name)
 		} else {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name)
 		}
-
-		cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
-		if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
+		if err != nil && !errors.As(err, &gclient.CredentialNotFoundError{}) {
 			return fmt.Errorf("failed to find credential: %w", err)
 		}
 
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, h.secretBindingAllowedLabel)
 		if err != nil {
 			return fmt.Errorf("failed to resolve secret bindings: %w", err)
 		}
@@ -490,7 +518,7 @@ func (h *MCPCatalogHandler) AdminListServersForEntryInCatalog(req api.Context) e
 
 		var components []types.MCPServer
 		if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-			components, err = resolveCompositeComponents(req, server)
+			components, err = resolveCompositeComponents(req, server, h.secretBindingAllowedLabel)
 			if err != nil {
 				return err
 			}
@@ -551,18 +579,19 @@ func (h *MCPCatalogHandler) AdminListServersForAllEntriesInCatalog(req api.Conte
 	var items []types.MCPServer
 	for _, server := range filteredServers {
 		var credCtx string
-		if server.Spec.MCPCatalogID != "" {
+		if server.Spec.IsCatalogServer() {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name)
+		} else if server.Spec.IsPowerUserWorkspaceServer() {
+			credCtx = fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name)
 		} else {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name)
 		}
-
-		cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
-		if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
+		if err != nil && !errors.As(err, &gclient.CredentialNotFoundError{}) {
 			return fmt.Errorf("failed to find credential: %w", err)
 		}
 
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, h.secretBindingAllowedLabel)
 		if err != nil {
 			return fmt.Errorf("failed to resolve secret bindings: %w", err)
 		}
@@ -574,7 +603,7 @@ func (h *MCPCatalogHandler) AdminListServersForAllEntriesInCatalog(req api.Conte
 
 		var components []types.MCPServer
 		if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-			components, err = resolveCompositeComponents(req, server)
+			components, err = resolveCompositeComponents(req, server, h.secretBindingAllowedLabel)
 			if err != nil {
 				return err
 			}
@@ -609,11 +638,8 @@ func (h *MCPCatalogHandler) ListServersForEntry(req api.Context) error {
 		return fmt.Errorf("failed to get entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryVisibleFromScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
 
 	var list v1.MCPServerList
@@ -631,19 +657,19 @@ func (h *MCPCatalogHandler) ListServersForEntry(req api.Context) error {
 		}
 
 		var credCtx string
-		if server.Spec.MCPCatalogID != "" {
+		if server.Spec.IsCatalogServer() {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name)
-		} else if server.Spec.PowerUserWorkspaceID != "" {
+		} else if server.Spec.IsPowerUserWorkspaceServer() {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name)
 		} else {
 			credCtx = fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name)
 		}
-		cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
-		if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+		cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
+		if err != nil && !errors.As(err, &gclient.CredentialNotFoundError{}) {
 			return fmt.Errorf("failed to find credential: %w", err)
 		}
 
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, h.secretBindingAllowedLabel)
 		if err != nil {
 			return fmt.Errorf("failed to resolve secret bindings: %w", err)
 		}
@@ -655,7 +681,7 @@ func (h *MCPCatalogHandler) ListServersForEntry(req api.Context) error {
 
 		var components []types.MCPServer
 		if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-			components, err = resolveCompositeComponents(req, server)
+			components, err = resolveCompositeComponents(req, server, h.secretBindingAllowedLabel)
 			if err != nil {
 				return fmt.Errorf("failed to resolve composite components: %w", err)
 			}
@@ -690,11 +716,8 @@ func (h *MCPCatalogHandler) GetServerFromEntry(req api.Context) error {
 		return fmt.Errorf("failed to get entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryVisibleFromScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
 
 	var server v1.MCPServer
@@ -703,20 +726,19 @@ func (h *MCPCatalogHandler) GetServerFromEntry(req api.Context) error {
 	}
 
 	var credCtx string
-	if server.Spec.MCPCatalogID != "" {
+	if server.Spec.IsCatalogServer() {
 		credCtx = fmt.Sprintf("%s-%s", server.Spec.MCPCatalogID, server.Name)
-	} else if server.Spec.PowerUserWorkspaceID != "" {
+	} else if server.Spec.IsPowerUserWorkspaceServer() {
 		credCtx = fmt.Sprintf("%s-%s", server.Spec.PowerUserWorkspaceID, server.Name)
 	} else {
 		credCtx = fmt.Sprintf("%s-%s", server.Spec.UserID, server.Name)
 	}
-
-	cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
-	if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credCtx}, server.Name)
+	if err != nil && !errors.As(err, &gclient.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to find credential: %w", err)
 	}
 
-	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Env)
+	mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, cred.Secrets, h.secretBindingAllowedLabel)
 	if err != nil {
 		return fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
@@ -728,7 +750,7 @@ func (h *MCPCatalogHandler) GetServerFromEntry(req api.Context) error {
 
 	var components []types.MCPServer
 	if server.Spec.Manifest.Runtime == types.RuntimeComposite {
-		components, err = resolveCompositeComponents(req, server)
+		components, err = resolveCompositeComponents(req, server, h.secretBindingAllowedLabel)
 		if err != nil {
 			log.Warnf("failed to resolve composite components for catalog server %s: %v", server.Name, err)
 			return err
@@ -769,13 +791,9 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 		return fmt.Errorf("failed to get catalog entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryVisibleFromScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
-
 	if !dryRun && !entry.Spec.Editable {
 		return types.NewErrBadRequest("entry is not editable")
 	}
@@ -799,10 +817,11 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 	}
 	server, serverConfig, err := tempServerAndConfig(
 		req.Context(),
-		req.GPTClient,
+		req.GatewayClient,
 		req.Storage,
 		req.LocalK8sClient,
 		req.ObotNamespace,
+		h.secretBindingAllowedLabel,
 		entry.Namespace,
 		catalogName,
 		entry.Spec.Manifest,
@@ -839,7 +858,7 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 	entry.Spec.Manifest.ToolPreview = toolPreviews
 	if dryRun {
 		// Don't update the entry, just return the entry with the new tool set
-		return req.Write(ConvertMCPServerCatalogEntry(entry))
+		return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 	}
 
 	if err := req.Update(&entry); err != nil {
@@ -853,7 +872,7 @@ func (h *MCPCatalogHandler) GenerateToolPreviews(req api.Context) error {
 	}
 
 	// Return the updated catalog entry
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 func (h *MCPCatalogHandler) generateCompositeToolPreviews(req api.Context, entry v1.MCPServerCatalogEntry, dryRun bool) error {
@@ -889,12 +908,12 @@ func (h *MCPCatalogHandler) generateCompositeToolPreviews(req api.Context, entry
 				return fmt.Errorf("failed to get MCP server %q: %w", componentEntry.MCPServerID, err)
 			}
 
-			serverConfig, err := serverConfigForAction(req, mcpServer)
+			serverConfig, _, err := serverConfigForAction(req, mcpServer, h.secretBindingAllowedLabel, false)
 			if err != nil {
 				return fmt.Errorf("failed to build server configuration for MCP server %q: %w", mcpServer.Name, err)
 			}
 
-			tools, err := toolsForServer(req.Context(), h.sessionManager, mcpServer, serverConfig, nil)
+			tools, err := toolsForServer(req.Context(), h.sessionManager, mcpServer, serverConfig)
 			if err != nil {
 				return fmt.Errorf("failed to list tools for MCP server %q: %w", mcpServer.Name, err)
 			}
@@ -923,10 +942,11 @@ func (h *MCPCatalogHandler) generateCompositeToolPreviews(req api.Context, entry
 
 		server, serverConfig, err := tempServerAndConfig(
 			req.Context(),
-			req.GPTClient,
+			req.GatewayClient,
 			req.Storage,
 			req.LocalK8sClient,
 			req.ObotNamespace,
+			h.secretBindingAllowedLabel,
 			entry.Namespace,
 			catalogName,
 			componentEntry.Manifest,
@@ -975,7 +995,7 @@ func (h *MCPCatalogHandler) generateCompositeToolPreviews(req api.Context, entry
 	entry.Spec.Manifest.ToolPreview = compositeToolPreviews
 	if dryRun {
 		// Don't update the entry, just return the entry with the new tool set
-		return req.Write(ConvertMCPServerCatalogEntry(entry))
+		return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 	}
 
 	if err := req.Update(&entry); err != nil {
@@ -989,7 +1009,7 @@ func (h *MCPCatalogHandler) generateCompositeToolPreviews(req api.Context, entry
 	}
 
 	// Return the updated catalog entry
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 func (h *MCPCatalogHandler) GenerateToolPreviewsOAuthURL(req api.Context) error {
@@ -1022,11 +1042,8 @@ func (h *MCPCatalogHandler) GenerateToolPreviewsOAuthURL(req api.Context) error 
 		return fmt.Errorf("failed to get catalog entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryVisibleFromScope(entry, catalogName, workspaceID); err != nil {
+		return err
 	}
 
 	if !entry.Spec.Editable && !dryRun {
@@ -1055,7 +1072,7 @@ func (h *MCPCatalogHandler) GenerateToolPreviewsOAuthURL(req api.Context) error 
 	if catalogName == "" {
 		catalogName = entry.Spec.PowerUserWorkspaceID
 	}
-	server, serverConfig, err := tempServerAndConfig(req.Context(), req.GPTClient, req.Storage, req.LocalK8sClient, req.ObotNamespace, entry.Namespace, catalogName, entry.Spec.Manifest, configRequest.Config, configRequest.URL, h.serverURL)
+	server, serverConfig, err := tempServerAndConfig(req.Context(), req.GatewayClient, req.Storage, req.LocalK8sClient, req.ObotNamespace, h.secretBindingAllowedLabel, entry.Namespace, catalogName, entry.Spec.Manifest, configRequest.Config, configRequest.URL, h.serverURL)
 	if err != nil {
 		return types.NewErrBadRequest("failed to create temporary server and config: %v", err)
 	}
@@ -1142,10 +1159,11 @@ func (h *MCPCatalogHandler) GenerateComponentToolPreviews(req api.Context) error
 	// Use the manifest snapshot embedded in the composite entry for this component.
 	server, serverConfig, err := tempServerAndConfig(
 		req.Context(),
-		req.GPTClient,
+		req.GatewayClient,
 		req.Storage,
 		req.LocalK8sClient,
 		req.ObotNamespace,
+		h.secretBindingAllowedLabel,
 		composite.Namespace,
 		catalogName,
 		component.Manifest,
@@ -1193,7 +1211,7 @@ func (h *MCPCatalogHandler) GenerateComponentToolPreviews(req api.Context) error
 	}
 	entry.Spec.Manifest.ToolPreview = toolPreviews
 
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 // GenerateComponentToolPreviewsOAuthURL returns an OAuth URL for a single component of a
@@ -1266,10 +1284,11 @@ func (h *MCPCatalogHandler) GenerateComponentToolPreviewsOAuthURL(req api.Contex
 
 	server, serverConfig, err := tempServerAndConfig(
 		req.Context(),
-		req.GPTClient,
+		req.GatewayClient,
 		req.Storage,
 		req.LocalK8sClient,
 		req.ObotNamespace,
+		h.secretBindingAllowedLabel,
 		composite.Namespace,
 		catalogName,
 		component.Manifest,
@@ -1349,10 +1368,11 @@ func (h *MCPCatalogHandler) generateCompositeOAuthURLs(req api.Context, entry v1
 
 		server, serverConfig, err := tempServerAndConfig(
 			req.Context(),
-			req.GPTClient,
+			req.GatewayClient,
 			req.Storage,
 			req.LocalK8sClient,
 			req.ObotNamespace,
+			h.secretBindingAllowedLabel,
 			entry.Namespace,
 			catalogName,
 			componentEntry.Manifest,
@@ -1381,7 +1401,7 @@ func (h *MCPCatalogHandler) generateCompositeOAuthURLs(req api.Context, entry v1
 	return req.Write(oauthURLs)
 }
 
-func tempServerAndConfig(ctx context.Context, gptClient *gptscript.GPTScript, client client.Client, localK8sClient client.Client, obotNamespace, namespace, catalogName string, entryManifest types.MCPServerCatalogEntryManifest, config map[string]string, url, baseURL string) (v1.MCPServer, mcp.ServerConfig, error) {
+func tempServerAndConfig(ctx context.Context, gatewayClient *gclient.Client, client client.Client, localK8sClient client.Client, obotNamespace, secretBindingAllowedLabel, namespace, catalogName string, entryManifest types.MCPServerCatalogEntryManifest, config map[string]string, url, baseURL string) (v1.MCPServer, mcp.ServerConfig, error) {
 	// Convert catalog entry to server manifest
 	serverManifest, err := types.MapCatalogEntryToServer(entryManifest, url, false)
 	if err != nil {
@@ -1391,13 +1411,13 @@ func tempServerAndConfig(ctx context.Context, gptClient *gptscript.GPTScript, cl
 	// Merge any secretBinding-resolved values into the user-supplied
 	// config so URL-template substitution and ServerToServerConfig see
 	// them. The caller's config map is not mutated.
-	config, err = mcp.MergeBoundCreds(ctx, localK8sClient, obotNamespace, serverManifest.Env, serverManifest.RemoteConfig, config)
+	config, err = mcp.MergeBoundCreds(ctx, localK8sClient, obotNamespace, serverManifest.Env, serverManifest.RemoteConfig, config, secretBindingAllowedLabel)
 	if err != nil {
 		return v1.MCPServer{}, mcp.ServerConfig{}, fmt.Errorf("failed to resolve secret bindings: %w", err)
 	}
 
 	// Create temporary MCPServer object to use existing conversion logic
-	tempName := "tool-preview-" + hash.Digest(serverManifest)[:16]
+	tempName := "tool-preview-" + utils.Digest(serverManifest)[:16]
 	tempMCPServer := v1.MCPServer{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: tempName,
@@ -1419,11 +1439,10 @@ func tempServerAndConfig(ctx context.Context, gptClient *gptscript.GPTScript, cl
 		"TOKEN_EXCHANGE_CLIENT_ID":     fmt.Sprintf("%s:%s", namespace, clientID),
 		"TOKEN_EXCHANGE_CLIENT_SECRET": clientSecret,
 	}
-	if err := gptClient.CreateCredential(ctx, gptscript.Credential{
-		Context:  tempMCPServer.Name,
-		ToolName: tempMCPServer.Name,
-		Type:     gptscript.CredentialTypeTool,
-		Env:      tokenExchangeEnv,
+	if err := gatewayClient.UpsertCredential(ctx, gatewaytypes.Credential{
+		Context: tempMCPServer.Name,
+		Name:    tempMCPServer.Name,
+		Secrets: tokenExchangeEnv,
 	}); err != nil {
 		return v1.MCPServer{}, mcp.ServerConfig{}, fmt.Errorf("failed to create credential: %w", err)
 	}
@@ -1497,14 +1516,14 @@ func (h *MCPCatalogHandler) ListCategoriesForCatalog(req api.Context) error {
 // revealCatalogTokens returns the Env map from the single credential that stores
 // all source-URL tokens for a catalog. Returns an empty map if no credential exists.
 func revealCatalogTokens(req api.Context, catalogName string) (map[string]string, error) {
-	cred, err := req.GPTClient.RevealCredential(req.Context(), []string{catalogName}, mcpcataloghandler.CatalogCredentialToolName)
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{catalogName}, mcpcataloghandler.CatalogCredentialToolName)
 	if err != nil {
-		if errors.As(err, &gptscript.ErrNotFound{}) {
+		if errors.As(err, &gclient.CredentialNotFoundError{}) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to reveal credentials for catalog %s: %w", catalogName, err)
 	}
-	return cred.Env, nil
+	return cred.Secrets, nil
 }
 
 func convertMCPCatalog(catalog v1.MCPCatalog, tokenEnv map[string]string) types.MCPCatalog {
@@ -1569,7 +1588,7 @@ func (h *MCPCatalogHandler) populateComponentManifests(req api.Context, manifest
 			}
 
 			// Verify this is actually a multi-user server
-			if server.Spec.MCPCatalogID == "" && server.Spec.PowerUserWorkspaceID == "" {
+			if server.Spec.IsSingleUser() {
 				return types.NewErrBadRequest("server %s is not a multi-user server", component.MCPServerID)
 			}
 
@@ -1599,6 +1618,10 @@ func (h *MCPCatalogHandler) populateComponentManifests(req api.Context, manifest
 			}
 			if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
 				return types.NewErrBadRequest("component entry %s does not belong to workspace %s", component.CatalogEntryID, workspaceID)
+			}
+
+			if entry.Spec.Manifest.ServerUserType == types.ServerUserTypeMultiUser {
+				return types.NewErrBadRequest("multi-user catalog entry %s cannot be included in a composite server; use the multi-user MCP server instead", component.CatalogEntryID)
 			}
 
 			// Reject remote entries with static OAuth from being included in composites
@@ -1633,6 +1656,7 @@ func convertServerManifestToCatalogManifest(serverManifest types.MCPServerManife
 		Env:              serverManifest.Env,
 		ToolPreview:      serverManifest.ToolPreview,
 		MultiUserConfig:  serverManifest.MultiUserConfig,
+		Resources:        serverManifest.Resources,
 	}
 
 	// Convert runtime-specific configs
@@ -1712,13 +1736,17 @@ func (h *MCPCatalogHandler) RefreshCompositeComponents(req api.Context) error {
 		return err
 	}
 
+	if entry.Spec.Manifest.ServerUserType == "" {
+		entry.Spec.Manifest.ServerUserType = types.ServerUserTypeSingleUser
+	}
+
 	// Validate the refreshed manifest to ensure it's still valid
-	if err := validation.ValidateCatalogEntryManifest(entry.Spec.Manifest); err != nil {
+	entryGitManaged := entry.IsGitManaged()
+	if err := validation.ValidateCatalogEntryManifest(req.Context(), entry.Spec.Manifest, entryGitManaged, ValidationOptionsWithResourceMaximums(h.sessionManager)); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 	// Preserve the git-managed status of the original entry when re-validating.
-	entryGitManaged := entry.IsGitManaged()
-	if err := validation.ValidateSecretBindingsCatalogEntry(entry.Spec.Manifest, entryGitManaged, h.mcpBackend); err != nil {
+	if err := validation.ValidateSecretBindingsCatalogEntry(entry.Spec.Manifest, entryGitManaged, req.UserIsAdmin(), h.mcpBackend); err != nil {
 		return types.NewErrBadRequest("failed to validate entry manifest: %v", err)
 	}
 	if err := validation.ValidateTemplateReferencesCatalogEntry(entry.Spec.Manifest); err != nil {
@@ -1730,7 +1758,7 @@ func (h *MCPCatalogHandler) RefreshCompositeComponents(req api.Context) error {
 		return fmt.Errorf("failed to update entry: %w", err)
 	}
 
-	return req.Write(ConvertMCPServerCatalogEntry(entry))
+	return req.Write(ConvertMCPServerCatalogEntry(entry, h.serverURL))
 }
 
 // entryRequiresStaticOAuthCreds checks if a catalog entry requires OAuth credentials
@@ -1769,11 +1797,8 @@ func verifyOAuthCredentialAccess(req api.Context, catalogName, workspaceID, entr
 		return nil, fmt.Errorf("failed to get entry: %w", err)
 	}
 
-	// Verify entry belongs to the requested scope
-	if catalogName != "" && entry.Spec.MCPCatalogName != catalogName {
-		return nil, types.NewErrBadRequest("entry does not belong to catalog")
-	} else if workspaceID != "" && entry.Spec.PowerUserWorkspaceID != workspaceID {
-		return nil, types.NewErrBadRequest("entry does not belong to workspace")
+	if err := validateEntryScope(entry, catalogName, workspaceID); err != nil {
+		return nil, err
 	}
 
 	// Check if the entry requires static OAuth
@@ -1799,12 +1824,12 @@ func (h *MCPCatalogHandler) GetOAuthCredentials(req api.Context) error {
 
 	// Check if credentials exist
 	credName := system.MCPOAuthCredentialName(entry.Name)
-	cred, err := req.GPTClient.RevealCredential(req.Context(), []string{credName}, "oauth")
+	cred, err := req.GatewayClient.RevealCredential(req.Context(), []string{credName}, "oauth")
 	configured := err == nil
 
 	var clientID string
 	if configured {
-		clientID = cred.Env["CLIENT_ID"]
+		clientID = cred.Secrets["CLIENT_ID"]
 	}
 
 	return req.Write(types.MCPServerOAuthCredentialStatus{
@@ -1833,7 +1858,7 @@ func (h *MCPCatalogHandler) SetOAuthCredentials(req api.Context) error {
 
 	// Check if credentials already exist
 	credName := system.MCPOAuthCredentialName(entry.Name)
-	_, err = req.GPTClient.RevealCredential(req.Context(), []string{credName}, "oauth")
+	_, err = req.GatewayClient.RevealCredential(req.Context(), []string{credName}, "oauth")
 	credentialsExist := err == nil
 
 	var clientID, clientSecret string
@@ -1855,16 +1880,15 @@ func (h *MCPCatalogHandler) SetOAuthCredentials(req api.Context) error {
 	clientSecret = trimmedClientSecret
 
 	// Store new credential
-	cred := gptscript.Credential{
-		Context:  credName,
-		ToolName: "oauth",
-		Type:     gptscript.CredentialTypeTool,
-		Env: map[string]string{
+	cred := gatewaytypes.Credential{
+		Context: credName,
+		Name:    "oauth",
+		Secrets: map[string]string{
 			"CLIENT_ID":     clientID,
 			"CLIENT_SECRET": clientSecret,
 		},
 	}
-	if err := req.GPTClient.CreateCredential(req.Context(), cred); err != nil {
+	if err := req.GatewayClient.UpsertCredential(req.Context(), cred); err != nil {
 		return fmt.Errorf("failed to create OAuth credential: %w", err)
 	}
 
@@ -1897,11 +1921,9 @@ func (h *MCPCatalogHandler) DeleteOAuthCredentials(req api.Context) error {
 	}
 
 	credName := system.MCPOAuthCredentialName(entry.Name)
-	if err := req.GPTClient.DeleteCredential(req.Context(), credName, "oauth"); err != nil {
-		var notFound gptscript.ErrNotFound
-		if !errors.As(err, &notFound) {
-			return err
-		}
+	deleted, err := req.GatewayClient.DeleteCredential(req.Context(), credName, "oauth")
+	if err != nil {
+		return err
 	}
 
 	// Best-effort cleanup of per-user OAuth tokens associated with this catalog entry.
@@ -1925,5 +1947,5 @@ func (h *MCPCatalogHandler) DeleteOAuthCredentials(req api.Context) error {
 		return fmt.Errorf("failed to trigger reconciliation: %w", err)
 	}
 
-	return req.Write(map[string]bool{"deleted": true})
+	return req.Write(map[string]bool{"deleted": deleted})
 }

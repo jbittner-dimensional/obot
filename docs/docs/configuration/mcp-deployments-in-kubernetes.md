@@ -47,17 +47,26 @@ The values that are configurable, and how to change them, follow.
 #### Configurable Values
 
 - Affinity and Tolerations: can be set using the `.mcpServerDefaults.affinity` and `.mcpServerDefaults.tolerations` in Helm, or via the admin UI if not set in Helm values
-- Resources: the default value is a memory request of `400Mi` with no memory limit or CPU requests/limits. This can be set in Helm using the `.mcpServerDefaults.resources` value, or via the Admin UI if not set in Helm values.
-- Image: the default value is `ghcr.io/obot-platform/mcp-images/stdio-wrapper:v0.20.5` and it can be changed by setting the Helm value `.config.OBOT_SERVER_MCPBASE_IMAGE`.
+- Resources: the default value is a CPU request of `10m` and a memory request of `200Mi`, with no limits. Nanobot agent-backed MCP servers use a `400Mi` default memory request, and remote/composite servers use a `100Mi` default memory request. If resource maximums are configured and one of these built-in default requests is higher than the maximum, Obot uses the maximum as the default request instead. Resource defaults can be set globally in Helm using the `.mcpServerDefaults.resources` value, or via the Admin UI if not set in Helm values. Individual catalog entries can also override CPU and memory requests and limits with a `resources` field; see [MCP Server GitOps](./mcp-server-gitops.md#resource-requirements).
+- Image: the default value is `ghcr.io/obot-platform/mcp-images/stdio-wrapper:v0.24.0` and it can be changed by setting the Helm value `.config.OBOT_SERVER_MCPBASE_IMAGE`.
 - RuntimeClassName: can be set using `.mcpServerDefaults.runtimeClassName` in Helm, or via the admin UI if not set in Helm values. See [RuntimeClass](#runtimeclass) for details.
+- ImagePullSecrets: private registry credentials can be configured with static Helm `mcpImagePullSecrets` or managed image pull secrets in the admin UI. See [Image Pull Secrets](./image-pull-secrets.md).
 
 #### A note on Affinity, Tolerations, and Resources
 
-The configuration for affinity, tolerations, and resources applies to all MCP server Deployments across Obot.
-It cannot be customized for individual MCP server Deployments.
-When this configuration value changes, it will only affect new Deployments (or restarted existing Deployments)
+The configuration for affinity and tolerations applies to all MCP server Deployments across Obot and cannot be customized for individual MCP server Deployments.
+Resource requests and limits can be configured globally, and catalog entries can override individual CPU and memory requests or limits for servers created from that entry.
+Administrators can also set maximum allowed resource values for MCP server Deployments. These maximums are enforced when MCP server or catalog entry manifests are created or changed, when Obot creates an MCP server from a catalog entry at connection time, and when Kubernetes settings are updated through the API. Existing MCP servers that already exceed the configured maximums can still be connected to and started, but configuration changes to those servers are blocked until the resources are lowered below the maximums. Maximums also cap Obot's built-in fallback CPU and memory requests when no explicit resource defaults are configured.
+When configuration changes, it will only affect new Deployments (or restarted existing Deployments)
 from that point forward. The admin can use the UI to manually apply this configuration change to existing MCP server
 Deployments as desired.
+
+| Helm value | Environment variable | Description |
+|------------|----------------------|-------------|
+| `.mcpServerDefaults.maxCPURequest` | `OBOT_SERVER_MCPK8S_MAX_CPUREQUEST` | Maximum allowed CPU request |
+| `.mcpServerDefaults.maxCPULimit` | `OBOT_SERVER_MCPK8S_MAX_CPULIMIT` | Maximum allowed CPU limit |
+| `.mcpServerDefaults.maxMemoryRequest` | `OBOT_SERVER_MCPK8S_MAX_MEMORY_REQUEST` | Maximum allowed memory request |
+| `.mcpServerDefaults.maxMemoryLimit` | `OBOT_SERVER_MCPK8S_MAX_MEMORY_LIMIT` | Maximum allowed memory limit |
 
 ### RuntimeClass
 
@@ -177,6 +186,10 @@ Enabling the NetworkPolicy is recommended for production deployments to prevent 
 If your MCP servers need to access internal Kubernetes services or private network resources, you will need to either disable the NetworkPolicy or create additional NetworkPolicy rules to allow specific traffic.
 :::
 
+:::note Scope: MCP server pods only
+This NetworkPolicy (`mcp-egress-restrictions`) applies to the **MCP server pods** in the MCP namespace. It does **not** restrict egress from the Obot server pod itself, which makes its own outbound connections as part of normal operation. Restricting the Obot server's own egress is left to the operator; see [Restricting Obot Server Egress](/installation/kubernetes-deployment/#restricting-obot-server-egress).
+:::
+
 ### Pod Security Admission
 
 Obot supports Pod Security Admission (PSA) configuration for the MCP namespace to enforce Kubernetes Pod Security Standards. PSA provides a way to enforce security policies on pods at the namespace level.
@@ -267,3 +280,14 @@ PSA can also be configured via environment variables:
 
 Obot will create a Secret to contain the user-provided configuration values for the MCP server.
 Any configuration values that were marked as files will be in a separate Secret that is mounted in the `/files` directory in the container.
+
+### Image Pull Secrets
+
+Obot can attach Kubernetes image pull secrets to every MCP server Deployment. This is useful when MCP server images are stored in private registries.
+
+There are two modes:
+
+- Static Helm `mcpImagePullSecrets`, where Helm creates the Docker config JSON secrets and Obot uses those secret names.
+- Managed image pull secrets, where admins configure registry credentials in Obot and Obot creates the Kubernetes secrets in the MCP namespace.
+
+If static MCP image pull secrets are configured, they remain the source of truth and managed image pull secrets are disabled. For setup instructions, including Amazon ECR OIDC and IAM role configuration, see [Image Pull Secrets](./image-pull-secrets.md).

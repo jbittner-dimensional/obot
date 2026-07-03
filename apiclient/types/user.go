@@ -30,16 +30,20 @@ const (
 
 	RoleUnknown Role = 0
 
-	GroupOwner                 = "owner"
-	GroupAdmin                 = "admin"
-	GroupAuditor               = "auditor"
-	GroupUserImpersonation     = "user-impersonation"
-	GroupPowerUserPlus         = "power-user-plus"
-	GroupPowerUser             = "power-user"
-	GroupBasic                 = "basic"
-	GroupAuthenticated         = "authenticated"
-	GroupAPIKey                = "api-key"
-	APIKeySkillsAccessExtraKey = "api-key-can-access-skills"
+	GroupOwner              = "owner"
+	GroupAdmin              = "admin"
+	GroupAuditor            = "auditor"
+	GroupUserImpersonation  = "user-impersonation"
+	GroupPowerUserPlus      = "power-user-plus"
+	GroupPowerUser          = "power-user"
+	GroupBasic              = "basic"
+	GroupAuthenticated      = "authenticated"
+	GroupMCP                = "mcp"
+	GroupSkills             = "skills"
+	GroupPublishedArtifacts = "published-artifacts"
+	GroupAPI                = "api"
+	GroupLLM                = "llm"
+	GroupDeviceScans        = "device-scans"
 )
 
 type Role int
@@ -85,7 +89,15 @@ func (u Role) HasUserImpersonationRole() bool {
 	return u&RoleUserImpersonation != 0
 }
 
+func (u Role) RoleGroups() []string {
+	return u.groups(true)
+}
+
 func (u Role) Groups() []string {
+	return u.groups(false)
+}
+
+func (u Role) groups(onlyRoleGroups bool) []string {
 	var groups []string
 	if u.HasRole(RoleOwner) {
 		groups = append(groups, GroupOwner)
@@ -110,6 +122,10 @@ func (u Role) Groups() []string {
 	}
 	if u != RoleUnknown {
 		groups = append(groups, GroupAuthenticated)
+
+		if !onlyRoleGroups {
+			groups = append(groups, GroupAPI, GroupLLM, GroupSkills, GroupPublishedArtifacts, GroupMCP, GroupDeviceScans)
+		}
 	}
 
 	return groups
@@ -117,24 +133,23 @@ func (u Role) Groups() []string {
 
 type User struct {
 	Metadata
-	Username                   string   `json:"username,omitempty"`
-	Role                       Role     `json:"role,omitempty"`
-	EffectiveRole              Role     `json:"effectiveRole,omitempty"`
-	Groups                     []string `json:"groups,omitempty"`
-	ExplicitRole               bool     `json:"explicitRole,omitempty"`
-	Email                      string   `json:"email,omitempty"`
-	IconURL                    string   `json:"iconURL,omitempty"`
-	Timezone                   string   `json:"timezone,omitempty"`
-	CurrentAuthProvider        string   `json:"currentAuthProvider,omitempty"`
-	LastActiveDay              Time     `json:"lastActiveDay,omitzero"`
-	Internal                   bool     `json:"internal,omitempty"`
-	DailyPromptTokensLimit     int      `json:"dailyPromptTokensLimit,omitempty"`
-	DailyCompletionTokensLimit int      `json:"dailyCompletionTokensLimit,omitempty"`
-	DisplayName                string   `json:"displayName,omitempty"`
-	DeletedAt                  *Time    `json:"deletedAt,omitempty"`
-	OriginalEmail              string   `json:"originalEmail,omitempty"`
-	OriginalUsername           string   `json:"originalUsername,omitempty"`
-	AutonomousToolUseEnabled   *bool    `json:"autonomousToolUseEnabled,omitempty"`
+	Username               string   `json:"username,omitempty"`
+	Role                   Role     `json:"role,omitempty"`
+	EffectiveRole          Role     `json:"effectiveRole,omitempty"`
+	Groups                 []string `json:"groups,omitempty"`
+	ExplicitRole           bool     `json:"explicitRole,omitempty"`
+	Email                  string   `json:"email,omitempty"`
+	IconURL                string   `json:"iconURL,omitempty"`
+	Timezone               string   `json:"timezone,omitempty"`
+	CurrentAuthProvider    string   `json:"currentAuthProvider,omitempty"`
+	LastActiveDay          Time     `json:"lastActiveDay,omitzero"`
+	Internal               bool     `json:"internal,omitempty"`
+	DailyInputTokensLimit  int      `json:"dailyInputTokensLimit,omitempty"`
+	DailyOutputTokensLimit int      `json:"dailyOutputTokensLimit,omitempty"`
+	DisplayName            string   `json:"displayName,omitempty"`
+	DeletedAt              *Time    `json:"deletedAt,omitempty"`
+	OriginalEmail          string   `json:"originalEmail,omitempty"`
+	OriginalUsername       string   `json:"originalUsername,omitempty"`
 }
 
 type UserList List[User]

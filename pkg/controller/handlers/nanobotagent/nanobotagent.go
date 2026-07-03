@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/nah/pkg/backend"
 	"github.com/obot-platform/nah/pkg/name"
 	"github.com/obot-platform/nah/pkg/router"
@@ -18,9 +17,9 @@ import (
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
 	"github.com/obot-platform/obot/pkg/alias"
-	"github.com/obot-platform/obot/pkg/controller/handlers/toolreference"
+	"github.com/obot-platform/obot/pkg/controller/handlers/provider"
 	"github.com/obot-platform/obot/pkg/gateway/client"
-	"github.com/obot-platform/obot/pkg/jwt/persistent"
+	gatewaytypes "github.com/obot-platform/obot/pkg/gateway/types"
 	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
@@ -39,8 +38,6 @@ const (
 var log = logger.Package()
 
 type Handler struct {
-	gptClient          *gptscript.GPTScript
-	tokenService       *persistent.TokenService
 	gatewayClient      *client.Client
 	localK8SBackend    backend.Backend
 	nanobotImage       string
@@ -48,14 +45,12 @@ type Handler struct {
 	mcpServerNamespace string
 }
 
-func New(gptClient *gptscript.GPTScript, tokenService *persistent.TokenService, gatewayClient *client.Client, localK8sRouter *router.Router, nanobotImage, serverURL, mcpServerNamespace string, mcpSessionManager *mcp.SessionManager) *Handler {
+func New(gatewayClient *client.Client, localK8sRouter *router.Router, nanobotImage, serverURL, mcpServerNamespace string, mcpSessionManager *mcp.SessionManager) *Handler {
 	var localK8SBackend backend.Backend
 	if localK8sRouter != nil {
 		localK8SBackend = localK8sRouter.Backend()
 	}
 	return &Handler{
-		gptClient:          gptClient,
-		tokenService:       tokenService,
 		gatewayClient:      gatewayClient,
 		localK8SBackend:    localK8SBackend,
 		nanobotImage:       nanobotImage,
@@ -96,6 +91,11 @@ func (h *Handler) EnsureMCPServer(req router.Request, resp router.Response) erro
 		// Check the image
 		if existing.Spec.Manifest.ContainerizedConfig.Image != h.nanobotImage {
 			existing.Spec.Manifest.ContainerizedConfig.Image = h.nanobotImage
+			needsUpdate = true
+		}
+
+		if existing.Spec.Manifest.ContainerizedConfig.HealthzPath != "/healthz" {
+			existing.Spec.Manifest.ContainerizedConfig.HealthzPath = "/healthz"
 			needsUpdate = true
 		}
 
@@ -174,11 +174,12 @@ func (h *Handler) EnsureMCPServer(req router.Request, resp router.Response) erro
 				Description:      agent.Spec.Description,
 				Runtime:          types.RuntimeContainerized,
 				ContainerizedConfig: &types.ContainerizedRuntimeConfig{
-					Image:   h.nanobotImage,
-					Command: "nanobot",
-					Args:    expectedArgs,
-					Port:    8080,
-					Path:    "/mcp",
+					Image:       h.nanobotImage,
+					Command:     "nanobot",
+					Args:        expectedArgs,
+					Port:        8080,
+					Path:        "/mcp",
+					HealthzPath: "/healthz",
 				},
 				Env: []types.MCPEnv{
 					{
@@ -245,11 +246,11 @@ func (h *Handler) ensureCredentials(ctx context.Context, req router.Request, res
 
 	// Check if credential exists and if the token needs refreshing
 	var needsRefresh bool
-	cred, err := h.gptClient.RevealCredential(ctx, []string{credCtx}, mcpServerName)
+	cred, err := h.gatewayClient.RevealCredential(ctx, []string{credCtx}, mcpServerName)
 	// Parse the env file before checking the error.
-	credEnvFileVars := parseEnvFile(cred.Env["NANOBOT_ENV_FILE"])
+	credEnvFileVars := parseEnvFile(cred.Secrets["NANOBOT_ENV_FILE"])
 	if err != nil {
-		if _, ok := errors.AsType[gptscript.ErrNotFound](err); !ok {
+		if _, ok := errors.AsType[client.CredentialNotFoundError](err); !ok {
 			return fmt.Errorf("failed to reveal credential: %w", err)
 		}
 		// Credential doesn't exist, needs to be created
@@ -261,21 +262,24 @@ func (h *Handler) ensureCredentials(ctx context.Context, req router.Request, res
 		llmEnvVarName := strings.TrimSuffix(strings.TrimPrefix(llmProvider.APIKey, "${"), "}")
 		token := credEnvFileVars[llmEnvVarName]
 		if token != "" {
-			tokenCtx, err := h.tokenService.DecodeToken(ctx, token)
+			apiKey, err := h.gatewayClient.ValidateAPIKey(ctx, token)
 			if err != nil {
 				// Token is invalid, needs refresh
 				needsRefresh = true
 				log.Debugf("Nanobot credential token invalid, refreshing: agent=%s mcpServer=%s", agent.Name, mcpServerName)
-			} else {
-				if untilRefresh := time.Until(tokenCtx.ExpiresAt) - nanobotRefreshBefore; untilRefresh <= 0 {
+			} else if apiKey.ExpiresAt != nil {
+				if untilRefresh := time.Until(*apiKey.ExpiresAt) - nanobotRefreshBefore; untilRefresh <= 0 {
 					// If the token expires soon, then refresh it
 					needsRefresh = true
 					resp.RetryAfter(time.Second)
-					log.Debugf("Nanobot credential due for refresh: agent=%s mcpServer=%s expiresAt=%s", agent.Name, mcpServerName, tokenCtx.ExpiresAt.UTC().Format(time.RFC3339))
+					log.Debugf("Nanobot credential due for refresh: agent=%s mcpServer=%s expiresAt=%s", agent.Name, mcpServerName, apiKey.ExpiresAt.UTC().Format(time.RFC3339))
 				} else {
 					// Otherwise, look at the agent again around the time the refresh would be needed.
 					resp.RetryAfter(untilRefresh)
 				}
+			} else {
+				needsRefresh = true
+				log.Debugf("API key set for no expiration, refreshing: agent=%s mcpServer=%s", agent.Name, mcpServerName)
 			}
 		} else {
 			// No token in credential, needs refresh
@@ -287,27 +291,12 @@ func (h *Handler) ensureCredentials(ctx context.Context, req router.Request, res
 	if !needsRefresh &&
 		credEnvFileVars["NANOBOT_DEFAULT_MODEL"] == llmDefault &&
 		credEnvFileVars["NANOBOT_DEFAULT_MINI_MODEL"] == miniDefault &&
-		cred.Env["NANOBOT_CONFIG_FILE"] == providerYAML {
+		cred.Secrets["NANOBOT_CONFIG_FILE"] == providerYAML {
 		// Credentials are up to date
 		return nil
 	}
 
 	log.Debugf("Refreshing nanobot credentials: agent=%s mcpServer=%s model=%s miniModel=%s", agent.Name, mcpServerName, llmDefault, miniDefault)
-
-	// Generate a new token that expires in 12 hours
-	now := time.Now()
-	expiresAt := now.Add(nanobotTokenTTL)
-	token, err := h.tokenService.NewToken(ctx, persistent.TokenContext{
-		Audience:   h.serverURL,
-		IssuedAt:   now,
-		ExpiresAt:  expiresAt,
-		UserID:     agent.Spec.UserID,
-		UserGroups: types.RoleBasic.Groups(),
-		Namespace:  agent.Namespace,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to generate token: %w", err)
-	}
 
 	// Look up the gateway user to get the uint ID needed for API key creation
 	gatewayUser, err := h.gatewayClient.UserByID(ctx, agent.Spec.UserID)
@@ -321,7 +310,7 @@ func (h *Handler) ensureCredentials(ctx context.Context, req router.Request, res
 	apiKeyIDStr := credEnvFileVars["MCP_API_KEY_ID_PREV"]
 	if apiKeyIDStr == "" {
 		// Backward compatibility while migrating old credentials.
-		apiKeyIDStr = cred.Env["MCP_API_KEY_ID"]
+		apiKeyIDStr = cred.Secrets["MCP_API_KEY_ID"]
 	}
 	if apiKeyIDStr != "" {
 		if id, err := strconv.ParseUint(apiKeyIDStr, 10, 32); err == nil {
@@ -337,9 +326,13 @@ func (h *Handler) ensureCredentials(ctx context.Context, req router.Request, res
 		gatewayUser.ID,
 		fmt.Sprintf("nanobot-agent-%s", mcpServerName),
 		fmt.Sprintf("API key for nanobot agent %s", agent.Name),
-		&expiresAt,
-		[]string{"*"}, // Access to all servers
-		true,          // Access to skills
+		new(time.Now().Add(nanobotTokenTTL)),
+		gatewaytypes.APIKeyScopes{
+			MCPServerIDs:                []string{"*"},
+			CanAccessSkills:             true,
+			CanAccessLLMProxy:           true,
+			CanAccessPublishedArtifacts: true,
+		},
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create API key: %w", err)
@@ -362,15 +355,14 @@ func (h *Handler) ensureCredentials(ctx context.Context, req router.Request, res
 		}
 		seenProviders[p.Name] = struct{}{}
 		envVarName := strings.TrimSuffix(strings.TrimPrefix(p.APIKey, "${"), "}")
-		envFileLines = append(envFileLines, fmt.Sprintf("%s=%s", envVarName, token))
+		envFileLines = append(envFileLines, fmt.Sprintf("%s=%s", envVarName, apiKeyResp.Key))
 	}
 
 	// Create or update the credential with the new token, API key, and provider config.
-	if err := h.gptClient.CreateCredential(ctx, gptscript.Credential{
-		Context:  credCtx,
-		ToolName: mcpServerName,
-		Type:     gptscript.CredentialTypeTool,
-		Env: map[string]string{
+	if err := h.gatewayClient.UpsertCredential(ctx, gatewaytypes.Credential{
+		Context: credCtx,
+		Name:    mcpServerName,
+		Secrets: map[string]string{
 			"NANOBOT_ENV_FILE":    strings.Join(envFileLines, "\n"),
 			"NANOBOT_CONFIG_FILE": providerYAML,
 		},
@@ -417,7 +409,8 @@ type nanobotLLMProvider struct {
 // If the provider has declared a dialect via ProviderMeta.Dialect, that dialect
 // is used and the base URL is derived from it. Otherwise the known built-in
 // providers (openai, anthropic) supply both; everything else falls back to
-// OpenResponses via the generic /api/llm-proxy dispatch.
+// OpenAI Chat Completions via the generic /api/llm-proxy dispatch, since most
+// "OpenAI compatible" services only implement /v1/chat/completions.
 func (h *Handler) parseModelProvider(model resolvedLLMModel) (nanobotLLMProvider, string) {
 	name := model.ModelProvider
 	envVarName := strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_API_KEY"
@@ -426,9 +419,9 @@ func (h *Handler) parseModelProvider(model resolvedLLMModel) (nanobotLLMProvider
 	if dialect == "" {
 		// No declared dialect — fall back to per-provider defaults.
 		switch model.ModelProvider {
-		case system.AnthropicModelProviderTool:
+		case system.AnthropicModelProvider:
 			dialect = nanobottypes.DialectAnthropicMessages
-		case system.OpenAIModelProviderTool:
+		case system.OpenAIModelProvider:
 			dialect = nanobottypes.DialectOpenAIResponses
 		default:
 			dialect = nanobottypes.DialectOpenAIChatCompletions
@@ -580,8 +573,8 @@ func chooseModel(ctx context.Context, client kclient.Client, namespace string, m
 func preferredModelsForAlias(aliasName types.DefaultModelAliasType) []string {
 	preferred := make([]string, 0, 2)
 	for _, defaults := range []map[types.DefaultModelAliasType]string{
-		toolreference.OpenAIDefaultModelAliases(),
-		toolreference.AnthropicDefaultModelAliases(),
+		provider.OpenAIDefaultModelAliases(),
+		provider.AnthropicDefaultModelAliases(),
 	} {
 		if model := strings.TrimSpace(defaults[aliasName]); model != "" {
 			preferred = append(preferred, model)
@@ -590,45 +583,14 @@ func preferredModelsForAlias(aliasName types.DefaultModelAliasType) []string {
 	return preferred
 }
 
-func (h *Handler) DeleteMCPServer(req router.Request, _ router.Response) error {
-	agent := req.Object.(*v1.NanobotAgent)
-
-	mcpServerName := system.MCPServerPrefix + agent.Name
-
-	// Delete the MCPServer object
-	var mcpServer v1.MCPServer
-	err := req.Get(&mcpServer, agent.Namespace, mcpServerName)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// MCPServer doesn't exist, nothing to delete
-			return nil
-		}
-		return fmt.Errorf("failed to get MCPServer: %w", err)
-	}
-
-	// Delete associated tokens before deleting the server
-	if err := h.deleteTokens(req.Ctx, agent, mcpServerName); err != nil {
-		return fmt.Errorf("failed to delete tokens: %w", err)
-	}
-
-	// Delete the MCPServer object (credential will be automatically cleaned up)
-	if err := req.Client.Delete(req.Ctx, &mcpServer); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete MCPServer: %w", err)
-		}
-	}
-
-	return nil
-}
-
 // deleteTokens deletes the API key and MCP token associated with the MCP server.
 func (h *Handler) deleteTokens(ctx context.Context, agent *v1.NanobotAgent, mcpServerName string) error {
 	credCtx := fmt.Sprintf("%s-%s", agent.Spec.UserID, mcpServerName)
 
 	// Retrieve the credential to get the API key ID
-	cred, err := h.gptClient.RevealCredential(ctx, []string{credCtx}, mcpServerName)
+	cred, err := h.gatewayClient.RevealCredential(ctx, []string{credCtx}, mcpServerName)
 	if err != nil {
-		if errors.As(err, &gptscript.ErrNotFound{}) {
+		if errors.As(err, &client.CredentialNotFoundError{}) {
 			// Credential doesn't exist, nothing to delete
 			return nil
 		}
@@ -637,7 +599,7 @@ func (h *Handler) deleteTokens(ctx context.Context, agent *v1.NanobotAgent, mcpS
 
 	// Extract and delete the API key if present
 
-	if apiKeyIDStr := parseEnvFile(cred.Env["NANOBOT_ENV_FILE"])["MCP_API_KEY_ID"]; apiKeyIDStr != "" {
+	if apiKeyIDStr := parseEnvFile(cred.Secrets["NANOBOT_ENV_FILE"])["MCP_API_KEY_ID"]; apiKeyIDStr != "" {
 		apiKeyID, err := strconv.ParseUint(apiKeyIDStr, 10, 32)
 		if err != nil {
 			return fmt.Errorf("failed to parse API key ID: %w", err)

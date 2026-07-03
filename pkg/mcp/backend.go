@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -18,7 +19,20 @@ const (
 	defaultContainerPort          = 8099
 	defaultWebhookToolName        = "fire-webhook"
 	serviceUnavailableGracePeriod = 10 * time.Second
+
+	runtimeBackendDocker          = "docker"
+	RuntimeBackendKubernetes      = "kubernetes"
+	runtimeBackendKubernetesShort = "k8s"
 )
+
+func IsKubernetesBackend(backend string) bool {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case RuntimeBackendKubernetes, runtimeBackendKubernetesShort:
+		return true
+	default:
+		return false
+	}
+}
 
 type backend interface {
 	// ensureServerDeployment will deploy a server if it is not already deployed, and return the updated ServerConfig
@@ -57,51 +71,8 @@ func ensureServerReady(ctx context.Context, url string, server ServerConfig) err
 		Timeout: time.Second,
 	}
 
-	if server.Runtime != types.RuntimeContainerized || server.NanobotAgentName != "" {
-		// This server is using nanobot as long as it is not the containerized runtime,
-		// so we can reach out to nanobot's healthz path.
-		url = fmt.Sprintf("%s/healthz", strings.TrimSuffix(url, "/"))
-		var firstServiceUnavailable time.Time
-
-		for {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
-			if err != nil {
-				return fmt.Errorf("failed to create request: %w", err)
-			}
-
-			resp, err := client.Do(req)
-			if err == nil {
-				resp.Body.Close()
-				switch resp.StatusCode {
-				case http.StatusOK:
-					return nil
-				case http.StatusServiceUnavailable:
-					// Older nanobot versions return 503 when tool listing permanently fails, but service mesh sidecars
-					// (e.g. Istio's envoy) also return 503 during startup. To avoid confusing the two, we don't treat 503
-					// as a permanent failure until we've seen consecutive 503 responses for this duration.
-					// Current nanobot returns 500 instead, which is handled as an immediate failure below.
-					if firstServiceUnavailable.IsZero() {
-						firstServiceUnavailable = time.Now()
-					} else if time.Since(firstServiceUnavailable) > serviceUnavailableGracePeriod {
-						return ErrHealthCheckFailed
-					}
-				case http.StatusInternalServerError:
-					// Nanobot returns 500 when tool listing permanently fails.
-					return ErrHealthCheckFailed
-				default:
-					// A non-503 response (e.g. 425 TooEarly) means we're reaching the actual
-					// nanobot process, not a proxy. Reset the grace period so that any subsequent
-					// 503 gets a fresh window.
-					firstServiceUnavailable = time.Time{}
-				}
-			}
-
-			select {
-			case <-ctx.Done():
-				return ErrHealthCheckTimeout
-			case <-time.After(100 * time.Millisecond):
-			}
-		}
+	if server.HealthzPath != "" {
+		return ensureHTTPGetOK(ctx, client, urlWithPath(url, server.HealthzPath))
 	}
 
 	if server.ContainerPath != "" {
@@ -109,10 +80,12 @@ func ensureServerReady(ctx context.Context, url string, server ServerConfig) err
 		url = fmt.Sprintf("%s/%s", strings.TrimSuffix(url, "/"), strings.TrimPrefix(server.ContainerPath, "/"))
 	}
 
+	// This must be a non-nil error because Go does weird things when you use %w with a nil error.
+	lastErr := errors.New("MCP server did not respond to health check")
 	for {
 		select {
 		case <-ctx.Done():
-			return ErrHealthCheckTimeout
+			return fmt.Errorf("%w: last error was %w", ErrHealthCheckTimeout, lastErr)
 		case <-time.After(100 * time.Millisecond):
 		}
 
@@ -129,8 +102,9 @@ func ensureServerReady(ctx context.Context, url string, server ServerConfig) err
 			continue
 		}
 
-		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
 			if sessionID := resp.Header.Get("Mcp-Session-Id"); sessionID != "" {
 				// Send a cancellation, since we don't need this session.
 				// If we get any errors, ignore them, because it doesn't matter for us.
@@ -143,6 +117,11 @@ func ensureServerReady(ctx context.Context, url string, server ServerConfig) err
 			}
 			return nil
 		}
+
+		// We know here that we have a non-200 response.
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		lastErr = fmt.Errorf("unexpected status code [%d]: %s", resp.StatusCode, string(body))
 
 		// Fallback to trying SSE.
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -179,6 +158,68 @@ func ensureServerReady(ctx context.Context, url string, server ServerConfig) err
 			cancel()
 		}
 	}
+}
+
+func ensureHTTPGetOK(ctx context.Context, client *http.Client, url string) error {
+	var firstServiceUnavailable time.Time
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+		if err != nil {
+			return fmt.Errorf("failed to create request: %w", err)
+		}
+
+		var (
+			body []byte
+			// This must be a non-nil error because Go does weird things when you use %w with a nil error.
+			lastErr = errors.New("MCP server did not respond to health check")
+		)
+		resp, err := client.Do(req)
+		if err == nil {
+			body, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			switch resp.StatusCode {
+			case http.StatusOK:
+				return nil
+			case http.StatusServiceUnavailable:
+				lastErr = fmt.Errorf("service unavailable: %s", string(body))
+				// Older nanobot versions return 503 when tool listing permanently fails, but service mesh sidecars
+				// (e.g. Istio's envoy) also return 503 during startup. To avoid confusing the two, we don't treat 503
+				// as a permanent failure until we've seen consecutive 503 responses for this duration.
+				// Current nanobot returns 500 instead, which is handled as an immediate failure below.
+				if firstServiceUnavailable.IsZero() {
+					firstServiceUnavailable = time.Now()
+				} else if time.Since(firstServiceUnavailable) > serviceUnavailableGracePeriod {
+					return fmt.Errorf("%w: %v", ErrHealthCheckFailed, lastErr)
+				}
+
+			case http.StatusInternalServerError:
+				lastErr = fmt.Errorf("internal server error: %s", string(body))
+				// Nanobot returns 500 when tool listing permanently fails.
+				return fmt.Errorf("%w: %v", ErrHealthCheckFailed, lastErr)
+			default:
+				lastErr = fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, string(body))
+				// A non-503 response (e.g. 425 TooEarly) means we're reaching the actual
+				// nanobot process, not a proxy. Reset the grace period so that any subsequent
+				// 503 gets a fresh window.
+				firstServiceUnavailable = time.Time{}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %v", ErrHealthCheckFailed, lastErr)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func urlWithPath(urlStr, path string) string {
+	u, err := url.Parse(urlStr)
+	if err != nil {
+		return urlStr
+	}
+	u.Path = path
+	return u.String()
 }
 
 func constructMCPServerNanobotYAMLForComposite(servers []ComponentServer) ([]byte, error) {

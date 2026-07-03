@@ -2,7 +2,7 @@
 	import { popover } from '$lib/actions';
 	import { responsive } from '$lib/stores';
 	import type { Placement } from '@floating-ui/dom';
-	import { EllipsisVertical } from 'lucide-svelte';
+	import { EllipsisVertical } from '@lucide/svelte';
 	import { type Snippet } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -18,17 +18,19 @@
 		onClick?: () => void;
 		disablePortal?: boolean;
 		el?: Element;
+		ariaLabel?: string;
 	}
 
 	let {
 		children,
-		class: clazz = 'icon-button',
+		class: clazz,
 		classes,
 		placement = 'right-start',
 		icon,
 		onClick,
 		disablePortal,
-		el
+		el,
+		ariaLabel = 'Row actions'
 	}: Props = $props();
 
 	const { tooltip, ref, toggle } = popover({
@@ -39,7 +41,8 @@
 </script>
 
 <button
-	class={clazz}
+	aria-label={ariaLabel}
+	class={twMerge('btn', !clazz?.includes('btn-block') && 'btn-ghost btn-square', clazz)}
 	use:ref
 	onclick={(e) => {
 		toggle();
@@ -51,7 +54,7 @@
 	{#if icon}
 		{@render icon()}
 	{:else}
-		<EllipsisVertical class="icon-default transition-colors duration-300" />
+		<EllipsisVertical class="size-5 transition-colors duration-300" />
 	{/if}
 </button>
 <div
@@ -68,7 +71,7 @@
 	}}
 	class={twMerge(responsive.isMobile ? 'bottom-0 left-0 w-full' : '', classes?.popover)}
 >
-	<div class={twMerge('dropdown-menu flex min-w-max flex-col p-2', classes?.menu)}>
+	<div class={twMerge('dropdown-menu flex min-w-max flex-col p-2 gap-1', classes?.menu)}>
 		{@render children({ toggle })}
 	</div>
 </div>

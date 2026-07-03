@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,8 +16,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/obot-platform/obot/pkg/api"
 	"github.com/obot-platform/obot/pkg/gateway/client"
+	"github.com/obot-platform/obot/pkg/license"
+	"github.com/obot-platform/obot/pkg/mcp"
+	"github.com/obot-platform/obot/pkg/storage"
 	"github.com/obot-platform/obot/pkg/version"
-	"golang.org/x/mod/module"
 	"gorm.io/gorm"
 )
 
@@ -39,58 +41,53 @@ func sessionStoreFromPostgresDSN(postgresDSN string) SessionStore {
 	return SessionStoreCookie
 }
 
+type VersionHandlerOptions struct {
+	GatewayClient           *client.Client
+	StorageClient           storage.Client
+	LicenseProvider         *license.Provider
+	PostgresDSN             string
+	Engine                  string
+	MCPNetworkPolicyEnabled bool
+	MCPDefaultDenyAllEgress bool
+	AuthEnabled             bool
+	DisableUpdateCheck      bool
+	MessagePoliciesEnabled  bool
+	AgentsEnabled           bool
+	HideK8sDetails          bool
+}
+
 type VersionHandler struct {
-	gptscriptVersion         string
-	emailDomain              string
-	supportDocker            bool
-	authEnabled              bool
-	disableLegacyChat        bool
-	sessionStore             SessionStore
-	enterprise               bool
-	engine                   string
-	mcpNetworkPolicyEnabled  bool
-	mcpDefaultDenyAllEgress  bool
-	autonomousToolUseEnabled bool
-	nanobotIntegration       bool
-	messagePoliciesEnabled   bool
+	VersionHandlerOptions
+
+	sessionStore SessionStore
 
 	upgradeServerURL string
 	upgradeAvailable bool
 	latestVersion    string
-	upgradeLock      sync.RWMutex
+
+	upgradeLock sync.RWMutex
 }
 
-func NewVersionHandler(ctx context.Context, gatewayClient *client.Client, emailDomain, postgresDSN, engine string, mcpNetworkPolicyEnabled, mcpDefaultDenyAllEgress, supportDocker, authEnabled, disableUpdateCheck, disableLegacyChat, autonomousToolUseEnabled, nanobotIntegration, messagePoliciesEnabled bool) (*VersionHandler, error) {
+func NewVersionHandler(ctx context.Context, opts VersionHandlerOptions) (*VersionHandler, error) {
 	upgradeServerBaseURL := defaultUpgradeServerBaseURL
 	if os.Getenv("OBOT_UPGRADE_SERVER_URL") != "" {
 		upgradeServerBaseURL = os.Getenv("OBOT_UPGRADE_SERVER_URL")
 	}
 
 	v := &VersionHandler{
-		emailDomain:              emailDomain,
-		gptscriptVersion:         getGPTScriptVersion(),
-		supportDocker:            supportDocker,
-		authEnabled:              authEnabled,
-		disableLegacyChat:        disableLegacyChat,
-		sessionStore:             sessionStoreFromPostgresDSN(postgresDSN),
-		enterprise:               os.Getenv("OBOT_ENTERPRISE") == "true",
-		upgradeServerURL:         fmt.Sprintf("%s/check-upgrade", upgradeServerBaseURL),
-		engine:                   engine,
-		mcpNetworkPolicyEnabled:  mcpNetworkPolicyEnabled,
-		mcpDefaultDenyAllEgress:  mcpDefaultDenyAllEgress,
-		autonomousToolUseEnabled: autonomousToolUseEnabled,
-		nanobotIntegration:       nanobotIntegration,
-		messagePoliciesEnabled:   messagePoliciesEnabled,
+		VersionHandlerOptions: opts,
+		sessionStore:          sessionStoreFromPostgresDSN(opts.PostgresDSN),
+		upgradeServerURL:      fmt.Sprintf("%s/check-upgrade", upgradeServerBaseURL),
 	}
 
 	currentVersion, _, _ := strings.Cut(version.Get().String(), "+")
 	currentVersion, _, _ = strings.Cut(currentVersion, "-")
 
-	// Don't start the upgrade check if the interval is non-positive or if this is a development version.
-	if !disableUpdateCheck && (!strings.HasPrefix(currentVersion, "v0.0.0") || os.Getenv("OBOT_FORCE_UPGRADE_CHECK") == "true") {
-		p, err := gatewayClient.GetProperty(ctx, installationIDPropertyKey)
+	// Don't start the upgrade check if explicitly disabled or if this is a development version.
+	if !opts.DisableUpdateCheck && (!strings.HasPrefix(currentVersion, "v0.0.0") || os.Getenv("OBOT_FORCE_UPGRADE_CHECK") == "true") {
+		p, err := opts.GatewayClient.GetProperty(ctx, installationIDPropertyKey)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			p, err = gatewayClient.SetProperty(ctx, installationIDPropertyKey, uuid.NewString())
+			p, err = opts.GatewayClient.SetProperty(ctx, installationIDPropertyKey, uuid.NewString())
 			if err != nil {
 				return nil, fmt.Errorf("failed to set installation ID property: %w", err)
 			}
@@ -98,111 +95,92 @@ func NewVersionHandler(ctx context.Context, gatewayClient *client.Client, emailD
 			return nil, fmt.Errorf("failed to get installation ID property: %w", err)
 		}
 
-		distribution := "oss"
-		if v.enterprise {
-			distribution = "enterprise"
-		}
-
-		go v.startUpgradeCheck(ctx, p.Value, currentVersion, engine, distribution)
+		go v.startUpgradeCheck(ctx, p.Value, currentVersion, opts.Engine)
 	}
 
 	return v, nil
 }
 
 func (v *VersionHandler) GetVersion(req api.Context) error {
-	return req.Write(v.getVersionResponse())
+	response, err := v.getVersionResponse(req.Context())
+	if err != nil {
+		return err
+	}
+	return req.Write(response)
 }
 
-func (v *VersionHandler) getVersionResponse() map[string]any {
-	versions := os.Getenv("OBOT_SERVER_VERSIONS")
-	values := make(map[string]any, len(versions)+9)
-	if versions != "" {
-		for pair := range strings.SplitSeq(versions, ",") {
-			if pair == "" {
-				continue
-			}
-			parts := strings.SplitN(pair, "=", 2)
-			if len(parts) != 2 {
-				continue
-			}
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-			values[key] = value
-		}
+func (v *VersionHandler) getVersionResponse(ctx context.Context) (map[string]any, error) {
+	engine := v.Engine
+	if mcp.IsKubernetesBackend(engine) {
+		engine = mcp.RuntimeBackendKubernetes
 	}
 
-	values["obot"] = version.Get().String()
-	values["gptscript"] = v.gptscriptVersion
-	values["emailDomain"] = v.emailDomain
-	values["dockerSupported"] = v.supportDocker
-	values["authEnabled"] = v.authEnabled
-	values["disableLegacyChat"] = v.disableLegacyChat
-	values["sessionStore"] = v.sessionStore
-	values["enterprise"] = v.enterprise
-	values["engine"] = v.engine
-	values["mcpNetworkPolicyEnabled"] = v.mcpNetworkPolicyEnabled
-	values["mcpDefaultDenyAllEgress"] = v.mcpDefaultDenyAllEgress
-	values["autonomousToolUseEnabled"] = v.autonomousToolUseEnabled
-	values["nanobotIntegration"] = v.nanobotIntegration
-	values["messagePoliciesEnabled"] = v.messagePoliciesEnabled
+	violations, err := v.LicenseProvider.ConfiguredProviderViolations(ctx, v.StorageClient)
+	if err != nil {
+		return nil, err
+	}
+
 	v.upgradeLock.RLock()
-	values["upgradeAvailable"] = v.upgradeAvailable
-	values["latestVersion"] = v.latestVersion
+	upgradeAvailable := v.upgradeAvailable
+	latestVersion := v.latestVersion
 	v.upgradeLock.RUnlock()
 
-	return values
-}
+	values := map[string]any{
+		"upgradeAvailable":             upgradeAvailable,
+		"latestVersion":                latestVersion,
+		"obot":                         version.Get().String(),
+		"authEnabled":                  v.AuthEnabled,
+		"sessionStore":                 v.sessionStore,
+		"enterprise":                   v.LicenseProvider.HasValidLicense(),
+		"licenseEntitlements":          v.LicenseProvider.Entitlements(),
+		"engine":                       engine,
+		"mcpNetworkPolicyEnabled":      v.MCPNetworkPolicyEnabled,
+		"mcpDefaultDenyAllEgress":      v.MCPDefaultDenyAllEgress,
+		"messagePoliciesEnabled":       v.MessagePoliciesEnabled,
+		"agentsEnabled":                v.AgentsEnabled,
+		"hideK8sDetails":               v.HideK8sDetails,
+		"licenseEntitlementViolations": violations,
+		"missingLicenseEntitlements":   missingEntitlements(violations),
+	}
 
-const gptscriptModulePath = "github.com/gptscript-ai/gptscript"
-
-func getGPTScriptVersion() string {
-	bi, _ := debug.ReadBuildInfo()
-
-	var gptscriptVersion string
-	for _, dep := range bi.Deps {
-		if dep.Path == gptscriptModulePath {
-			gptscriptVersion = simplifyModuleVersion(dep.Version)
-			break
+	if versions := os.Getenv("OBOT_SERVER_VERSIONS"); versions != "" {
+		for pair := range strings.SplitSeq(versions, ",") {
+			key, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			values[strings.TrimSpace(key)] = strings.TrimSpace(value)
 		}
 	}
 
-	return gptscriptVersion
+	return values, nil
 }
 
-// simplifyModuleVersion returns a simplified variant of a given module version string.
-// If the given version is a Go pseudo-version, it strips the timestamp and truncates the revision to the first 7 characters.
-// Empty strings and non-Go pseudo-versions are returned unaltered.
-func simplifyModuleVersion(version string) string {
-	if version == "" || !module.IsPseudoVersion(version) {
-		return version
-	}
-
-	// Extract the base version (tag) and revision (commit hash)
-	// Ignore errors, this should never happen if compilation succeeded
-	components := make([]string, 0, 2)
-	if base, err := module.PseudoVersionBase(version); err == nil && base != "" {
-		components = append(components, base)
-	}
-
-	if rev, err := module.PseudoVersionRev(version); err == nil && len(rev) > 0 {
-		// Shorten the hash to the first 7 characters
-		if len(rev) > 7 {
-			rev = rev[:7]
+func missingEntitlements(violations []license.ProviderViolation) []string {
+	seen := make(map[string]struct{})
+	for _, violation := range violations {
+		for _, entitlement := range violation.MissingEntitlements {
+			seen[entitlement] = struct{}{}
 		}
-
-		components = append(components, rev)
 	}
-
-	// Combine the base version with the shortened hash
-	return strings.Join(components, "-")
+	missing := make([]string, 0, len(seen))
+	for entitlement := range seen {
+		missing = append(missing, entitlement)
+	}
+	slices.Sort(missing)
+	return missing
 }
 
-func (v *VersionHandler) startUpgradeCheck(ctx context.Context, installationID, currentVersion, engine, distribution string) {
+func (v *VersionHandler) startUpgradeCheck(ctx context.Context, installationID, currentVersion, engine string) {
 	timer := time.NewTimer(updateCheckInterval)
 	defer timer.Stop()
 
 	var err error
 	for {
+		distribution := "oss"
+		if v.LicenseProvider.HasValidLicense() {
+			distribution = "enterprise"
+		}
 		if err = v.checkForUpgrade(ctx, installationID, currentVersion, engine, distribution); err != nil {
 			log.Debugf("failed to check for server upgrade: %v", err)
 		}

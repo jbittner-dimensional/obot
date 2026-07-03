@@ -1,8 +1,41 @@
+<script lang="ts" module>
+	const NAV_COLLAPSED_KEY = '@obot/layout/nav-collapsed';
+
+	const defaultNavCollapsed: Record<string, boolean> = {
+		'agent-management': true,
+		'mcp-server-management': true,
+		'skills-management': true,
+		'device-management': true,
+		'user-management': true,
+		'llm-gateway': true,
+		advanced: true
+	};
+
+	function readNavCollapsedFromStorage(): Record<string, boolean> {
+		if (typeof localStorage === 'undefined') return { ...defaultNavCollapsed };
+		try {
+			const local = localStorage.getItem(NAV_COLLAPSED_KEY);
+			if (local) return { ...defaultNavCollapsed, ...JSON.parse(local) };
+		} catch {
+			// ignore invalid storage
+		}
+		return { ...defaultNavCollapsed };
+	}
+
+	let navCollapsedCache = readNavCollapsedFromStorage();
+
+	type SidebarPane = 'default' | 'advanced';
+	const sidebarScrollTopCache: Record<SidebarPane, number | null> = {
+		default: null,
+		advanced: null
+	};
+</script>
+
 <script lang="ts">
+	import { afterNavigate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { columnResize } from '$lib/actions/resize';
-	import { tooltip } from '$lib/actions/tooltip.svelte';
 	import Navbar from '$lib/components/Navbar.svelte';
 	import { ADMIN_AGENT_DISABLED_MESSAGE, USER_AGENT_DISABLED_MESSAGE } from '$lib/constants';
 	import {
@@ -11,61 +44,94 @@
 		type Layout as LayoutState
 	} from '$lib/context/layout.svelte';
 	import Bots from '$lib/icons/Bots.svelte';
+	import LogoIcon from '$lib/icons/LogoIcon.svelte';
+	import { localState } from '$lib/runes/localState.svelte';
 	import { Group } from '$lib/services';
-	import { defaultModelAliases, profile, responsive, version } from '$lib/stores';
+	import {
+		accessibleModels,
+		defaultModelAliases,
+		profile,
+		responsive,
+		version,
+		appNotification as appNotificationStore
+	} from '$lib/stores';
 	import { adminConfigStore } from '$lib/stores/adminConfig.svelte';
 	import { isAgentEnabled } from '$lib/utils';
+	import AppNotificationBanner from './AppNotificationBanner.svelte';
 	import InfoTooltip from './InfoTooltip.svelte';
 	import Tour from './Tour.svelte';
 	import ConfigureBanner from './admin/ConfigureBanner.svelte';
 	import SetupSplashDialog from './admin/SetupSplashDialog.svelte';
+	import LicenseViolationBanner from './admin/license/LicenseViolationBanner.svelte';
 	import BetaLogo from './navbar/BetaLogo.svelte';
 	import Profile from './navbar/Profile.svelte';
+	import IconButton from './primitives/IconButton.svelte';
 	import { Render } from './ui/render';
 	import {
-		AlarmClock,
-		Boxes,
-		Captions,
-		ChartBarDecreasing,
+		BrainCog,
 		ChevronDown,
 		ChevronLeft,
 		ChevronUp,
-		CircuitBoard,
-		Cpu,
-		Funnel,
-		GlobeLock,
-		KeyRound,
-		LockKeyhole,
-		MessageCircle,
-		MessageCircleMore,
-		Palette,
 		RadioTower,
 		Server,
-		Settings,
-		SidebarClose,
-		SidebarOpen,
-		SquareLibrary,
-		UserCog,
 		Users,
-		Group as GroupIcon,
 		BotMessageSquare,
-		Coins,
 		PencilRuler,
-		Vault,
 		LockOpen,
 		CircleQuestionMark,
-		ShieldAlert,
-		ShieldX,
 		Bot,
 		LayoutDashboard,
 		Notebook,
 		Laptop,
-		ScanLine,
-		MonitorCheck
-	} from 'lucide-svelte';
-	import { type Component, type Snippet, untrack } from 'svelte';
-	import { fade, slide } from 'svelte/transition';
+		PanelLeftOpen,
+		Settings,
+		PanelLeftClose,
+		Brain,
+		LayoutGrid
+	} from '@lucide/svelte';
+	import { type Component, type Snippet, tick, untrack } from 'svelte';
+	import { fade, slide, type TransitionConfig } from 'svelte/transition';
 	import { twMerge } from 'tailwind-merge';
+
+	let navCollapsed = $state({ ...navCollapsedCache });
+	let showAdvancedPane = $state(untrack(() => isAdvancedPaneRoute(page.url.pathname)));
+	let animatingNavSectionId = $state<string | null>(null);
+
+	function isAdvancedPaneRoute(route: string): boolean {
+		return (
+			(route.includes('/admin') && route !== '/admin/dashboard') ||
+			['/mcp-catalog', '/mcp-access-policies', '/audit-logs', '/usage'].some((p) =>
+				route.startsWith(p)
+			)
+		);
+	}
+
+	function isNavCollapsed(id: string): boolean {
+		return navCollapsed[id] ?? false;
+	}
+
+	function toggleNavCollapsed(id: string) {
+		animatingNavSectionId = id;
+		navCollapsed = { ...navCollapsed, [id]: !navCollapsed[id] };
+		navCollapsedCache = navCollapsed;
+		localStorage.setItem(NAV_COLLAPSED_KEY, JSON.stringify(navCollapsed));
+	}
+
+	function navSectionSlide(
+		node: Element,
+		{ id, axis = 'y' }: { id: string; axis?: 'x' | 'y' }
+	): TransitionConfig {
+		if (animatingNavSectionId !== id) {
+			return { duration: 0 };
+		}
+		return slide(node, { axis, duration: 200 });
+	}
+
+	function clearNavSectionAnimation(id: string) {
+		if (animatingNavSectionId === id) {
+			animatingNavSectionId = null;
+		}
+	}
 
 	type LayoutContext = {
 		initLayout: () => void;
@@ -75,13 +141,14 @@
 	type NavLink = {
 		id: string;
 		href?: string;
-		icon: Component | typeof Server;
+		icon?: Component | typeof Server;
 		label: string;
 		disabled?: boolean;
 		collapsible?: boolean;
 		items?: NavLink[];
 		noteIcon?: Component | typeof CircleQuestionMark;
 		note?: Snippet;
+		beta?: boolean;
 	};
 
 	interface Props {
@@ -139,28 +206,88 @@
 		alwaysShowHeaderTitle
 	}: Props = $props();
 	let nav = $state<HTMLDivElement>();
-	let collapsed = $state<Record<string, boolean>>({});
+	let sidebarScroll = $state<HTMLDivElement>();
 	let pathname = $derived(page.url.pathname);
 
-	let agentLinkEnabled = $derived(isAgentEnabled(defaultModelAliases.current));
+	function saveSidebarScroll() {
+		if (!sidebarScroll) return;
+		const pane: SidebarPane = showAdvancedPane ? 'advanced' : 'default';
+		sidebarScrollTopCache[pane] = sidebarScroll.scrollTop;
+	}
+
+	async function restoreSidebarScroll() {
+		await tick();
+		if (!sidebarScroll) return;
+		const pane: SidebarPane = showAdvancedPane ? 'advanced' : 'default';
+		const scrollTop = sidebarScrollTopCache[pane];
+		if (scrollTop !== null) {
+			sidebarScroll.scrollTop = scrollTop;
+		}
+	}
+
+	// Whether the Obot Agent feature is enabled server-side. When false, agent entry
+	// points are removed entirely (not just disabled). When the feature is enabled but
+	// models aren't configured, agentLinkEnabled is false so links show as disabled.
+	let agentsFeatureEnabled = $derived(version.current.agentsEnabled !== false);
+	let agentLinkEnabled = $derived(
+		isAgentEnabled(defaultModelAliases.current) && agentsFeatureEnabled
+	);
 
 	let isBootStrapUser = $derived(profile.current.isBootstrapUser?.() ?? false);
-	let isAtLeastPowerUserPlus = $derived(profile.current.groups.includes(Group.POWERUSER_PLUS));
 	let isAtLeastPowerUser = $derived(profile.current.groups.includes(Group.POWERUSER));
-	let chatLinks = $derived<NavLink[]>([
-		...(version.current.disableLegacyChat !== true
+	let isAtLeastPowerUserPlus = $derived(profile.current.groups.includes(Group.POWERUSER_PLUS));
+
+	let hasAccessibleModels = $derived(accessibleModels.current.length > 0);
+
+	let defaultLinks = $derived<NavLink[]>([
+		...(profile.current.hasAdminAccess?.()
 			? [
 					{
-						id: 'legacy-chat',
-						href: '/chat',
-						icon: MessageCircle,
-						label: 'Launch Chat',
-						disabled: isBootStrapUser,
+						id: 'mcp-dashboard',
+						icon: LayoutDashboard,
+						label: 'Dashboard',
+						href: '/admin/dashboard',
 						collapsible: false
 					}
 				]
 			: []),
-		...(version.current.nanobotIntegration
+		{
+			id: 'mcp-servers',
+			icon: Server,
+			label: 'MCP Servers',
+			href: '/mcp-servers'
+		},
+		{
+			id: 'mcp-skills',
+			icon: PencilRuler,
+			label: 'Skills',
+			href: '/skills'
+		},
+		...(hasAccessibleModels
+			? [
+					{
+						id: 'llm-gateway-models',
+						href: '/llm-gateway/models',
+						icon: Brain,
+						label: 'Models',
+						collapsible: false
+					}
+				]
+			: []),
+		{
+			id: 'devices',
+			icon: Laptop,
+			label: 'Devices',
+			href: '/devices'
+		},
+		{
+			id: 'install-cli',
+			href: '/install-cli',
+			icon: LogoIcon,
+			label: 'Obot CLI',
+			collapsible: false
+		},
+		...(agentsFeatureEnabled
 			? [
 					{
 						id: 'launch-agent-chat',
@@ -175,15 +302,33 @@
 				]
 			: [])
 	]);
-	let navLinks = $derived<NavLink[]>(
-		profile.current.hasAdminAccess?.()
+
+	let agentManagementLinks = $derived<NavLink[]>(
+		agentsFeatureEnabled
 			? [
 					{
-						id: 'mcp-dashboard',
-						icon: LayoutDashboard,
-						label: 'Dashboard',
-						href: '/admin/dashboard'
-					},
+						id: 'agent-management',
+						icon: Bot,
+						label: 'Obot Agent Management',
+						collapsible: true,
+						items: [
+							{
+								id: 'admin-agents',
+								href: '/admin/agents',
+								icon: Bots,
+								label: 'Agents',
+								collapsible: false,
+								disabled: isBootStrapUser || !agentLinkEnabled
+							}
+						]
+					}
+				]
+			: []
+	);
+
+	let managementLinks = $derived<NavLink[]>(
+		profile.current.hasAdminAccess?.()
+			? [
 					{
 						id: 'mcp-server-management',
 						icon: RadioTower,
@@ -191,25 +336,28 @@
 						collapsible: true,
 						items: [
 							{
-								id: 'mcp-servers',
-								icon: Server,
-								href: '/admin/mcp-servers',
-								label: 'MCP Servers',
+								id: 'mcp-catalog',
+								href: '/admin/mcp-catalog',
+								label: 'MCP Catalog',
 								disabled: isBootStrapUser,
 								collapsible: false
 							},
 							{
-								id: 'mcp-registries',
-								icon: SquareLibrary,
-								href: '/admin/mcp-registries',
-								label: 'MCP Registries',
+								id: 'mcp-access-policies',
+								href: '/admin/mcp-access-policies',
+								label: 'MCP Access Policies',
 								disabled: isBootStrapUser,
+								collapsible: false
+							},
+							{
+								id: 'mcp-deployments',
+								href: '/admin/mcp-deployments',
+								label: 'MCP Deployments',
 								collapsible: false
 							},
 							{
 								id: 'audit-logs',
 								href: '/admin/audit-logs',
-								icon: Captions,
 								label: 'Audit Logs',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -217,7 +365,6 @@
 							{
 								id: 'usage',
 								href: '/admin/usage',
-								icon: ChartBarDecreasing,
 								label: 'Usage',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -225,16 +372,23 @@
 							{
 								id: 'filters',
 								href: '/admin/filters',
-								icon: Funnel,
 								label: 'Filters',
 								disabled: isBootStrapUser
 							},
-							version.current.engine === 'kubernetes'
+							version.current.engine === 'kubernetes' && !version.current.hideK8sDetails
 								? {
 										id: 'server-scheduling',
 										href: '/admin/server-scheduling',
-										icon: AlarmClock,
 										label: 'Server Scheduling',
+										collapsible: false
+									}
+								: undefined,
+							version.current.engine === 'kubernetes'
+								? {
+										id: 'image-pull-secrets',
+										href: '/admin/image-pull-secrets',
+										label: 'Image Pull Secrets',
+										disabled: isBootStrapUser,
 										collapsible: false
 									}
 								: undefined
@@ -249,14 +403,12 @@
 							{
 								id: 'skills',
 								href: '/admin/skills',
-								icon: PencilRuler,
-								label: 'Skills',
+								label: 'Skill Sources',
 								collapsible: false
 							},
 							{
 								id: 'skill-access-policies',
 								href: '/admin/skill-access-policies',
-								icon: Vault,
 								label: 'Skill Access Policies',
 								collapsible: false
 							}
@@ -271,7 +423,6 @@
 							{
 								id: 'device-overview',
 								href: '/admin/device-overview',
-								icon: LayoutDashboard,
 								label: 'Dashboard',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -279,7 +430,6 @@
 							{
 								id: 'devices',
 								href: '/admin/devices',
-								icon: ScanLine,
 								label: 'Devices',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -287,7 +437,6 @@
 							{
 								id: 'device-skills',
 								href: '/admin/device-skills',
-								icon: PencilRuler,
 								label: 'Device Skills',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -295,7 +444,6 @@
 							{
 								id: 'device-mcps',
 								href: '/admin/device-mcp-servers',
-								icon: Server,
 								label: 'Device MCP Servers',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -303,63 +451,12 @@
 							{
 								id: 'device-clients',
 								href: '/admin/device-clients',
-								icon: MonitorCheck,
 								label: 'Device Clients',
 								disabled: isBootStrapUser,
 								collapsible: false
 							}
 						]
 					},
-					...(version.current.disableLegacyChat !== true
-						? [
-								{
-									id: 'obot-chat',
-									icon: MessageCircle,
-									label: 'Legacy Chat Management',
-									disabled: isBootStrapUser,
-									collapsible: true,
-									items: [
-										{
-											id: 'chat-threads',
-											href: '/admin/chat-threads',
-											icon: MessageCircleMore,
-											label: 'Chat Threads',
-											collapsible: false
-										},
-										{
-											id: 'tasks',
-											href: '/admin/tasks',
-											icon: Cpu,
-											label: 'Tasks',
-											disabled: isBootStrapUser
-										},
-										{
-											id: 'task-runs',
-											href: '/admin/task-runs',
-											icon: CircuitBoard,
-											label: 'Task Runs',
-											disabled: isBootStrapUser
-										},
-										{
-											id: 'chat-configuration',
-											href: '/admin/chat-configuration',
-											icon: Settings,
-											label: 'Chat Configuration',
-											disabled: isBootStrapUser,
-											collapsible: false
-										},
-										{
-											id: 'launch-legacy-chat',
-											href: '/chat',
-											icon: MessageCircle,
-											label: 'Launch Legacy Chat',
-											disabled: isBootStrapUser,
-											collapsible: false
-										}
-									]
-								}
-							]
-						: []),
 					{
 						id: 'user-management',
 						icon: Users,
@@ -372,7 +469,6 @@
 							{
 								id: 'users',
 								href: '/admin/users',
-								icon: Users,
 								label: 'Users',
 								collapsible: false,
 								disabled: !version.current.authEnabled
@@ -380,7 +476,6 @@
 							{
 								id: 'groups',
 								href: '/admin/groups',
-								icon: GroupIcon,
 								label: 'Groups',
 								collapsible: false,
 								disabled: !version.current.authEnabled
@@ -388,7 +483,6 @@
 							{
 								id: 'user-roles',
 								href: '/admin/user-roles',
-								icon: UserCog,
 								label: 'User Roles',
 								collapsible: false,
 								disabled: !version.current.authEnabled
@@ -396,7 +490,6 @@
 							{
 								id: 'auth-providers',
 								href: '/admin/auth-providers',
-								icon: LockKeyhole,
 								label: 'Auth Providers',
 								disabled: !version.current.authEnabled,
 								collapsible: false
@@ -404,24 +497,21 @@
 							{
 								id: 'api-keys',
 								href: '/admin/api-keys',
-								icon: KeyRound,
 								label: 'API Keys',
 								disabled: !version.current.authEnabled,
 								collapsible: false
 							}
 						]
 					},
-
 					{
-						id: 'agent-management',
-						icon: Bot,
-						label: 'Obot Agent Management',
+						id: 'llm-gateway',
+						icon: BrainCog,
+						label: 'LLM Gateway',
 						collapsible: true,
 						items: [
 							{
 								id: 'tokens',
 								href: '/admin/token-usage',
-								icon: Coins,
 								label: 'Token Usage',
 								disabled: isBootStrapUser,
 								collapsible: false
@@ -429,15 +519,12 @@
 							{
 								id: 'model-providers',
 								href: '/admin/model-providers',
-								icon: Boxes,
 								label: 'Model Providers',
 								collapsible: false
 							},
-
 							{
 								id: 'model-access-policies',
 								href: '/admin/model-access-policies',
-								icon: LockKeyhole,
 								label: 'Model Access Policies',
 								collapsible: false
 							},
@@ -446,137 +533,97 @@
 										{
 											id: 'message-policies',
 											href: '/admin/message-policies',
-											icon: ShieldAlert,
 											label: 'Message Policies',
 											collapsible: false
 										},
 										{
 											id: 'policy-violations',
 											href: '/admin/policy-violations',
-											icon: ShieldX,
 											label: 'Message Policy Violations',
 											collapsible: false
-										}
-									]
-								: []),
-							...(version.current.nanobotIntegration
-								? [
-										{
-											id: 'admin-agents',
-											href: '/admin/agents',
-											icon: Bots,
-											label: 'Agents',
-											collapsible: false,
-											disabled: isBootStrapUser || !agentLinkEnabled
-										},
-										{
-											id: 'launch-agent-chat',
-											href: '/agent',
-											icon: BotMessageSquare,
-											label: 'Launch Agent',
-											disabled: isBootStrapUser || !agentLinkEnabled,
-											collapsible: false,
-											noteIcon: !agentLinkEnabled ? LockOpen : undefined,
-											note: !agentLinkEnabled ? renderAgentDisabledNote : undefined
 										}
 									]
 								: [])
 						]
 					},
+					...agentManagementLinks,
 					{
-						id: 'app-preferences',
-						href: '/admin/app-preferences',
-						icon: Palette,
-						label: 'Branding',
-						disabled: false,
-						collapsible: false
+						id: 'app-management',
+						icon: LayoutGrid,
+						label: 'App Management',
+						collapsible: true,
+						items: [
+							{
+								id: 'license',
+								href: '/admin/license',
+								label: 'License',
+								disabled: false,
+								collapsible: false
+							},
+							{
+								id: 'branding',
+								href: '/admin/branding',
+								label: 'Branding',
+								disabled: false,
+								collapsible: false
+							},
+							{
+								id: 'app-notification',
+								href: '/admin/app-notification',
+								label: 'App Notification',
+								disabled: false,
+								collapsible: false
+							}
+						]
 					}
 				]
-			: isAtLeastPowerUser
-				? [
-						{
-							id: 'mcp-server-management',
-							icon: RadioTower,
-							label: 'MCP Management',
-							collapsible: false,
-							disabled: false,
-							items: [
-								{
-									id: 'mcp-servers',
-									href: '/mcp-servers',
-									icon: Server,
-									label: 'MCP Servers',
-									disabled: false,
-									collapsible: false
-								},
-								...(isAtLeastPowerUserPlus
-									? [
-											{
-												id: 'mcp-registries',
-												href: '/mcp-registries',
-												icon: GlobeLock,
-												label: 'MCP Registries',
-												disabled: false,
-												collapsible: false
-											}
-										]
-									: []),
-								{
-									id: 'audit-logs',
-									href: '/audit-logs',
-									icon: Captions,
-									label: 'Audit Logs',
-									disabled: false,
-									collapsible: false
-								},
-								{
-									id: 'usage',
-									href: '/usage',
-									icon: ChartBarDecreasing,
-									label: 'Usage',
-									disabled: false,
-									collapsible: false
-								}
-							]
-						},
-						...chatLinks
-					]
-				: [
-						{
-							id: 'mcp-server-management',
-							icon: RadioTower,
-							label: 'MCP Management',
-							collapsible: false,
-							disabled: false,
-							items: [
-								{
-									id: 'mcp-servers',
-									href: '/mcp-servers',
-									icon: Server,
-									label: 'MCP Servers',
-									disabled: false,
-									collapsible: false
-								},
-								{
-									id: 'audit-logs',
-									href: '/audit-logs',
-									icon: Captions,
-									label: 'Audit Logs',
-									disabled: false,
-									collapsible: false
-								},
-								{
-									id: 'usage',
-									href: '/usage',
-									icon: ChartBarDecreasing,
-									label: 'Usage',
-									disabled: false,
-									collapsible: false
-								}
-							]
-						},
-						...chatLinks
-					]
+			: [
+					{
+						id: 'mcp-server-management',
+						icon: RadioTower,
+						label: 'MCP Management',
+						collapsible: true,
+						disabled: false,
+						items: [
+							...(isAtLeastPowerUser
+								? [
+										{
+											id: 'mcp-catalog',
+											href: '/mcp-catalog',
+											label: 'MCP Catalog',
+											disabled: false,
+											collapsible: false
+										},
+										...(isAtLeastPowerUserPlus
+											? [
+													{
+														id: 'mcp-access-policies',
+														href: '/mcp-access-policies',
+														label: 'MCP Access Policies',
+														disabled: false,
+														collapsible: false
+													}
+												]
+											: [])
+									]
+								: []),
+							{
+								id: 'audit-logs',
+								href: '/audit-logs',
+								label: 'Audit Logs',
+								disabled: false,
+								collapsible: false
+							},
+							{
+								id: 'usage',
+								href: '/usage',
+								label: 'Usage',
+								disabled: false,
+								collapsible: false
+							}
+						]
+					}
+				]
 	);
 
 	$effect(() => {
@@ -585,23 +632,92 @@
 		}
 	});
 
-	const excludeConfigureBanner = ['/admin/model-providers', '/admin/auth-providers'];
-	const isAdminRoute = $derived(pathname.includes('/admin'));
+	afterNavigate(async ({ to }) => {
+		if (to && managementLinks.length > 0) {
+			if (!isAdvancedPaneRoute(to.url.pathname)) {
+				showAdvancedPane = false;
+			} else {
+				showAdvancedPane = true;
+				const currentPath = to.url.pathname;
+				const parentNavLink = managementLinks.find((link) =>
+					link.items?.find(
+						(item) =>
+							item.href && (currentPath === item.href || currentPath.startsWith(`${item.href}/`))
+					)
+				);
+				if (parentNavLink && isNavCollapsed(parentNavLink.id)) {
+					toggleNavCollapsed(parentNavLink.id);
+				}
+			}
+		}
 
+		await restoreSidebarScroll();
+	});
+
+	const isAdminRoute = $derived(pathname.includes('/admin'));
+	const isAgentRoute = $derived(pathname === '/agent' || pathname.startsWith('/agent/'));
+	const excludeConfigureBanner = ['/admin/model-providers', '/admin/auth-providers'];
 	$effect(() => {
 		const isAdminOrBootstrapUser =
 			profile.current.loaded &&
 			(profile.current.hasAdminAccess?.() || profile.current.isBootstrapUser?.());
 		if (isAdminOrBootstrapUser && isAdminRoute) {
 			adminConfigStore.initialize();
-			if (collapsed['agent-management'] === undefined) {
-				collapsed['agent-management'] = true;
-			}
 		}
 	});
 
 	untrack(() => (layoutContext?.initLayout ?? defaultInitLayout)());
 	const layout = untrack(() => (layoutContext?.getLayout ?? defaultGetLayout)());
+
+	type BannerDismissState = {
+		dismissedAt?: string;
+	};
+
+	let bannerDismissed = localState<BannerDismissState | undefined>('@obot/banner', undefined, {
+		parse: (ls) => {
+			if (!ls) return undefined;
+			try {
+				const parsed = JSON.parse(ls) as string | BannerDismissState;
+				if (typeof parsed === 'string') {
+					return { dismissedAt: parsed } satisfies BannerDismissState;
+				} else if (parsed && typeof parsed === 'object') {
+					return {
+						dismissedAt: typeof parsed.dismissedAt === 'string' ? parsed.dismissedAt : undefined
+					} satisfies BannerDismissState;
+				} else return undefined;
+			} catch (_err) {
+				return undefined;
+			}
+		}
+	});
+
+	function handleDismissBanner() {
+		bannerDismissed.current = {
+			dismissedAt: new Date().toISOString()
+		} satisfies BannerDismissState;
+	}
+
+	let showAppNotificationBanner = $derived.by(() => {
+		if (isAgentRoute) return false;
+
+		const appNotification = appNotificationStore.current;
+		if (!appNotification?.banner?.enabled) return false;
+		if (!appNotification.banner.dismissible) return true; // enabled & not dismissible, always show
+		if (!bannerDismissed.isReady) return false;
+
+		const dismissedAt = bannerDismissed.current?.dismissedAt;
+		const dismissedDate = dismissedAt ? new Date(dismissedAt) : undefined;
+		const hasValidDismissedAt =
+			dismissedDate !== undefined && !Number.isNaN(dismissedDate.getTime());
+		const wasBannerUpdatedAfterDismissal =
+			appNotification?.updated &&
+			hasValidDismissedAt &&
+			dismissedDate <= new Date(appNotification.updated);
+		return !!(
+			!hasValidDismissedAt ||
+			(wasBannerUpdatedAfterDismissal && appNotification.banner.resetDismissed)
+		);
+	});
 </script>
 
 <div class="flex min-h-dvh flex-col items-center">
@@ -611,7 +727,7 @@
 		{:else if layout.sidebarOpen && !hideSidebar}
 			<div
 				class={twMerge(
-					'bg-background flex max-h-dvh w-full min-w-dvw shrink-0 flex-col md:w-1/6 md:max-w-xl md:min-w-[310px]',
+					'bg-base-100 dark:bg-base-200 flex max-h-dvh w-full min-w-dvw shrink-0 flex-col md:w-1/6 md:max-w-xl md:min-w-[310px]',
 					classes?.sidebarRoot
 				)}
 				transition:slide={{ axis: 'x' }}
@@ -622,122 +738,57 @@
 				</div>
 
 				<div
+					bind:this={sidebarScroll}
 					class={twMerge(
 						'text-md scrollbar-default-thin flex max-h-[calc(100vh-64px)] grow flex-col gap-8 overflow-y-auto pr-3 pl-2 font-medium',
 						classes?.sidebar
 					)}
 				>
-					<div class="flex flex-col gap-1">
-						{#each navLinks as link (link.id)}
-							<div class="flex">
-								<div class="flex w-full items-center" id={link.id}>
-									{#if link.disabled}
-										<div class="sidebar-link disabled">
-											<link.icon class="size-5" />
-											{link.label}
-										</div>
-									{:else if link.href}
-										<a
-											href={resolve(link.href as `/${string}`)}
-											class={twMerge(
-												'sidebar-link',
-												link.href && link.href === pathname && 'bg-surface2'
-											)}
-										>
-											<link.icon class="size-5" />
-											{link.label}
-										</a>
-									{:else}
-										<div class="sidebar-link no-link">
-											<link.icon class="size-5" />
-											{link.label}
-										</div>
-									{/if}
+					{#if showAdvancedPane}
+						<div class="flex flex-col gap-0.5 h-full" in:slide={{ axis: 'x', duration: 100 }}>
+							<button class="sidebar-link" onclick={() => (showAdvancedPane = false)}>
+								<ChevronLeft class="size-5 text-muted-content" />
+								<span class="uppercase text-xs font-semibold tracking-wide text-muted-content">
+									Back to App
+								</span>
+							</button>
+							{#each managementLinks as link (link.id)}
+								{@render navLink(link)}
+							{/each}
+						</div>
+					{:else}
+						<div class="flex flex-col gap-0.5 h-full">
+							{#each defaultLinks as link (link.id)}
+								{@render navLink(link)}
+							{/each}
 
-									{#if link.noteIcon && link.note}
-										<InfoTooltip icon={link.noteIcon} interactive>
-											{@render link.note()}
-										</InfoTooltip>
-									{/if}
-								</div>
-								{#if link.collapsible}
-									<button class="px-2" onclick={() => (collapsed[link.id] = !collapsed[link.id])}>
-										{#if collapsed[link.id]}
-											<ChevronUp class="size-5" />
-										{:else}
-											<ChevronDown class="size-5" />
-										{/if}
-									</button>
-								{/if}
-							</div>
-							{#if !collapsed[link.id]}
-								<div in:slide={{ axis: 'y' }}>
-									{#if onRenderSubContent}
-										{@render onRenderSubContent(link.label)}
-									{/if}
-									{#if link.items}
-										<div class="flex flex-col px-7 text-sm font-light">
-											{#each link.items as item (item.href)}
-												<div class="relative flex items-center gap-2" id={item.id}>
-													<div
-														class={twMerge(
-															'bg-surface3 absolute top-1/2 left-0 h-full w-0.5 -translate-x-3 -translate-y-1/2',
-															item.href === pathname && 'bg-primary'
-														)}
-													></div>
-													{#if item.disabled}
-														<div class="sidebar-link disabled">
-															<div class="flex items-center gap-1 opacity-50">
-																<item.icon class="size-4" />
-																{item.label}
-															</div>
-														</div>
-													{:else if item.href}
-														<a
-															href={resolve(item.href as `/${string}`)}
-															class={twMerge(
-																'sidebar-link',
-																item.href === pathname && 'bg-surface2'
-															)}
-														>
-															<item.icon class="size-4" />
-															{item.label}
-														</a>
-													{:else}
-														<div class="sidebar-link disabled">
-															<item.icon class="size-4" />
-															{item.label}
-														</div>
-													{/if}
-													{#if item.noteIcon && item.note}
-														<InfoTooltip icon={item.noteIcon} interactive>
-															{@render item.note()}
-														</InfoTooltip>
-													{/if}
-												</div>
-											{/each}
-										</div>
-									{/if}
-								</div>
+							<div class="flex grow"></div>
+
+							{#if managementLinks.length > 0}
+								<button class="sidebar-link" onclick={() => (showAdvancedPane = true)}>
+									<Settings class="size-5 text-muted-content" />
+									<span class="uppercase text-xs font-semibold tracking-wide text-muted-content">
+										{profile.current.hasAdminAccess?.() ? 'Administration' : 'Advanced Settings'}
+									</span>
+								</button>
 							{/if}
-						{/each}
-					</div>
+						</div>
+					{/if}
 				</div>
 
 				<div class="flex justify-end px-3 py-2">
-					<button
-						use:tooltip={'Close Sidebar'}
-						class="icon-button"
+					<IconButton
+						tooltip={{ text: 'Close Sidebar' }}
 						onclick={() => (layout.sidebarOpen = false)}
 					>
-						<SidebarClose class="size-6" />
-					</button>
+						<PanelLeftClose class="size-6" />
+					</IconButton>
 				</div>
 			</div>
 			{#if !responsive.isMobile && !disableResize}
 				<div
 					role="none"
-					class="h-inherit border-r-surface2 dark:border-r-surface2 relative -ml-3 w-3 cursor-col-resize border-r"
+					class="h-inherit border-r-base-300 dark:border-r-base-300 relative -ml-3 w-3 cursor-col-resize border-r"
 					use:columnResize={{ column: nav }}
 				></div>
 			{/if}
@@ -746,53 +797,59 @@
 		<Render
 			class={twMerge(
 				'default-scrollbar-thin relative flex h-svh w-full min-w-0 grow flex-col overflow-y-auto',
-				whiteBackground ? 'bg-background' : 'bg-surface1 dark:bg-background'
+				whiteBackground ? 'bg-base-100' : 'bg-base-200 dark:bg-base-100'
 			)}
 			component={main?.component}
 			as="main"
 			{...main?.props}
 		>
-			{#if banner}
-				{@render banner()}
-			{/if}
-			<Navbar
-				class={twMerge('dark:bg-background sticky top-0 left-0 z-50 w-full', classes?.navbar)}
-				{hideProfileButton}
-			>
-				{#snippet leftContent()}
-					{#if overrideLeftMenu}
-						{@render overrideLeftMenu()}
-					{:else if (!layout.sidebarOpen || hideSidebar) && !leftSidebar}
-						<BetaLogo />
-					{/if}
-				{/snippet}
-				{#snippet centerContent()}
-					{#if (layout.sidebarOpen && !hideSidebar) || alwaysShowHeaderTitle}
-						<div
-							class={twMerge(
-								'flex w-full items-center gap-2',
-								showBackButton ? 'md:ml-4' : 'md:mx-6'
-							)}
-						>
-							{@render layoutHeaderContent()}
-						</div>
-					{/if}
-				{/snippet}
-				{#snippet rightContent()}
-					{#if rightNavActions && layout.sidebarOpen && !hideSidebar}
-						{@render rightNavActions()}
-					{/if}
-				{/snippet}
-				{#snippet rightMenu()}
-					{#if overrideRightMenu}
-						{@render overrideRightMenu()}
-					{:else if !hideProfileButton}
-						<div class="flex h-16 flex-shrink-0 items-center">
-							<Profile />
-						</div>
-					{/if}
-				{/snippet}
-			</Navbar>
+			<div class="sticky top-0 left-0 z-50 w-full">
+				{#if banner}
+					{@render banner()}
+				{:else if (version.current.licenseEntitlementViolations?.length ?? 0) > 0}
+					<LicenseViolationBanner />
+				{:else if showAppNotificationBanner}
+					<AppNotificationBanner
+						data={appNotificationStore.current?.banner}
+						onDismiss={handleDismissBanner}
+					/>
+				{/if}
+				<Navbar class={twMerge('dark:bg-base-100', classes?.navbar)} {hideProfileButton}>
+					{#snippet leftContent()}
+						{#if overrideLeftMenu}
+							{@render overrideLeftMenu()}
+						{:else if (!layout.sidebarOpen || hideSidebar) && !leftSidebar}
+							<BetaLogo />
+						{/if}
+					{/snippet}
+					{#snippet centerContent()}
+						{#if (layout.sidebarOpen && !hideSidebar) || alwaysShowHeaderTitle}
+							<div
+								class={twMerge(
+									'flex w-full items-center gap-2',
+									showBackButton ? 'md:ml-4' : 'md:mx-6'
+								)}
+							>
+								{@render layoutHeaderContent()}
+							</div>
+						{/if}
+					{/snippet}
+					{#snippet rightContent()}
+						{#if rightNavActions && layout.sidebarOpen && !hideSidebar}
+							{@render rightNavActions()}
+						{/if}
+					{/snippet}
+					{#snippet rightMenu()}
+						{#if overrideRightMenu}
+							{@render overrideRightMenu()}
+						{:else if !hideProfileButton}
+							<div class="flex h-16 shrink-0 items-center">
+								<Profile />
+							</div>
+						{/if}
+					{/snippet}
+				</Navbar>
+			</div>
 
 			<div
 				class={twMerge(
@@ -812,12 +869,12 @@
 					{#if (!layout.sidebarOpen || hideSidebar) && !alwaysShowHeaderTitle}
 						<div
 							class={twMerge(
-								'flex w-full items-center justify-between gap-2 pb-4',
+								'flex w-full items-center justify-between gap-2 pb-4 flex-wrap md:flex-nowrap',
 								classes?.collapsedSidebarHeaderContent
 							)}
 						>
 							{@render layoutHeaderContent()}
-							<div class="flex flex-shrink-0 items-center gap-2">
+							<div class="flex shrink-0 items-center gap-2">
 								{#if rightNavActions}
 									{@render rightNavActions()}
 								{/if}
@@ -840,13 +897,9 @@
 
 	{#if !layout.sidebarOpen && !hideSidebar && !leftSidebar}
 		<div class="absolute bottom-2 left-2 z-30" in:fade={{ delay: 300 }}>
-			<button
-				class="icon-button"
-				onclick={() => (layout.sidebarOpen = true)}
-				use:tooltip={'Open Sidebar'}
-			>
-				<SidebarOpen class="size-6" />
-			</button>
+			<IconButton onclick={() => (layout.sidebarOpen = true)} tooltip={{ text: 'Open Sidebar' }}>
+				<PanelLeftOpen class="size-6" />
+			</IconButton>
 		</div>
 	{/if}
 </div>
@@ -861,8 +914,8 @@
 
 {#snippet layoutHeaderContent()}
 	{#if showBackButton}
-		<button
-			class="icon-button flex-shrink-0"
+		<IconButton
+			class="btn btn-square btn-ghost shrink-0"
 			onclick={() => {
 				if (onBackButtonClick) {
 					onBackButtonClick();
@@ -872,7 +925,7 @@
 			}}
 		>
 			<ChevronLeft class="size-6" />
-		</button>
+		</IconButton>
 	{/if}
 	{#if title}
 		<h1
@@ -907,6 +960,119 @@
 	{/if}
 {/snippet}
 
+{#snippet navLink(link: NavLink)}
+	{@const isActive = link.href && (link.href === pathname || pathname.startsWith(`${link.href}/`))}
+	<div class="flex">
+		<div class="flex w-full items-center" id={link.id}>
+			{#if link.disabled}
+				<div class="sidebar-link disabled">
+					{#if link.icon}
+						<link.icon class="size-5" />
+					{/if}
+					{link.label}
+				</div>
+			{:else if link.href}
+				<a
+					href={resolve(link.href as `/${string}`)}
+					class={twMerge('sidebar-link', isActive && 'bg-base-300')}
+					onclick={saveSidebarScroll}
+				>
+					{#if link.icon}
+						<link.icon class="size-5" />
+					{/if}
+					{link.label}
+					{#if link.beta}
+						<span class="badge badge-primary badge-xs">Beta</span>
+					{/if}
+				</a>
+			{:else}
+				<div class="sidebar-link no-link">
+					{#if link.icon}
+						<link.icon class="size-5" />
+					{/if}
+					{link.label}
+				</div>
+			{/if}
+
+			{#if link.noteIcon && link.note}
+				<InfoTooltip icon={link.noteIcon} interactive>
+					{@render link.note()}
+				</InfoTooltip>
+			{/if}
+		</div>
+		{#if link.collapsible}
+			<button class="px-2" onclick={() => toggleNavCollapsed(link.id)}>
+				{#if isNavCollapsed(link.id)}
+					<ChevronDown class="size-5" />
+				{:else}
+					<ChevronUp class="size-5" />
+				{/if}
+			</button>
+		{/if}
+	</div>
+	{#if !isNavCollapsed(link.id)}
+		<div
+			in:navSectionSlide={{ id: link.id, axis: 'y' }}
+			out:navSectionSlide={{ id: link.id, axis: 'y' }}
+			onintroend={() => clearNavSectionAnimation(link.id)}
+			onoutroend={() => clearNavSectionAnimation(link.id)}
+		>
+			{#if onRenderSubContent}
+				{@render onRenderSubContent(link.label)}
+			{/if}
+			{#if link.items}
+				<div class="flex flex-col px-7 text-sm font-light mb-2">
+					{#each link.items as item (item.href)}
+						{@const isActive =
+							item.href && (item.href === pathname || pathname.startsWith(`${item.href}/`))}
+						<div class="relative flex items-center gap-2" id={item.id}>
+							<div
+								class={twMerge(
+									'bg-base-400 absolute top-1/2 left-0 h-full w-0.5 -translate-x-3 -translate-y-1/2',
+									isActive && 'bg-primary'
+								)}
+							></div>
+							{#if item.disabled}
+								<div class="sidebar-link disabled">
+									<div class="flex items-center gap-1 opacity-50">
+										{#if item.icon}
+											<item.icon class="size-4" />
+										{/if}
+										{item.label}
+									</div>
+								</div>
+							{:else if item.href}
+								<a
+									href={resolve(item.href as `/${string}`)}
+									class={twMerge('sidebar-link', isActive && 'bg-base-300')}
+									onclick={saveSidebarScroll}
+								>
+									{#if item.icon}
+										<item.icon class="size-4" />
+									{/if}
+									{item.label}
+								</a>
+							{:else}
+								<div class="sidebar-link disabled">
+									{#if item.icon}
+										<item.icon class="size-4" />
+									{/if}
+									{item.label}
+								</div>
+							{/if}
+							{#if item.noteIcon && item.note}
+								<InfoTooltip icon={item.noteIcon} interactive>
+									{@render item.note()}
+								</InfoTooltip>
+							{/if}
+						</div>
+					{/each}
+				</div>
+			{/if}
+		</div>
+	{/if}
+{/snippet}
+
 <style lang="postcss">
 	.sidebar-link {
 		display: flex;
@@ -917,7 +1083,7 @@
 		padding: 0.5rem;
 		transition: background-color 200ms;
 		&:hover {
-			background-color: var(--surface3);
+			background-color: var(--color-base-400);
 		}
 
 		&.disabled {

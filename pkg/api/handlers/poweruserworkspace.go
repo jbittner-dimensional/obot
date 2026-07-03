@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/gptscript-ai/go-gptscript"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/pkg/accesscontrolrule"
 	"github.com/obot-platform/obot/pkg/api"
+	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/mcp"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -15,14 +15,16 @@ import (
 )
 
 type PowerUserWorkspaceHandler struct {
-	serverURL string
-	acrHelper *accesscontrolrule.Helper
+	serverURL                 string
+	acrHelper                 *accesscontrolrule.Helper
+	secretBindingAllowedLabel string
 }
 
-func NewPowerUserWorkspaceHandler(serverURL string, acrHelper *accesscontrolrule.Helper) *PowerUserWorkspaceHandler {
+func NewPowerUserWorkspaceHandler(serverURL string, acrHelper *accesscontrolrule.Helper, secretBindingAllowedLabel string) *PowerUserWorkspaceHandler {
 	return &PowerUserWorkspaceHandler{
-		serverURL: serverURL,
-		acrHelper: acrHelper,
+		serverURL:                 serverURL,
+		acrHelper:                 acrHelper,
+		secretBindingAllowedLabel: secretBindingAllowedLabel,
 	}
 }
 
@@ -81,7 +83,7 @@ func (p *PowerUserWorkspaceHandler) ListAllEntries(req api.Context) error {
 		}
 
 		for _, entry := range list2.Items {
-			catalogEntries = append(catalogEntries, ConvertMCPServerCatalogEntryWithWorkspace(entry, item.Name, item.Spec.UserID))
+			catalogEntries = append(catalogEntries, ConvertMCPServerCatalogEntryWithWorkspace(entry, item.Name, item.Spec.UserID, p.serverURL))
 		}
 	}
 
@@ -112,7 +114,7 @@ func (p *PowerUserWorkspaceHandler) ListAllServers(req api.Context) error {
 
 	var credMap map[string]map[string]string
 	if len(credCtxs) > 0 {
-		creds, err := req.GPTClient.ListCredentials(req.Context(), gptscript.ListCredentialsOptions{
+		creds, err := req.GatewayClient.ListCredentials(req.Context(), gateway.ListCredentialsOptions{
 			CredentialContexts: credCtxs,
 		})
 		if err != nil {
@@ -121,12 +123,12 @@ func (p *PowerUserWorkspaceHandler) ListAllServers(req api.Context) error {
 
 		credMap = make(map[string]map[string]string, len(creds))
 		for _, cred := range creds {
-			if _, ok := credMap[cred.ToolName]; !ok {
-				c, err := req.GPTClient.RevealCredential(req.Context(), []string{cred.Context}, cred.ToolName)
-				if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+			if _, ok := credMap[cred.Name]; !ok {
+				c, err := req.GatewayClient.RevealCredential(req.Context(), []string{cred.Context}, cred.Name)
+				if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 					return fmt.Errorf("failed to find credential: %w", err)
 				}
-				credMap[cred.ToolName] = c.Env
+				credMap[cred.Name] = c.Secrets
 			}
 		}
 	}
@@ -141,7 +143,7 @@ func (p *PowerUserWorkspaceHandler) ListAllServers(req api.Context) error {
 			return fmt.Errorf("failed to determine slug: %w", err)
 		}
 
-		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name])
+		mergedEnv, err := mcp.MergeBoundCreds(req.Context(), req.LocalK8sClient, req.ObotNamespace, server.Spec.Manifest.Env, server.Spec.Manifest.RemoteConfig, credMap[server.Name], p.secretBindingAllowedLabel)
 		if err != nil {
 			return fmt.Errorf("failed to resolve secret bindings for server %s: %w", server.Name, err)
 		}
@@ -217,7 +219,7 @@ func (p *PowerUserWorkspaceHandler) ListAllServersForAllEntries(req api.Context)
 
 	var credMap map[string]map[string]string
 	if len(credCtxs) > 0 {
-		creds, err := req.GPTClient.ListCredentials(req.Context(), gptscript.ListCredentialsOptions{
+		creds, err := req.GatewayClient.ListCredentials(req.Context(), gateway.ListCredentialsOptions{
 			CredentialContexts: credCtxs,
 		})
 		if err != nil {
@@ -226,12 +228,12 @@ func (p *PowerUserWorkspaceHandler) ListAllServersForAllEntries(req api.Context)
 
 		credMap = make(map[string]map[string]string, len(creds))
 		for _, cred := range creds {
-			if _, ok := credMap[cred.ToolName]; !ok {
-				c, err := req.GPTClient.RevealCredential(req.Context(), []string{cred.Context}, cred.ToolName)
-				if err != nil && !errors.As(err, &gptscript.ErrNotFound{}) {
+			if _, ok := credMap[cred.Name]; !ok {
+				c, err := req.GatewayClient.RevealCredential(req.Context(), []string{cred.Context}, cred.Name)
+				if err != nil && !errors.As(err, &gateway.CredentialNotFoundError{}) {
 					return fmt.Errorf("failed to find credential: %w", err)
 				}
-				credMap[cred.ToolName] = c.Env
+				credMap[cred.Name] = c.Secrets
 			}
 		}
 	}

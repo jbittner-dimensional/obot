@@ -10,7 +10,6 @@ var (
 	_ fields.Fields = (*Model)(nil)
 	_ Aliasable     = (*Model)(nil)
 	_ Generationed  = (*Model)(nil)
-	_ DeleteRefs    = (*Model)(nil)
 )
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -20,12 +19,6 @@ type Model struct {
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              ModelSpec   `json:"spec,omitempty"`
 	Status            ModelStatus `json:"status,omitempty"`
-}
-
-func (m *Model) DeleteRefs() []Ref {
-	return []Ref{
-		{ObjType: &ToolReference{}, Name: m.Spec.Manifest.ModelProvider},
-	}
 }
 
 func (m *Model) Has(field string) (exists bool) {
@@ -73,6 +66,14 @@ func (m *Model) SetObservedGeneration(gen int64) {
 	m.Status.ObservedGeneration = gen
 }
 
+// GetCost returns OverrideCost when set, otherwise the synced Cost.
+func (m *Model) GetCost() types.ModelCost {
+	if m.Spec.Manifest.OverrideCost != nil {
+		return *m.Spec.Manifest.OverrideCost
+	}
+	return m.Status.Cost
+}
+
 type ModelSpec struct {
 	Manifest types.ModelManifest `json:"manifest,omitempty"`
 }
@@ -80,6 +81,8 @@ type ModelSpec struct {
 type ModelStatus struct {
 	AliasAssigned      bool  `json:"aliasAssigned,omitempty"`
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Cost is the synced model cost.
+	Cost types.ModelCost `json:"cost,omitzero"`
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

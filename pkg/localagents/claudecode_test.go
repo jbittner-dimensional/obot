@@ -50,12 +50,13 @@ func TestClaudeCodeInstallBootstrapWritesExpectedSkills(t *testing.T) {
 		t.Fatalf("Installed count = %d, want 4: %#v", len(result.Installed), result.Installed)
 	}
 
-	for _, name := range []string{"obot", "obot-search-skills", "obot-install-skill", "obot-scan"} {
+	for _, name := range []string{"obot", "obot-search-skills", "obot-search-mcp-servers", "obot-install-skill"} {
 		content := readFile(t, filepath.Join(home, ".claude", "skills", name, skillformat.SkillMainFile))
 		if !strings.Contains(content, "Obot") && !strings.Contains(content, "obot") {
 			t.Fatalf("%s content did not look like an Obot bootstrap skill:\n%s", name, content)
 		}
 	}
+	assertFileContains(t, filepath.Join(home, ".claude", "skills", "obot-search-mcp-servers", skillformat.SkillMainFile), "obot mcp search")
 }
 
 func TestClaudeCodeInstallBootstrapOverwritesExistingContent(t *testing.T) {

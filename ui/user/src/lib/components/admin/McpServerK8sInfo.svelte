@@ -2,9 +2,10 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { DEFAULT_MCP_CATALOG_ID } from '$lib/constants';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
 		AdminService,
-		ChatService,
+		UserService,
 		Group,
 		type K8sServerDetail,
 		type MCPCatalogEntry,
@@ -21,14 +22,7 @@
 	import SensitiveInput from '../SensitiveInput.svelte';
 	import Table from '../table/Table.svelte';
 	import DeploymentLogs from './DeploymentLogs.svelte';
-	import {
-		AlertTriangle,
-		Info,
-		LoaderCircle,
-		RotateCcw,
-		RefreshCw,
-		CircleFadingArrowUp
-	} from 'lucide-svelte';
+	import { TriangleAlert, Info, RotateCcw, RefreshCw, CircleFadingArrowUp } from '@lucide/svelte';
 	import { onDestroy, onMount } from 'svelte';
 	import { twMerge } from 'tailwind-merge';
 
@@ -47,6 +41,7 @@
 		mcpServer?: MCPCatalogServer;
 		readonly?: boolean;
 		compositeParentName?: string;
+		hideTitle?: boolean;
 	}
 
 	const {
@@ -61,7 +56,8 @@
 		mcpServer,
 		compositeParentName,
 		entity = 'catalog',
-		readonly
+		readonly,
+		hideTitle
 	}: Props = $props();
 
 	let listK8sInfo = $state<Promise<K8sServerDetail | undefined>>();
@@ -105,16 +101,18 @@
 		if (!hasAdminAccess) return Promise.resolve<K8sServerDetail | undefined>(undefined);
 		return entity === 'workspace' && entityId
 			? catalogEntry?.id
-				? ChatService.getWorkspaceCatalogEntryServerK8sDetails(
+				? UserService.getWorkspaceCatalogEntryServerK8sDetails(
 						entityId,
 						catalogEntry.id,
 						mcpServerId,
 						{ dontLogErrors }
 					)
-				: ChatService.getWorkspaceK8sServerDetail(entityId, mcpServerId, { dontLogErrors })
+				: UserService.getWorkspaceK8sServerDetail(entityId, mcpServerId, { dontLogErrors })
 			: entity === 'webhook-validation'
 				? AdminService.getMCPFilterDetails(mcpServerId, { dontLogErrors })
-				: AdminService.getK8sServerDetail(mcpServerId, { dontLogErrors });
+				: entity === 'catalog' && entityId && mcpServer && !mcpServer.catalogEntryID
+					? AdminService.getMcpCatalogServerK8sDetail(entityId, mcpServerId, { dontLogErrors })
+					: AdminService.getK8sServerDetail(mcpServerId, { dontLogErrors });
 	}
 
 	function getK8sSettingsStatus() {
@@ -122,7 +120,7 @@
 			return Promise.resolve<ServerK8sSettings | undefined>(undefined);
 		return entity === 'workspace' && entityId
 			? catalogEntry?.id
-				? ChatService.getWorkspaceCatalogEntryServerK8sSettingsStatus(
+				? UserService.getWorkspaceCatalogEntryServerK8sSettingsStatus(
 						entityId,
 						catalogEntry.id,
 						mcpServerId,
@@ -130,7 +128,7 @@
 							dontLogErrors
 						}
 					)
-				: ChatService.getWorkspaceK8sServerStatus(entityId, mcpServerId, {
+				: UserService.getWorkspaceK8sServerStatus(entityId, mcpServerId, {
 						dontLogErrors
 					})
 			: catalogEntry?.id
@@ -149,9 +147,17 @@
 				? AdminService.revealMCPFilter(mcpServerId, {
 						dontLogErrors: true
 					})
-				: ChatService.revealSingleOrRemoteMcpServer(mcpServerId, {
-						dontLogErrors: true
-					})
+				: entity === 'catalog' && entityId
+					? AdminService.revealMcpCatalogServer(entityId, mcpServerId, {
+							dontLogErrors: true
+						})
+					: entity === 'workspace' && entityId
+						? UserService.revealWorkspaceMCPCatalogServer(entityId, mcpServerId, {
+								dontLogErrors: true
+							})
+						: UserService.revealSingleOrRemoteMcpServer(mcpServerId, {
+								dontLogErrors: true
+							})
 			: Promise.resolve<Record<string, string>>({});
 		listK8sInfo = getK8sInfo();
 		listK8sSettingsStatus = getK8sSettingsStatus();
@@ -186,15 +192,17 @@
 		try {
 			await (entity === 'workspace' && entityId
 				? catalogEntry?.id
-					? ChatService.restartWorkspaceCatalogEntryServerDeployment(
+					? UserService.restartWorkspaceCatalogEntryServerDeployment(
 							entityId,
 							catalogEntry.id,
 							mcpServerId
 						)
-					: ChatService.restartWorkspaceK8sServerDeployment(entityId, mcpServerId)
+					: UserService.restartWorkspaceK8sServerDeployment(entityId, mcpServerId)
 				: entity === 'webhook-validation'
 					? AdminService.restartMCPFilter(mcpServerId)
-					: AdminService.restartK8sDeployment(mcpServerId));
+					: entity === 'catalog' && entityId
+						? AdminService.restartMcpCatalogServerDeployment(entityId, mcpServerId)
+						: UserService.restartK8sDeployment(mcpServerId));
 			// Refresh the k8s info after restart
 			listK8sInfo = getK8sInfo();
 		} catch (err) {
@@ -275,12 +283,12 @@
 		try {
 			await (entity === 'workspace' && entityId
 				? catalogEntry?.id
-					? ChatService.redeployWorkspaceCatalogEntryServerWithK8sSettings(
+					? UserService.redeployWorkspaceCatalogEntryServerWithK8sSettings(
 							entityId,
 							catalogEntry.id,
 							mcpServerId
 						)
-					: ChatService.redeployWorkspaceK8sServerWithK8sSettings(entityId, mcpServerId)
+					: UserService.redeployWorkspaceK8sServerWithK8sSettings(entityId, mcpServerId)
 				: catalogEntry?.id
 					? AdminService.redeployMCPCatalogServerWithK8sSettings(catalogEntry.id, mcpServerId)
 					: AdminService.redeployWithK8sSettings(
@@ -305,6 +313,7 @@
 		dynamicFile?: boolean;
 		secretBinding?: MCPSecretBinding;
 	};
+	type MissingSecretBinding = { label: string; secretName?: string; secretKey?: string };
 
 	function compileRevealedValues(
 		revealedValues?: Record<string, string>,
@@ -384,12 +393,28 @@
 
 	const missingSecretBindings = $derived(getMissingSecretBindings());
 
-	function getMissingSecretBindings() {
+	const hasNonSecretMissingConfig = $derived.by(() => {
+		const manifest = mcpServer?.manifest ?? catalogEntry?.manifest;
+		if (manifest?.runtime === 'composite') return false; // backend only propagates secret-bound missing for composites
 		const missingEnvKeys = new Set(mcpServer?.missingRequiredEnvVars ?? []);
-		const missingHeaderKeys = new Set(mcpServer?.missingRequiredHeaders ?? []);
-		const results: { label: string; secretName: string; secretKey: string }[] = [];
+		const missingHeaderKeys = new Set(mcpServer?.missingRequiredHeader ?? []);
+		return missingEnvKeys.size + missingHeaderKeys.size > missingSecretBindings.length;
+	});
 
-		for (const env of catalogEntry?.manifest.env ?? []) {
+	function getMissingSecretBindings(): MissingSecretBinding[] {
+		const missingEnvKeys = new Set(mcpServer?.missingRequiredEnvVars ?? []);
+		const missingHeaderKeys = new Set(mcpServer?.missingRequiredHeader ?? []);
+		const manifest = mcpServer?.manifest ?? catalogEntry?.manifest;
+		const results: MissingSecretBinding[] = [];
+
+		if (manifest?.runtime === 'composite') {
+			return [
+				...Array.from(missingEnvKeys).map((key) => ({ label: key })),
+				...Array.from(missingHeaderKeys).map((key) => ({ label: key }))
+			];
+		}
+
+		for (const env of manifest?.env ?? []) {
 			if (env.secretBinding && missingEnvKeys.has(env.key)) {
 				results.push({
 					label: env.name ?? env.key,
@@ -398,7 +423,7 @@
 				});
 			}
 		}
-		for (const header of catalogEntry?.manifest.remoteConfig?.headers ?? []) {
+		for (const header of manifest?.remoteConfig?.headers ?? []) {
 			if (header.secretBinding && missingHeaderKeys.has(header.key)) {
 				results.push({
 					label: header.name ?? header.key,
@@ -420,39 +445,45 @@
 			if (!hasAdminAccess) return null;
 			return entity === 'workspace'
 				? catalogEntry?.id
-					? `/admin/mcp-servers/w/${entityId}/c/${catalogEntry.id}?view=audit-logs&user_id=${d.id}`
-					: `/admin/mcp-servers/w/${entityId}/s/${encodeURIComponent(id ?? '')}?view=audit-logs&user_id=${d.id}`
+					? `/admin/mcp-catalog/w/${entityId}/c/${catalogEntry.id}?view=audit-logs&user_id=${d.id}`
+					: `/admin/mcp-catalog/w/${entityId}/s/${encodeURIComponent(id ?? '')}?view=audit-logs&user_id=${d.id}`
 				: catalogEntry?.id
-					? `/admin/mcp-servers/c/${catalogEntry.id}?view=audit-logs&user_id=${d.id}`
-					: `/admin/mcp-servers/s/${encodeURIComponent(id ?? '')}?view=audit-logs&user_id=${d.id}`;
+					? `/admin/mcp-catalog/c/${catalogEntry.id}?view=audit-logs&user_id=${d.id}`
+					: `/admin/mcp-catalog/s/${encodeURIComponent(id ?? '')}?view=audit-logs&user_id=${d.id}`;
 		}
 
 		// Basic users can access audit logs for their own single-user servers
 		let isOwnServer = mcpServer && isOwnSingleUserServer(mcpServer, profile.current?.id);
 		if (!isOwnServer && !profile.current?.groups.includes(Group.POWERUSER)) return null;
 		return catalogEntry?.id
-			? `/mcp-servers/c/${catalogEntry.id}?view=audit-logs&user_id=${d.id}`
-			: `/mcp-servers/s/${encodeURIComponent(id ?? '')}?view=audit-logs&user_id=${d.id}`;
+			? `/mcp-catalog/c/${catalogEntry.id}?view=audit-logs&user_id=${d.id}`
+			: `/mcp-catalog/s/${encodeURIComponent(id ?? '')}?view=audit-logs&user_id=${d.id}`;
 	}
 </script>
 
-<div class="flex items-center gap-3">
-	<h1 class={twMerge('text-2xl font-semibold', classes?.title)}>
-		{#if title}
-			{title}
-		{:else if mcpServerInstanceId}
-			{name} | {mcpServerInstanceId}
-		{:else}
-			{name}
-		{/if}
-	</h1>
+<div class="flex items-center gap-2">
+	{#if !hideTitle}
+		<h1 class={twMerge('text-2xl font-semibold', classes?.title)}>
+			{#if title}
+				{title}
+			{:else if mcpServerInstanceId}
+				{name} | {mcpServerInstanceId}
+			{:else}
+				{name}
+			{/if}
+		</h1>
+	{/if}
 	{#if hasAdminAccess}
 		<button
 			onclick={handleRefreshEvents}
-			class="rounded-md p-1 text-gray-500 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-700 dark:hover:text-gray-300"
+			class={hideTitle
+				? 'btn btn-secondary btn-sm'
+				: 'btn btn-ghost btn-sm btn-square text-muted-content tooltip tooltip-right'}
 			disabled={refreshingEvents}
+			data-tip="Refresh Events"
 		>
 			<RefreshCw class="size-4 {refreshingEvents ? 'animate-spin' : ''}" />
+			{hideTitle ? 'Refresh Events' : ''}
 		</button>
 	{/if}
 </div>
@@ -469,25 +500,34 @@
 	</div>
 {/if}
 
-{#if missingSecretBindings.length > 0 && hasAdminAccess}
+{#if missingSecretBindings.length > 0}
 	<div class="notification-alert">
 		<div class="flex grow flex-col gap-2">
 			<div class="flex items-center gap-2">
-				<AlertTriangle class="size-6 flex-shrink-0 self-start text-yellow-500" />
+				<TriangleAlert class="size-6 shrink-0 self-start text-warning" />
 				<p class="my-0.5 flex flex-col text-sm font-semibold">
-					Missing Kubernetes Secret{missingSecretBindings.length > 1 ? 's' : ''}
+					Missing Kubernetes Secret{hasAdminAccess && missingSecretBindings.length > 1 ? 's' : ''}
 				</p>
 			</div>
 			<div class="text-sm font-light">
-				The following Kubernetes Secrets referenced by this server could not be found:
-				<ul class="mt-1 list-disc pl-5">
-					{#each missingSecretBindings as binding (binding.secretName + '/' + binding.secretKey)}
-						<li>
-							<code class="font-mono">{binding.secretName}/{binding.secretKey}</code> (for
-							<strong>{binding.label}</strong>)
-						</li>
-					{/each}
-				</ul>
+				{#if hasAdminAccess}
+					The following Kubernetes Secrets referenced by this server could not be resolved:
+					<ul class="mt-1 list-disc pl-5">
+						{#each missingSecretBindings as binding, i (`${binding.label}/${binding.secretName}/${binding.secretKey}/${i}`)}
+							<li>
+								{#if binding.secretName && binding.secretKey}
+									<code class="font-mono">{binding.secretName}/{binding.secretKey}</code> (for
+									<strong>{binding.label}</strong>)
+								{:else}
+									Secret-bound config <strong>{binding.label}</strong>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				{:else}
+					A Kubernetes Secret required by this server could not be resolved.
+				{/if}
+				<p class="mt-2">Server details and logs are temporarily unavailable as a result.</p>
 			</div>
 		</div>
 	</div>
@@ -496,7 +536,7 @@
 {#await listK8sInfo}
 	{#if hasAdminAccess}
 		<div class="flex w-full justify-center">
-			<LoaderCircle class="size-6 animate-spin" />
+			<Loading class="size-6" />
 		</div>
 	{/if}
 {:then info}
@@ -514,7 +554,7 @@
 		{#if hasAdminAccess}
 			{#await revealServerValues}
 				<div class="flex w-full justify-center">
-					<LoaderCircle class="size-6 animate-spin" />
+					<Loading class="size-6" />
 				</div>
 			{:then revealedValues}
 				{@const { headers, envs } = compileRevealedValues(revealedValues, catalogEntry)}
@@ -528,7 +568,7 @@
 								{/each}
 							</div>
 						{:else}
-							<span class="text-on-surface1 text-sm font-light">No configured headers.</span>
+							<span class="text-muted-content text-sm font-light">No configured headers.</span>
 						{/if}
 					</div>
 				{/if}
@@ -549,7 +589,7 @@
 							{/each}
 						</div>
 					{:else}
-						<span class="text-on-surface1 text-sm font-light"
+						<span class="text-muted-content text-sm font-light"
 							>No configured environment or file variables set.</span
 						>
 					{/if}
@@ -578,7 +618,7 @@
 					{/snippet}
 				</Table>
 			{:else}
-				<span class="text-on-surface1 text-sm font-light">No events.</span>
+				<span class="text-muted-content text-sm font-light">No events.</span>
 			{/if}
 		</div>
 	{/if}
@@ -586,18 +626,16 @@
 	{@const isPending = error instanceof Error && error.message.includes('ContainerCreating')}
 	{@const needsUpdate = error instanceof Error && error.message.includes('missing required config')}
 
-	{#if needsUpdate && hasAdminAccess}
+	{#if needsUpdate && hasAdminAccess && (missingSecretBindings.length === 0 || hasNonSecretMissingConfig)}
 		<div class="notification-alert">
 			<div class="flex grow flex-col gap-2">
 				<div class="flex items-center gap-2">
-					<AlertTriangle class="size-6 flex-shrink-0 self-start text-yellow-500" />
-					<p class="my-0.5 flex flex-col text-sm font-semibold">
-						User Configuration Update Required
-					</p>
+					<TriangleAlert class="size-6 shrink-0 self-start text-warning" />
+					<p class="my-0.5 flex flex-col text-sm font-semibold">User Configuration Required</p>
 				</div>
 				<span class="text-sm font-light break-all">
-					The server was recently updated and requires the user to update their configuration.
-					Server details and logs are temporarily unavailable as a result.
+					Required user configuration is missing, either from initial setup or a catalog entry
+					update. Server details and logs are temporarily unavailable as a result.
 				</span>
 			</div>
 		</div>
@@ -606,12 +644,18 @@
 	{#if hasAdminAccess}
 		<div class="flex flex-col gap-2">
 			<div
-				class="dark:bg-surface1 dark:border-surface3 bg-background flex flex-col rounded-lg border border-transparent p-4 shadow-sm"
+				class="dark:bg-base-200 dark:border-base-400 bg-base-100 flex flex-col rounded-lg border border-transparent p-4 shadow-sm"
 			>
 				<div class="grid grid-cols-2 gap-4">
 					<p class="text-sm font-semibold">Status</p>
 					<p class="text-sm font-light">
-						{isPending ? 'Pending' : needsUpdate ? 'Update Required' : 'Error'}
+						{isPending
+							? 'Pending'
+							: missingSecretBindings.length > 0
+								? 'Missing Kubernetes Secret'
+								: needsUpdate
+									? 'Configuration Required'
+									: 'Error'}
 					</p>
 				</div>
 			</div>
@@ -628,7 +672,7 @@
 	onClear={() => (messages = [])}
 />
 
-{#if hasAdminAccess && entity !== 'webhook-validation'}
+{#if hasAdminAccess && entity !== 'webhook-validation' && connectedUsers.length > 0}
 	<div>
 		<h2 class="mb-2 text-lg font-semibold">Connected Users</h2>
 		<Table
@@ -649,7 +693,7 @@
 			{#snippet actions(d)}
 				{@const auditLogsUrl = getAuditLogUrl(d)}
 				{#if auditLogsUrl}
-					<a href={resolve(auditLogsUrl as `/${string}`)} class="button-text"> View Audit Logs </a>
+					<a href={resolve(auditLogsUrl as `/${string}`)} class="btn btn-link"> View Audit Logs </a>
 				{/if}
 			{/snippet}
 		</Table>
@@ -658,7 +702,7 @@
 
 {#snippet detailRow(label: string, value: string, id: string)}
 	<div
-		class="dark:bg-surface1 dark:border-surface3 bg-background flex flex-col rounded-lg border border-transparent p-4 shadow-sm"
+		class="dark:bg-base-200 dark:border-base-400 bg-base-100 flex flex-col rounded-lg border border-transparent p-4 shadow-sm"
 	>
 		<div class="grid grid-cols-12 gap-4">
 			<p class="col-span-4 text-sm font-semibold">{label}</p>
@@ -667,7 +711,7 @@
 				{#if id === 'status' && !readonly}
 					<button
 						onclick={() => (showRestartConfirm = true)}
-						class="button-primary flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+						class="btn btn-primary flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
 						disabled={restarting}
 					>
 						<RotateCcw class="size-3" />
@@ -676,12 +720,12 @@
 				{:else if id === 'kubernetes_deployments' && !readonly}
 					{#await listK8sSettingsStatus}
 						<div class="flex w-full justify-center">
-							<LoaderCircle class="size-6 animate-spin" />
+							<Loading class="size-6" />
 						</div>
 					{:then k8sSettingsStatus}
 						{#if k8sSettingsStatus?.needsK8sUpdate || mcpServer?.needsK8sUpdate}
 							<button
-								class="flex items-center gap-2 rounded-md bg-yellow-500/75 px-3 py-1.5 text-xs font-medium text-white hover:bg-yellow-500 disabled:opacity-50"
+								class="flex items-center gap-2 rounded-md bg-warning/75 px-3 py-1.5 text-xs font-medium text-warning-content hover:bg-warning disabled:opacity-50"
 								disabled={readonly}
 								onclick={() => (showUpdateK8sSettingsConfirm = true)}
 							>
@@ -705,13 +749,13 @@
 	dynamicFile?: boolean
 )}
 	<div
-		class="dark:bg-surface1 dark:border-surface3 bg-background flex flex-col rounded-lg border border-transparent px-4 py-1.5 shadow-sm"
+		class="dark:bg-base-200 dark:border-base-400 bg-base-100 flex flex-col rounded-lg border border-transparent px-4 py-1.5 shadow-sm"
 	>
 		<div class="grid grid-cols-12 items-center gap-4">
 			<p class="col-span-4 text-sm font-semibold">{label}</p>
 			<div class="col-span-8 flex items-center justify-between">
 				{#if secretBinding}
-					<span class="text-on-surface1 flex flex-wrap items-center gap-2 text-sm">
+					<span class="text-muted-content flex flex-wrap items-center gap-2 text-sm">
 						<span>
 							Kubernetes Secret: <code class="font-mono">{secretBinding.name}</code> /
 							<code class="font-mono">{secretBinding.key}</code>

@@ -2,36 +2,45 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { tooltip } from '$lib/actions/tooltip.svelte';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
-		ChatService,
+		UserService,
 		AdminService,
 		type MCPCatalogEntry,
 		type MCPCatalogServer,
 		type MCPServerInstance
 	} from '$lib/services';
-	import { hasEditableConfiguration, requiresUserUpdate } from '$lib/services/chat/mcp';
+	import { MCP_CONNECTION_INVALID_LICENSE_MESSAGE } from '$lib/services/user/constants';
+	import {
+		deleteMcpServerDeployment,
+		disconnectMcpServerUser,
+		hasEditableConfiguration,
+		isMultiUserCatalogEntry,
+		isMultiUserServer,
+		requiresUserUpdate,
+		restartMcpServer
+	} from '$lib/services/user/mcp';
 	import { mcpServersAndEntries, profile, version } from '$lib/stores';
-	import { formatTimeAgo } from '$lib/time';
 	import { goto } from '$lib/url';
+	import CopyField from '../CopyField.svelte';
 	import DotDotDot from '../DotDotDot.svelte';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
-	import Table from '../table/Table.svelte';
 	import ConnectToServer from './ConnectToServer.svelte';
 	import EditExistingDeployment from './EditExistingDeployment.svelte';
+	import McpSelectServerDeployment from './McpSelectServerDeployment.svelte';
 	import StaticOAuthConfigureModal from './StaticOAuthConfigureModal.svelte';
+	import DebugOauthDialog from './oauth/DebugOauthDialog.svelte';
 	import {
-		LoaderCircle,
 		KeyRound,
-		MessageCircle,
 		PencilLine,
-		ReceiptText,
+		Plus,
 		RefreshCw,
 		Server,
 		ServerCog,
-		StepForward,
 		Trash2,
-		Unplug
-	} from 'lucide-svelte';
+		Unplug,
+		Bug
+	} from '@lucide/svelte';
 	import { twMerge } from 'tailwind-merge';
 
 	type ServerSelectMode =
@@ -39,7 +48,6 @@
 		| 'rename'
 		| 'edit'
 		| 'disconnect'
-		| 'chat'
 		| 'server-details'
 		| 'restart';
 
@@ -53,10 +61,11 @@
 		onOAuthConfigured?: () => void;
 		promptInitialLaunch?: boolean;
 		promptOAuthConfig?: boolean;
-		connectOnly?: boolean;
-		isProjectMcp?: boolean;
 		readonly?: boolean;
 		allowMultiUserServerConfigurationEdit?: boolean;
+		catalogID?: string;
+		workspaceID?: string;
+		hideActions?: boolean;
 	}
 
 	let {
@@ -68,15 +77,16 @@
 		onConnect,
 		onOAuthConfigured,
 		promptInitialLaunch,
-		isProjectMcp,
 		promptOAuthConfig,
-		connectOnly,
 		readonly,
-		allowMultiUserServerConfigurationEdit
+		allowMultiUserServerConfigurationEdit,
+		catalogID,
+		workspaceID,
+		hideActions
 	}: Props = $props();
 	let connectToServerDialog = $state<ReturnType<typeof ConnectToServer>>();
 	let editExistingDialog = $state<ReturnType<typeof EditExistingDeployment>>();
-	let selectServerDialog = $state<ReturnType<typeof ResponsiveDialog>>();
+	let selectServerDialog = $state<ReturnType<typeof McpSelectServerDeployment>>();
 	let selectServerMode = $state<ServerSelectMode>('connect');
 	let launchDialog = $state<ReturnType<typeof ResponsiveDialog>>();
 	let launchPromptHandled = $state(false);
@@ -85,13 +95,14 @@
 	let oauthConfigPromptHandled = $state(false);
 	let isInitialOAuthConfig = $state(false);
 	let oauthConfiguredOverride = $state<boolean | undefined>(undefined);
+	let debugOauthDialog = $state<ReturnType<typeof DebugOauthDialog>>();
 
 	let disconnecting = $state(false);
 	let restarting = $state(false);
 
 	let instance = $derived(
 		instanceProp ??
-			(server && !server.catalogEntryID
+			(server && isMultiUserServer(server)
 				? mcpServersAndEntries.current.userInstances.find(
 						(instance) => instance.mcpServerID === server.id
 					)
@@ -104,38 +115,88 @@
 				)
 			: []
 	);
+
+	// Connecting from a multi-user catalog entry row always starts a new shared server deployment.
+	let isMultiUserCatalogEntryRow = $derived(isMultiUserCatalogEntry(entry) && !server);
 	let requiresUpdate = $derived(server && requiresUserUpdate(server));
 	let canReauthenticate = $derived(
 		server?.manifest.runtime === 'remote' && Object.keys(server.oauthMetadata ?? {}).length > 0
 	);
-	let canConfigure = $derived(
-		entry && (entry.manifest.runtime === 'composite' || hasEditableConfiguration(entry))
-	);
+	let canDebugOauth = $derived(canReauthenticate && profile.current?.hasAdminAccess?.());
 	let belongsToComposite = $derived(Boolean(server && server.compositeName));
+	let configurableItem = $derived(server ?? entry);
+	// True when the user can manage the server deployment (restart, rename, edit config).
+	// For multi-user servers, only admins or the workspace owner who deployed it.
+	let isServerOwner = $derived(
+		!isMultiUserServer(server) ||
+			profile.current.isAdmin?.() ||
+			(server?.powerUserWorkspaceID && server?.userID === profile.current.id)
+	);
+	let canConfigure = $derived(
+		configurableItem &&
+			(configurableItem.manifest.runtime === 'composite' ||
+				hasEditableConfiguration(configurableItem)) &&
+			isServerOwner
+	);
 	let canEditMultiUserServerConfiguration = $derived(
 		Boolean(
 			server &&
-			!server.catalogEntryID &&
+			isMultiUserServer(server) &&
 			!readonly &&
 			allowMultiUserServerConfigurationEdit &&
 			instance &&
 			(server.manifest.multiUserConfig?.userDefinedHeaders?.length ?? 0) > 0
 		)
 	);
+	let canDeleteMultiUserServer = $derived(
+		Boolean(
+			server &&
+			isMultiUserServer(server) &&
+			!readonly &&
+			(profile.current.isAdmin?.() ||
+				(server.powerUserWorkspaceID && server.userID === profile.current.id))
+		)
+	);
+	let canManageServerDeployment = $derived(Boolean(server && isServerOwner));
 	let showServerDetails = $derived(entry && !server && configuredServers.length > 0);
+	let hasMultiUserServerNotOwned = $derived(
+		configuredServers.some(
+			(s) =>
+				(isMultiUserServer(s) || isMultiUserCatalogEntry(entry)) &&
+				!profile.current.isAdmin?.() &&
+				!(s.powerUserWorkspaceID && s.userID === profile.current.id)
+		)
+	);
+	let hasConfiguredServerUserInstance = $derived(
+		configuredServers.some((s) =>
+			mcpServersAndEntries.current.userInstances.some((i) => i.mcpServerID === s.id)
+		)
+	);
+	let showConnectionActions = $derived(
+		!hasMultiUserServerNotOwned || hasConfiguredServerUserInstance
+	);
+	let canCreateAnotherMultiUserServer = $derived(
+		isMultiUserCatalogEntry(entry) && (!!catalogID || !!workspaceID) && configuredServers.length > 0
+	);
+	let hasLicenseEntitlementViolations = $derived(
+		(version.current.licenseEntitlementViolations || []).length > 0
+	);
 	let hasActions = $derived.by(() => {
-		if (isProjectMcp) {
-			return server && entry && hasEditableConfiguration(entry);
-		}
 		return Boolean(
-			(entry && server) ||
-			showServerDetails ||
+			(entry && server && isServerOwner) ||
 			(server && instance) ||
-			canEditMultiUserServerConfiguration
+			(showServerDetails && showConnectionActions) ||
+			canEditMultiUserServerConfiguration ||
+			canCreateAnotherMultiUserServer
 		);
 	});
 	let showDisconnectUser = $derived(
-		entry && server && profile.current.isAdmin?.() && server.userID !== profile.current.id
+		entry &&
+			server &&
+			!isMultiUserServer(server) &&
+			!isMultiUserCatalogEntry(entry) &&
+			profile.current.isAdmin?.() &&
+			server.userID !== profile.current.id
 	);
 	// Look up canConnect from the store if not set on props (e.g., when entry/server loaded directly via API)
 	let canConnect = $derived.by(() => {
@@ -163,10 +224,22 @@
 
 	function refresh() {
 		if (entry) {
-			mcpServersAndEntries.refreshUserConfiguredServers();
-		} else if (!server?.catalogEntryID) {
+			mcpServersAndEntries.refreshAll();
+		} else if (isMultiUserServer(server)) {
 			mcpServersAndEntries.refreshUserInstances();
 		}
+	}
+
+	async function restartServer(server: MCPCatalogServer) {
+		await restartMcpServer(server, catalogID);
+	}
+
+	async function deleteServerDeployment(server: MCPCatalogServer) {
+		await deleteMcpServerDeployment(server, catalogID);
+	}
+
+	async function disconnectCurrentUser(server: MCPCatalogServer) {
+		await disconnectMcpServerUser(server);
 	}
 
 	export function connect() {
@@ -202,39 +275,66 @@
 		}
 	});
 
-	function handleShowSelectServerDialog(mode: ServerSelectMode = 'connect') {
-		selectServerDialog?.open();
+	function handleShowSelectServerDialog(
+		mode: ServerSelectMode = 'connect',
+		servers: MCPCatalogServer[] = []
+	) {
+		if (!entry) return;
 		selectServerMode = mode;
+		selectServerDialog?.open(servers);
 	}
 
 	async function reauthenticateServer(item: MCPCatalogServer) {
-		await ChatService.clearMcpServerOAuth(item.id);
+		await UserService.clearMcpServerOAuth(item.id);
 		await connectToServerDialog?.authenticate(item, entry);
 		refresh();
 	}
 </script>
 
 <!-- Use class:hidden to avoid Svelte 5 production build with conditional DOM cleanup -->
-<div class="contents" class:hidden={belongsToComposite}>
+<div class="contents" class:hidden={belongsToComposite || hideActions}>
 	<button
-		class="button-primary flex w-full items-center gap-1 text-sm disabled:cursor-not-allowed disabled:opacity-50 md:w-fit"
+		class="btn btn-primary flex w-full items-center gap-1 text-sm disabled:cursor-not-allowed disabled:opacity-50 md:w-fit"
 		class:hidden={!(
 			(entry && !server) ||
 			(server &&
-				(!server.catalogEntryID || (server.catalogEntryID && server.userID === profile.current.id)))
+				(isMultiUserServer(server) ||
+					!server.catalogEntryID ||
+					(server.catalogEntryID && server.userID === profile.current.id)))
 		)}
 		use:tooltip={{
-			text: canConnect ? '' : 'See MCP Registries to grant connect access to this server'
+			text: hasLicenseEntitlementViolations
+				? MCP_CONNECTION_INVALID_LICENSE_MESSAGE
+				: isMultiUserCatalogEntryRow && !catalogID && !workspaceID
+					? 'This is a multi-user catalog entry. An administrator must deploy it before you can connect.'
+					: canConnect
+						? ''
+						: 'See MCP Access Policies to grant connect access to this server'
 		}}
-		onclick={() => {
-			if (entry && !server && configuredServers.length > 0) {
+		onclick={async () => {
+			if (isMultiUserCatalogEntryRow) {
+				if (configuredServers.length === 1) {
+					const targetServer = configuredServers[0];
+					connectToServerDialog?.open({
+						entry,
+						server: targetServer,
+						instance: mcpServersAndEntries.current.userInstances.find(
+							(i) => i.mcpServerID === targetServer.id
+						)
+					});
+				} else if (configuredServers.length > 1) {
+					handleShowSelectServerDialog('connect', configuredServers);
+				} else {
+					connectToServerDialog?.open({ entry });
+				}
+			} else if (entry && !server && configuredServers.length > 0) {
 				if (configuredServers.length === 1) {
 					connectToServerDialog?.open({
 						entry,
 						server: configuredServers[0]
 					});
 				} else {
-					handleShowSelectServerDialog();
+					handleShowSelectServerDialog('connect', configuredServers);
 				}
 			} else {
 				connectToServerDialog?.open({
@@ -244,21 +344,23 @@
 				});
 			}
 		}}
-		disabled={loading || !canConnect || (requiresStaticOAuth && oauthConfigured === false)}
+		disabled={loading ||
+			hasLicenseEntitlementViolations ||
+			(isMultiUserCatalogEntryRow && !catalogID && !workspaceID) ||
+			!canConnect ||
+			(requiresStaticOAuth && oauthConfigured === false)}
 	>
 		{#if loading}
-			<LoaderCircle class="size-4 animate-spin" />
+			<Loading class="size-4" />
+		{:else if isMultiUserCatalogEntryRow && configuredServers.length === 0}
+			Create Server
 		{:else}
-			Connect To Server
+			Connect
 		{/if}
 	</button>
 
 	<div class:hidden={loading || !hasActions}>
-		<DotDotDot
-			class="icon-button hover:bg-surface1 dark:hover:bg-surface2 hover:text-primary flex-shrink-0"
-			disablePortal={connectOnly}
-			classes={{ menu: 'min-w-48 p-0', popover: 'z-60' }}
-		>
+		<DotDotDot classes={{ menu: 'min-w-48 p-0', popover: 'z-60' }}>
 			{#snippet children({ toggle })}
 				{@render serverActions(toggle)}
 			{/snippet}
@@ -268,108 +370,64 @@
 
 <ConnectToServer
 	bind:this={connectToServerDialog}
-	userConfiguredServers={mcpServersAndEntries.current.userConfiguredServers}
+	{catalogID}
+	{workspaceID}
 	onConnect={(data) => {
 		onConnect?.(data);
 		refresh();
 	}}
 	{skipConnectDialog}
-	hideActions={isProjectMcp}
 />
 
 <EditExistingDeployment bind:this={editExistingDialog} onUpdateConfigure={refresh} />
 
-<ResponsiveDialog
-	class="bg-surface1 dark:bg-background"
+<McpSelectServerDeployment
 	bind:this={selectServerDialog}
-	title="Select Your Server"
->
-	<Table
-		data={configuredServers || []}
-		fields={['name', 'created']}
-		onClickRow={(d) => {
-			selectServerDialog?.close();
-			switch (selectServerMode) {
-				case 'chat': {
-					connectToServerDialog?.handleSetupChat(d);
-					break;
-				}
-				case 'server-details': {
-					if (profile.current?.hasAdminAccess?.()) {
-						goto(
-							resolve(
-								entry?.powerUserWorkspaceID
-									? `/admin/mcp-servers/w/${d.powerUserWorkspaceID}/c/${d.catalogEntryID}/instance/${d.id}`
-									: `/admin/mcp-servers/c/${d.catalogEntryID}/instance/${d.id}`
-							),
-							{ replaceState: true }
-						);
-					} else {
-						goto(resolve(`/mcp-servers/c/${d.catalogEntryID}/instance/${d.id}`));
-					}
-					break;
-				}
-				case 'rename': {
-					editExistingDialog?.rename({
-						server: d,
-						entry
-					});
-					break;
-				}
-				case 'edit': {
-					editExistingDialog?.edit({
-						server: d,
-						entry
-					});
-					break;
-				}
-				case 'restart': {
-					ChatService.restartMcpServer(d.id);
-					mcpServersAndEntries.refreshUserConfiguredServers();
-					break;
-				}
-				case 'disconnect': {
-					ChatService.deleteSingleOrRemoteMcpServer(d.id);
-					mcpServersAndEntries.refreshUserConfiguredServers();
-					break;
-				}
-				default:
-					connectToServerDialog?.open({
-						entry,
-						server: d
-					});
-					break;
+	onSelectServer={async (d) => {
+		selectServerDialog?.close();
+		switch (selectServerMode) {
+			case 'rename': {
+				editExistingDialog?.rename({
+					server: d,
+					entry
+				});
+				break;
 			}
-		}}
-		disablePortal
-	>
-		{#snippet onRenderColumn(property, d)}
-			{#if property === 'name'}
-				<div class="flex flex-shrink-0 items-center gap-2">
-					<div class="icon">
-						{#if d.manifest.icon}
-							<img src={d.manifest.icon} alt={d.manifest.name} class="size-6" />
-						{:else}
-							<Server class="size-6" />
-						{/if}
-					</div>
-					<p class="flex items-center gap-2">
-						{d.alias || d.manifest.name}
-					</p>
-				</div>
-			{:else if property === 'created'}
-				{formatTimeAgo(d.created).relativeTime}
-			{/if}
-		{/snippet}
-		{#snippet actions()}
-			<button class="icon-button hover:dark:bg-background/50">
-				<StepForward class="size-4" />
-			</button>
-		{/snippet}
-	</Table>
-</ResponsiveDialog>
+			case 'edit': {
+				editExistingDialog?.edit({
+					server: d,
+					entry
+				});
+				break;
+			}
+			case 'restart': {
+				await restartServer(d);
+				await mcpServersAndEntries.refreshAll();
+				break;
+			}
+			case 'disconnect': {
+				await disconnectCurrentUser(d);
+				await mcpServersAndEntries.refreshAll();
+				break;
+			}
+			default:
+				connectToServerDialog?.open({
+					entry,
+					server: d,
+					instance: isMultiUserServer(d)
+						? mcpServersAndEntries.current.userInstances.find((i) => i.mcpServerID === d.id)
+						: undefined
+				});
+				break;
+		}
+	}}
+/>
 
-<ResponsiveDialog bind:this={launchDialog} animate="slide" class="md:max-w-sm">
+<ResponsiveDialog
+	bind:this={launchDialog}
+	animate="slide"
+	class={isMultiUserCatalogEntry(entry) ? 'md:max-w-sm' : ''}
+>
 	{#snippet titleContent()}
 		{#if entry || server}
 			{@const name = entry?.manifest.name ?? server?.manifest.name ?? 'MCP Server'}
@@ -389,39 +447,67 @@
 		{/if}
 	{/snippet}
 	<div class="flex grow flex-col gap-2 p-4 pt-0 md:p-0">
-		<p class="text-center">
-			{#if entry && entry.manifest.runtime === 'remote'}
-				Your remote server details have been configured.
-			{:else if entry}
-				Your server details have been configured.
-			{:else}
-				Your server has been configured.
-			{/if}
-		</p>
-		<p class="mb-2 text-center">Would you like to connect now?</p>
+		{#if isMultiUserCatalogEntry(entry) || isMultiUserServer(server)}
+			<p class="text-center">
+				{#if entry}
+					Your catalog entry has been configured.
+				{:else}
+					Your server has been configured.
+				{/if}
+			</p>
+		{/if}
+		{#if hasLicenseEntitlementViolations}
+			<p class="mb-2 text-center text-muted-content">
+				Connection is currently disabled due to limited functionality. Resolve existing licensing
+				issues to re-enable this feature.
+			</p>
+		{:else if isMultiUserCatalogEntry(entry)}
+			<p class="mb-2 text-center">Would you like to launch a server now?</p>
+		{:else if !entry && isMultiUserServer(server)}
+			<p class="mb-2 text-center">Would you like to connect to this server now?</p>
+		{:else}
+			<div class="mt-4">
+				<CopyField
+					id="server-action-connection-url"
+					label="Connection URL"
+					value={entry?.connectURL ?? server?.connectURL ?? ''}
+				/>
+			</div>
+		{/if}
 		<div class="flex grow"></div>
-		<div class="flex flex-col gap-2">
-			<button class="button" onclick={() => launchDialog?.close()}>Skip</button>
-			<button
-				class="button-primary"
-				onclick={() => {
-					launchDialog?.close();
-					connectToServerDialog?.open({
-						entry,
-						server
-					});
-				}}>Connect To Server</button
-			>
-		</div>
+		{#if isMultiUserCatalogEntry(entry) || (!entry && isMultiUserServer(server))}
+			<div class="flex flex-col gap-2">
+				<button class="btn btn-secondary" onclick={() => launchDialog?.close()}>Skip</button>
+				<button
+					class="btn btn-primary"
+					onclick={() => {
+						launchDialog?.close();
+						connectToServerDialog?.open({
+							entry,
+							server
+						});
+					}}
+					disabled={hasLicenseEntitlementViolations}
+				>
+					{#if isMultiUserCatalogEntry(entry)}
+						Launch Server
+					{:else}
+						Connect
+					{/if}
+				</button>
+			</div>
+		{/if}
 	</div>
 </ResponsiveDialog>
 
 {#snippet serverActions(toggle: (value: boolean) => void)}
-	{#if server && (server.userID === profile.current.id || canEditMultiUserServerConfiguration)}
+	{#if server && (server.userID === profile.current.id || instance || canEditMultiUserServerConfiguration || canDeleteMultiUserServer)}
 		<div
-			class="flex flex-col gap-1 p-2 {!isProjectMcp && 'bg-surface1'} {!isProjectMcp &&
-				'rounded-t-xl'}"
+			class="bg-base-100 dark:bg-base-300 rounded-t-xl pt-2 pb-1 pl-4 text-[11px] font-semibold uppercase"
 		>
+			My Connection
+		</div>
+		<div class="flex flex-col gap-1 p-2 bg-base-200">
 			{#if canEditMultiUserServerConfiguration}
 				<button
 					class="menu-button"
@@ -434,33 +520,22 @@
 						toggle(false);
 					}}
 				>
-					<ServerCog class="size-4" /> Edit Configuration
+					<ServerCog class="size-4" />
+					Edit My Connection
 				</button>
 			{/if}
-			{#if !isProjectMcp && !connectOnly && version.current.disableLegacyChat !== true}
+			{#if entry && isServerOwner}
 				<button
 					class="menu-button"
-					onclick={async () => {
-						connectToServerDialog?.handleSetupChat(server, instance);
+					onclick={() => {
+						editExistingDialog?.rename({
+							server,
+							entry
+						});
 					}}
 				>
-					<MessageCircle class="size-4" /> Chat
+					<PencilLine class="size-4" /> Rename
 				</button>
-			{/if}
-			{#if entry}
-				{#if !isProjectMcp}
-					<button
-						class="menu-button"
-						onclick={() => {
-							editExistingDialog?.rename({
-								server,
-								entry
-							});
-						}}
-					>
-						<PencilLine class="size-4" /> Rename
-					</button>
-				{/if}
 				{#if server && canReauthenticate}
 					<button
 						class="menu-button"
@@ -473,11 +548,24 @@
 						<KeyRound class="size-4" /> Reauthenticate
 					</button>
 				{/if}
+				{#if server && canDebugOauth}
+					<button
+						class="menu-button"
+						onclick={async (e) => {
+							e.stopPropagation();
+							debugOauthDialog?.open(server);
+							toggle(false);
+						}}
+						disabled={profile.current?.isAdminReadonly?.()}
+					>
+						<Bug class="size-4" /> Debug OAuth
+					</button>
+				{/if}
 				{#if canConfigure}
 					<button
 						class={twMerge(
 							'menu-button',
-							requiresUpdate && 'bg-yellow-500/10 text-yellow-500 hover:bg-yellow-500/30'
+							requiresUpdate && 'bg-warning/10 text-warning hover:bg-warning/30'
 						)}
 						onclick={() => {
 							editExistingDialog?.edit({
@@ -490,7 +578,7 @@
 					</button>
 				{/if}
 			{/if}
-			{#if server}
+			{#if server && canManageServerDeployment}
 				<button
 					class="menu-button"
 					disabled={restarting}
@@ -498,7 +586,7 @@
 						e.stopPropagation();
 						restarting = true;
 						try {
-							await ChatService.restartMcpServer(server.id);
+							await restartServer(server);
 							refresh();
 						} finally {
 							restarting = false;
@@ -507,7 +595,7 @@
 					}}
 				>
 					{#if restarting}
-						<LoaderCircle class="size-4 animate-spin" />
+						<Loading class="size-4" />
 					{:else}
 						<RefreshCw class="size-4" />
 					{/if} Restart
@@ -520,59 +608,34 @@
 					onclick={async (e) => {
 						e.stopPropagation();
 						disconnecting = true;
-						await ChatService.deleteMcpServerInstance(instance.id);
-						mcpServersAndEntries.refreshUserInstances();
+						await UserService.deleteMcpServerInstance(instance.id);
+						await mcpServersAndEntries.refreshAll();
 						toggle(false);
-
-						if (profile.current.hasAdminAccess?.()) {
-							goto(
-								resolve(
-									entry?.powerUserWorkspaceID
-										? `/admin/mcp-servers/w/${server.powerUserWorkspaceID}/s/${server.id}`
-										: `/admin/mcp-servers/s/${server.id}`
-								),
-								{ replaceState: true }
-							);
-						} else {
-							goto(resolve(`/mcp-servers/c/${server.id}`), { replaceState: true });
-						}
 						disconnecting = false;
 					}}
 				>
 					{#if disconnecting}
-						<LoaderCircle class="size-4 animate-spin" />
+						<Loading class="size-4" />
 					{:else}
 						<Unplug class="size-4" />
 					{/if} Disconnect
 				</button>
-			{:else if entry && server && !isProjectMcp}
+			{:else if entry && server && isServerOwner && !canDeleteMultiUserServer && !isMultiUserCatalogEntry(entry)}
 				<button
 					class="menu-button"
 					disabled={disconnecting}
 					onclick={async (e) => {
 						e.stopPropagation();
 						disconnecting = true;
-						await ChatService.deleteSingleOrRemoteMcpServer(server.id);
-						mcpServersAndEntries.refreshUserConfiguredServers();
+						await deleteServerDeployment(server);
+						await mcpServersAndEntries.refreshAll();
 						toggle(false);
-
-						if (profile.current.hasAdminAccess?.()) {
-							goto(
-								resolve(
-									entry?.powerUserWorkspaceID
-										? `/admin/mcp-servers/w/${entry.powerUserWorkspaceID}/c/${entry.id}`
-										: `/admin/mcp-servers/c/${entry.id}`
-								),
-								{ replaceState: true }
-							);
-						} else {
-							goto(resolve(`/mcp-servers/c/${entry.id}`), { replaceState: true });
-						}
+						goto(resolve(`/mcp-servers/c/${entry.id}`), { replaceState: true });
 						disconnecting = false;
 					}}
 				>
 					{#if disconnecting}
-						<LoaderCircle class="size-4 animate-spin" />
+						<Loading class="size-4" />
 					{:else}
 						<Trash2 class="size-4" />
 					{/if} Disconnect
@@ -580,145 +643,139 @@
 			{/if}
 		</div>
 	{:else if entry && configuredServers.length > 0}
-		<div
-			class="bg-background dark:bg-surface2 rounded-t-xl p-2 pl-4 text-[11px] font-semibold uppercase"
-		>
-			My Connection(s)
-		</div>
-		<div class="bg-surface1 flex flex-col gap-1 p-2">
-			{#if !connectOnly && version.current.disableLegacyChat !== true}
-				<button
-					class="menu-button"
-					onclick={() => {
-						if (configuredServers.length === 1) {
-							connectToServerDialog?.handleSetupChat(configuredServers[0]);
-						} else {
-							handleShowSelectServerDialog('chat');
-						}
-					}}
-				>
-					<MessageCircle class="size-4" /> Chat
-				</button>
-			{/if}
-			{#if entry}
-				<button
-					class="menu-button"
-					onclick={() => {
-						if (configuredServers.length === 1) {
-							editExistingDialog?.rename({
-								server: configuredServers[0],
-								entry
-							});
-						} else {
-							handleShowSelectServerDialog('rename');
-						}
-					}}
-				>
-					<PencilLine class="size-4" /> Rename
-				</button>
-				{#if canConfigure}
+		{#if showConnectionActions}
+			<div
+				class="bg-base-100 dark:bg-base-300 rounded-t-xl pt-2 pb-1 pl-4 text-[11px] font-semibold uppercase"
+			>
+				My Connection(s)
+			</div>
+			<div class="bg-base-200 flex flex-col gap-1 p-2">
+				{#if entry && !hasMultiUserServerNotOwned}
 					<button
-						class={twMerge(
-							'menu-button',
-							requiresUpdate && 'bg-yellow-500/10 text-yellow-500 hover:bg-yellow-500/30'
-						)}
+						class="menu-button"
 						onclick={() => {
 							if (configuredServers.length === 1) {
-								editExistingDialog?.edit({
+								editExistingDialog?.rename({
 									server: configuredServers[0],
 									entry
 								});
 							} else {
-								handleShowSelectServerDialog('edit');
+								handleShowSelectServerDialog('rename', configuredServers);
 							}
 						}}
 					>
-						<ServerCog class="size-4" /> Edit Configuration
+						<PencilLine class="size-4" /> Rename
+					</button>
+					{#if canConfigure}
+						<button
+							class={twMerge(
+								'menu-button',
+								requiresUpdate && 'bg-warning/10 text-warning hover:bg-warning/30'
+							)}
+							onclick={() => {
+								if (configuredServers.length === 1) {
+									editExistingDialog?.edit({
+										server: configuredServers[0],
+										entry
+									});
+								} else {
+									handleShowSelectServerDialog('edit', configuredServers);
+								}
+							}}
+						>
+							<ServerCog class="size-4" /> Edit Configuration
+						</button>
+					{/if}
+				{/if}
+				{#if configuredServers.length > 0 && !hasMultiUserServerNotOwned}
+					<button
+						class="menu-button"
+						disabled={restarting}
+						onclick={async (e) => {
+							e.stopPropagation();
+							if (configuredServers.length === 1) {
+								restarting = true;
+								try {
+									await restartServer(configuredServers[0]);
+									refresh();
+								} finally {
+									restarting = false;
+									toggle(false);
+								}
+							} else {
+								handleShowSelectServerDialog('restart', configuredServers);
+							}
+						}}
+					>
+						{#if restarting}
+							<Loading class="size-4" />
+						{:else}
+							<RefreshCw class="size-4" />
+						{/if} Restart
 					</button>
 				{/if}
-			{/if}
-			{#if configuredServers.length > 0}
+				{#if !isMultiUserCatalogEntry(entry)}
+					<button
+						class="menu-button"
+						onclick={async (e) => {
+							e.stopPropagation();
+							if (configuredServers.length === 1) {
+								await disconnectCurrentUser(configuredServers[0]);
+								await mcpServersAndEntries.refreshAll();
+							} else {
+								handleShowSelectServerDialog('disconnect', configuredServers);
+							}
+							toggle(false);
+						}}
+					>
+						<Unplug class="size-4" /> Disconnect
+					</button>
+				{/if}
+			</div>
+		{/if}
+		{#if isMultiUserCatalogEntry(entry) && (catalogID || workspaceID)}
+			<div class="flex flex-col gap-1 p-2">
 				<button
 					class="menu-button"
-					disabled={restarting}
-					onclick={async (e) => {
+					onclick={(e) => {
 						e.stopPropagation();
-						if (configuredServers.length === 1) {
-							restarting = true;
-							try {
-								await ChatService.restartMcpServer(configuredServers[0].id);
-								refresh();
-							} finally {
-								restarting = false;
-								toggle(false);
-							}
-						} else {
-							handleShowSelectServerDialog('restart');
-						}
+						connectToServerDialog?.open({ entry });
+						toggle(false);
 					}}
 				>
-					{#if restarting}
-						<LoaderCircle class="size-4 animate-spin" />
-					{:else}
-						<RefreshCw class="size-4" />
-					{/if} Restart
+					<Plus class="size-4" /> Create Server
+				</button>
+			</div>
+		{/if}
+	{/if}
+
+	{#if (showDisconnectUser && server) || (entry && configuredServers.length > 0)}
+		<div class="flex flex-col gap-2 p-2 pt-1">
+			{#if entry && configuredServers.length > 0}
+				<button
+					class="menu-button"
+					onclick={(e) => {
+						e.stopPropagation();
+						connectToServerDialog?.setupNewInstance(entry);
+						toggle(false);
+					}}
+				>
+					<Plus class="size-4" /> Create New Connection
 				</button>
 			{/if}
-			<button
-				class="menu-button"
-				onclick={() => {
-					if (configuredServers.length === 1) {
-						if (profile.current.hasAdminAccess?.()) {
-							goto(
-								resolve(
-									entry?.powerUserWorkspaceID
-										? `/admin/mcp-servers/w/${entry.powerUserWorkspaceID}/c/${entry.id}/instance/${configuredServers[0].id}`
-										: `/admin/mcp-servers/c/${entry.id}/instance/${configuredServers[0].id}`
-								),
-								{ replaceState: true }
-							);
-						} else {
-							goto(resolve(`/mcp-servers/c/${entry.id}/instance/${configuredServers[0].id}`), {
-								replaceState: true
-							});
-						}
-					} else {
-						handleShowSelectServerDialog('server-details');
-					}
-				}}
-			>
-				<ReceiptText class="size-4" /> Server Details
-			</button>
-			<button
-				class="menu-button"
-				onclick={async (e) => {
-					e.stopPropagation();
-					if (configuredServers.length === 1) {
-						await ChatService.deleteSingleOrRemoteMcpServer(configuredServers[0].id);
-						mcpServersAndEntries.refreshUserConfiguredServers();
-					} else {
-						handleShowSelectServerDialog('disconnect');
-					}
-					toggle(false);
-				}}
-			>
-				<Unplug class="size-4" /> Disconnect
-			</button>
-		</div>
-	{/if}
-	{#if showDisconnectUser && server}
-		<div class="flex flex-col gap-2 p-2">
-			<button
-				class="menu-button text-red-500"
-				onclick={async (e) => {
-					e.stopPropagation();
-					await ChatService.deleteSingleOrRemoteMcpServer(server.id);
-					mcpServersAndEntries.refreshUserConfiguredServers();
-					toggle(false);
-				}}
-			>
-				<Trash2 class="size-4" /> Disconnect User
-			</button>
+			{#if showDisconnectUser && server}
+				<button
+					class="menu-button text-error"
+					onclick={async (e) => {
+						e.stopPropagation();
+						await deleteServerDeployment(server);
+						await mcpServersAndEntries.refreshAll();
+						toggle(false);
+					}}
+				>
+					<Trash2 class="size-4" /> Disconnect User
+				</button>
+			{/if}
 		</div>
 	{/if}
 {/snippet}
@@ -728,7 +785,7 @@
 	onSave={async (credentials) => {
 		if (!entry) return;
 		if (entry.powerUserWorkspaceID) {
-			await ChatService.setWorkspaceMCPCatalogEntryOAuthCredentials(
+			await UserService.setWorkspaceMCPCatalogEntryOAuthCredentials(
 				entry.powerUserWorkspaceID,
 				entry.id,
 				credentials
@@ -746,3 +803,5 @@
 		}
 	}}
 />
+
+<DebugOauthDialog bind:this={debugOauthDialog} />

@@ -1,7 +1,6 @@
 package v1
 
 import (
-	"encoding/json"
 	"slices"
 	"strconv"
 
@@ -11,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 var (
@@ -34,8 +34,6 @@ func (in *MCPServer) Has(field string) (exists bool) {
 
 func (in *MCPServer) Get(field string) (value string) {
 	switch field {
-	case "spec.threadName":
-		return in.Spec.ThreadName
 	case "spec.userID":
 		return in.Spec.UserID
 	case "spec.mcpServerCatalogEntryName":
@@ -58,7 +56,6 @@ func (in *MCPServer) Get(field string) (value string) {
 
 func (in *MCPServer) FieldNames() []string {
 	return []string{
-		"spec.threadName",
 		"spec.userID",
 		"spec.mcpServerCatalogEntryName",
 		"spec.mcpCatalogID",
@@ -72,7 +69,6 @@ func (in *MCPServer) FieldNames() []string {
 
 func (in *MCPServer) DeleteRefs() []Ref {
 	refs := []Ref{
-		{ObjType: &Thread{}, Name: in.Spec.ThreadName},
 		{ObjType: &MCPCatalog{}, Name: in.Spec.MCPCatalogID},
 		{ObjType: &PowerUserWorkspace{}, Name: in.Spec.PowerUserWorkspaceID},
 		{ObjType: &MCPServer{}, Name: in.Spec.CompositeName},
@@ -88,7 +84,7 @@ func (in *MCPServer) DeleteRefs() []Ref {
 
 func (in *MCPServer) ValidConnectURLs(base string) []string {
 	var urls []string
-	if in.Spec.MCPServerCatalogEntryName != "" {
+	if in.Spec.IsSingleUser() {
 		urls = append(urls, system.MCPConnectURL(base, in.Spec.MCPServerCatalogEntryName))
 	}
 	return append(urls, system.MCPConnectURL(base, in.Name))
@@ -98,10 +94,8 @@ type MCPServerSpec struct {
 	Manifest types.MCPServerManifest `json:"manifest"`
 	// List of tool names that are known to not work well in Obot.
 	UnsupportedTools []string `json:"unsupportedTools,omitempty"`
-	// ThreadName is the project or thread that owns this server, if there is one.
-	ThreadName string `json:"threadName,omitempty"`
-	// Alias is a user-defined alias for the MCP server.
-	// This may only be set for single user and remote MCP servers (i.e. where `MCPCatalogID` is "").
+	// Alias is a user-defined display label for this MCP server.
+	// For personal servers, it is user-managed. For catalog/workspace servers, it labels the shared deployment.
 	Alias string `json:"alias,omitempty"`
 	// UserID is the user that created this server.
 	UserID string `json:"userID,omitempty"`
@@ -125,6 +119,27 @@ type MCPServerSpec struct {
 	CompositeName string `json:"compositeName,omitempty"`
 	// NanobotAgentID is the name of the NanobotAgent that created this MCP server, if there is one.
 	NanobotAgentID string `json:"nanobotAgentID,omitempty"`
+}
+
+// IsSingleUser returns true if this is a single-user MCP server.
+func (s MCPServerSpec) IsSingleUser() bool {
+	return s.MCPCatalogID == "" && s.PowerUserWorkspaceID == ""
+}
+
+// IsOwnedBy returns true if the given user created this server and it is not
+// an admin-deployed catalog server. Covers personal and workspace servers.
+func (s MCPServerSpec) IsOwnedBy(userID string) bool {
+	return s.UserID == userID && !s.IsCatalogServer()
+}
+
+// IsCatalogServer returns true if this server is owned by a catalog (admin-deployed multi-user server).
+func (s MCPServerSpec) IsCatalogServer() bool {
+	return s.MCPCatalogID != ""
+}
+
+// IsPowerUserWorkspaceServer returns true if this server is owned by a PowerUserWorkspace.
+func (s MCPServerSpec) IsPowerUserWorkspaceServer() bool {
+	return s.PowerUserWorkspaceID != ""
 }
 
 type MCPServerStatus struct {
@@ -160,6 +175,8 @@ type MCPServerStatus struct {
 	OAuthCredentialConfigured bool `json:"oauthCredentialConfigured,omitempty"`
 	// OAuthMetadata contains discovered OAuth metadata for remote MCP servers.
 	OAuthMetadata *OAuthMetadata `json:"oauthMetadata,omitempty"`
+	// UserHasAuthenticated indicates whether the user has authenticated with the third-party OAuth provider.
+	UserHasAuthenticated bool `json:"userHasAuthenticated,omitempty"`
 	// LastOAuthMetadataSync is the time of the last OAuth metadata sync attempt.
 	LastOAuthMetadataSync metav1.Time `json:"lastOAuthMetadataSync,omitzero"`
 	// LastRequestTime is the time of the last request to the server, in 15 minute granularity.
@@ -169,11 +186,13 @@ type MCPServerStatus struct {
 }
 
 type OAuthMetadata struct {
-	ProtectedResourceURL        string          `json:"protectedResourceUrl,omitempty"`
-	AuthorizationServerURL      string          `json:"authorizationServerUrl,omitempty"`
-	ProtectedResourceMetadata   json.RawMessage `json:"protectedResourceMetadata,omitempty"`
-	AuthorizationServerMetadata json.RawMessage `json:"authorizationServerMetadata,omitempty"`
-	DynamicClientRegistration   bool            `json:"dynamicClientRegistration,omitempty"`
+	ProtectedResourceURL              string               `json:"protectedResourceUrl,omitempty"`
+	AuthorizationServerURL            string               `json:"authorizationServerUrl,omitempty"`
+	ProtectedResourceMetadata         runtime.RawExtension `json:"protectedResourceMetadata,omitempty"`
+	AuthorizationServerMetadata       runtime.RawExtension `json:"authorizationServerMetadata,omitempty"`
+	ClientRegistration                runtime.RawExtension `json:"clientRegistration,omitempty"`
+	DynamicClientRegistration         bool                 `json:"dynamicClientRegistration,omitempty"`
+	ClientIDMetadataDocumentSupported bool                 `json:"clientIdMetadataDocumentSupported,omitempty"`
 }
 
 type DeploymentCondition struct {

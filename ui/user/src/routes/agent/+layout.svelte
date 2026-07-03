@@ -6,7 +6,6 @@
 	import type { Chat, Resource } from '$lib/services/nanobot/types';
 	import { darkMode, errors } from '$lib/stores';
 	import { nanobotChat } from '$lib/stores/nanobotChat.svelte';
-	import 'devicon/devicon.min.css';
 	import { onMount, untrack } from 'svelte';
 	import { get } from 'svelte/store';
 
@@ -83,7 +82,7 @@
 			loading = true;
 			if (isNewAgent) {
 				try {
-					await NanobotService.launchProjectV2Agent(projects[0].id, agent.id);
+					await NanobotService.launchProjectAgent(projects[0].id, agent.id);
 				} catch (error) {
 					console.error(error);
 					errors.append(error);

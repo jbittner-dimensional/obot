@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { ADMIN_SESSION_STORAGE } from '$lib/constants';
+	import Loading from '$lib/icons/Loading.svelte';
 	import {
 		AdminService,
-		ChatService,
+		UserService,
 		type AccessControlRule,
 		type AccessControlRuleResource,
 		type MCPCatalogEntry,
@@ -11,11 +12,11 @@
 		type OrgGroup,
 		type AccessControlRuleSubject
 	} from '$lib/services';
-	import { profile } from '$lib/stores';
+	import { mcpServersAndEntries, profile } from '$lib/stores';
 	import { goto } from '$lib/url';
 	import InfoTooltip from '../InfoTooltip.svelte';
 	import ResponsiveDialog from '../ResponsiveDialog.svelte';
-	import { Circle, CircleCheck, LoaderCircle } from 'lucide-svelte';
+	import { Circle, CircleCheck } from '@lucide/svelte';
 	import { twMerge } from 'tailwind-merge';
 
 	interface Props {
@@ -36,14 +37,15 @@
 
 	let selectedRules = $state<string[]>([]);
 	let savingRules = $state(false);
+	let updatingBeforeCreate = $state(false);
 
 	export async function open() {
 		accessControlRules =
 			entity === 'workspace' && id
-				? await ChatService.listWorkspaceAccessControlRules(id)
+				? await UserService.listWorkspaceAccessControlRules(id)
 				: await AdminService.listAccessControlRules();
-		users = await AdminService.listUsers();
-		groups = await AdminService.listGroups();
+		users = await UserService.listUsers();
+		groups = await UserService.listGroups();
 		dialog?.open();
 	}
 
@@ -65,7 +67,7 @@
 			if (!mappedRule) continue;
 
 			if (entity === 'workspace' && id) {
-				await ChatService.updateWorkspaceAccessControlRule(id, rule, {
+				await UserService.updateWorkspaceAccessControlRule(id, rule, {
 					...mappedRule,
 					resources: [
 						...(mappedRule.resources ?? []),
@@ -104,29 +106,34 @@
 		return '';
 	}
 
-	function handleCreateNewRule() {
+	async function handleCreateNewRule() {
+		updatingBeforeCreate = true;
 		if (entry) {
 			sessionStorage.setItem(ADMIN_SESSION_STORAGE.ACCESS_CONTROL_RULE_CREATION, entry.id);
 		}
+
+		await mcpServersAndEntries.refreshEntries();
+		updatingBeforeCreate = false;
+
 		goto(
 			profile.current?.hasAdminAccess?.()
-				? '/admin/mcp-registries?new=true'
-				: '/mcp-registries?new=true'
+				? '/admin/mcp-access-policies?new=true'
+				: '/mcp-access-policies?new=true'
 		);
 	}
 </script>
 
 <ResponsiveDialog
 	bind:this={dialog}
-	title="Add to MCP Registry(ies)"
+	title="Add to Access Policies"
 	class="overflow-visible md:w-2xl"
 >
 	{#if accessControlRules.length === 0}
-		<p class="text-md mb-4 font-light">Looks like you don't have any MCP registries yet!</p>
+		<p class="text-md mb-4 font-light">Looks like you don't have any MCP access policies yet!</p>
 		<p class="text-md mb-8 font-light">Want to go ahead & create one now?</p>
 	{:else}
 		<p class="text-md mb-8 font-light">
-			Select the registries you want to apply to this MCP server.
+			Select the access policies you want to apply to this MCP server.
 		</p>
 	{/if}
 	{#if accessControlRules.length > 0}
@@ -143,7 +150,7 @@
 							class={twMerge(
 								'flex w-full items-center gap-2 rounded-md border border-transparent p-2 text-left transition-colors duration-200',
 								selectedRules.includes(rule.id) && 'border-primary',
-								!hasEverything && 'dark:hover:bg-surface1 hover:bg-surface2'
+								!hasEverything && 'dark:hover:bg-base-200 hover:bg-base-400'
 							)}
 							onclick={() => {
 								if (hasEverything) return;
@@ -155,18 +162,18 @@
 							}}
 						>
 							<div class="grid w-full grid-cols-2 items-center gap-2">
-								<p class={twMerge('truncate', hasEverything && 'text-on-surface1')}>
+								<p class={twMerge('truncate', hasEverything && 'text-muted-content')}>
 									{rule.displayName}
 								</p>
 								<div class="flex grow items-center justify-between">
-									<p class={twMerge('line-clamp-2 text-xs', hasEverything && 'text-on-surface1')}>
+									<p class={twMerge('line-clamp-2 text-xs', hasEverything && 'text-muted-content')}>
 										{#if rule.subjects && rule.subjects.length > 0}
 											{rule.subjects?.map((s) => convertSubjectToDisplayName(s)).join(', ')}
 										{:else}
-											<i class="text-on-surface1">(Empty)</i>
+											<i class="text-muted-content">(Empty)</i>
 										{/if}
 									</p>
-									<div class="flex-shrink-0">
+									<div class="shrink-0">
 										{#if hasEverything}
 											<InfoTooltip
 												class="size-4"
@@ -177,7 +184,7 @@
 										{:else if selectedRules.includes(rule.id)}
 											<CircleCheck class="text-primary size-4" />
 										{:else}
-											<Circle class="text-on-surface1 size-4" />
+											<Circle class="text-muted-content size-4" />
 										{/if}
 									</div>
 								</div>
@@ -190,15 +197,15 @@
 	{/if}
 	{#if accessControlRules.length > 0}
 		<div class="mt-auto flex justify-between gap-4">
-			<button class="button-primary" onclick={handleCreateNewRule}> Create New Registry </button>
+			{@render createAccessPolicyButton()}
 			<div class="flex items-center gap-4">
 				<button
-					class="button-primary flex items-center gap-1"
+					class="btn btn-primary flex items-center gap-1"
 					onclick={handleAddToRules}
 					disabled={savingRules}
 				>
 					{#if savingRules}
-						<LoaderCircle class="size-4 animate-spin" />
+						<Loading class="size-4" />
 					{:else}
 						Continue
 					{/if}
@@ -207,8 +214,18 @@
 		</div>
 	{:else}
 		<div class="mt-auto flex justify-end gap-4">
-			<button class="button" onclick={close}> Skip Step </button>
-			<button class="button-primary" onclick={handleCreateNewRule}> Create MCP Registry </button>
+			<button class="btn btn-secondary" onclick={close}> Skip Step </button>
+			{@render createAccessPolicyButton()}
 		</div>
 	{/if}
 </ResponsiveDialog>
+
+{#snippet createAccessPolicyButton()}
+	<button class="btn btn-primary" onclick={handleCreateNewRule} disabled={updatingBeforeCreate}>
+		{#if updatingBeforeCreate}
+			<Loading class="size-4" />
+		{:else}
+			Create Access Policy
+		{/if}
+	</button>
+{/snippet}

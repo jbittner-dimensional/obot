@@ -33,7 +33,7 @@
 	});
 
 	const correctRoute = $derived(
-		['/admin/dashboard', '/admin/mcp-servers', '/mcp-servers'].includes(page.url.pathname)
+		['/admin/dashboard', '/admin/mcp-catalog', '/mcp-catalog'].includes(page.url.pathname)
 	);
 
 	const POPOVER_CLASS = 'w-2xl! max-w-2xl! min-w-2xl!';
@@ -67,9 +67,9 @@
 			mark: 'data-tour-mcpservers-audit',
 			src: '/admin/assets/tour/mcpservers_2.webp'
 		},
-		registries: {
-			mark: 'data-tour-mcpregistries',
-			src: '/admin/assets/tour/mcpregistries.webp'
+		accessPolicies: {
+			mark: 'data-tour-mcpaccesspolicies',
+			src: '/admin/assets/tour/mcpaccesspolicies.webp'
 		},
 		skills: {
 			mark: 'data-tour-skills',
@@ -115,8 +115,8 @@
 			}
 		};
 
-		const stepMcpRegistries = {
-			element: '#mcp-registries',
+		const stepMcpAccessPolicies = {
+			element: '#mcp-access-policies',
 			popover: {
 				popoverClass: POPOVER_CLASS,
 				title: 'Control MCP Server Accessibility',
@@ -125,8 +125,8 @@
 				side: 'bottom' as const,
 				align: 'end' as const,
 				onPopoverRender: tourImageRender(
-					tourImg.registries.mark,
-					tourImg.registries.src,
+					tourImg.accessPolicies.mark,
+					tourImg.accessPolicies.src,
 					'Control MCP Server Accessibility'
 				)
 			}
@@ -182,7 +182,7 @@
 					)
 				}
 			},
-			stepMcpRegistries,
+			stepMcpAccessPolicies,
 			{
 				element: '#skills',
 				popover: {
@@ -229,7 +229,7 @@
 					popoverClass: POPOVER_CLASS,
 					title: 'Connect To Available MCP Servers',
 					description:
-						'Click "Connect To Server" to get set up & start using them in your preferred client or IDE.',
+						'Click "Connect" to get set up & start using them in your preferred client or IDE.',
 					side: 'bottom' as const,
 					align: 'end' as const,
 					onPopoverRender: tourImageRender(
@@ -257,7 +257,7 @@
 								)
 							}
 						},
-						stepMcpRegistries
+						stepMcpAccessPolicies
 					]
 				: []),
 			stepAgent
@@ -302,13 +302,13 @@
 		.driver-popover {
 			box-shadow: var(--shadow-md);
 			border: 1px solid transparent;
-			background-color: var(--color-background);
+			background-color: var(--color-base-100);
 			color: var(--color-black);
 			border-radius: var(--radius-md);
 
 			.dark & {
-				border: 1px solid var(--surface3);
-				background-color: var(--surface2);
+				border: 1px solid var(--color-base-400);
+				background-color: var(--color-base-300);
 				color: var(--color-white);
 			}
 		}
@@ -329,7 +329,7 @@
 
 			border-radius: 1.5rem;
 			padding: 0.5rem 1.25rem;
-			background-color: var(--surface3);
+			background-color: var(--color-base-400);
 			border-width: 0;
 			transition-property: color, background-color;
 			transition-duration: 200ms;
@@ -339,12 +339,12 @@
 			}
 
 			&:hover {
-				background-color: color-mix(in oklab, var(--surface3) 90%, var(--color-black));
-				border-color: color-mix(in oklab, var(--surface3) 90%, var(--color-black));
+				background-color: color-mix(in oklab, var(--color-base-400) 90%, var(--color-black));
+				border-color: color-mix(in oklab, var(--color-base-400) 90%, var(--color-black));
 			}
 
 			.dark &:hover {
-				background-color: color-mix(in oklab, var(--surface3) 90%, var(--color-white));
+				background-color: color-mix(in oklab, var(--color-base-400) 90%, var(--color-white));
 			}
 		}
 
@@ -363,22 +363,22 @@
 		}
 
 		.driver-popover-arrow {
-			border: 5px solid var(--color-background);
+			border: 5px solid var(--color-base-100);
 			.dark & {
-				border: 5px solid var(--surface3);
+				border: 5px solid var(--color-base-400);
 			}
 		}
 
 		.driver-popover-close-btn {
-			color: color-mix(in oklab, var(--color-on-background) 75%, var(--color-white));
+			color: color-mix(in oklab, var(--color-base-content) 75%, var(--color-white));
 			&:hover {
-				color: var(--color-on-background);
+				color: var(--color-base-content);
 			}
 
 			.dark & {
-				color: color-mix(in oklab, var(--color-on-background) 75%, var(--color-black));
+				color: color-mix(in oklab, var(--color-base-content) 75%, var(--color-black));
 				&:hover {
-					color: var(--color-on-background);
+					color: var(--color-base-content);
 				}
 			}
 		}

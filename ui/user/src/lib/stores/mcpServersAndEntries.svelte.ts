@@ -1,12 +1,13 @@
 import { DEFAULT_MCP_CATALOG_ID } from '$lib/constants';
 import {
 	AdminService,
-	ChatService,
+	UserService,
 	type MCPCatalogEntry,
 	type MCPCatalogServer,
 	type MCPServerInstance
 } from '$lib/services';
 import { profile } from '.';
+import errors from './errors.svelte';
 
 interface McpServerAndEntries {
 	entries: MCPCatalogEntry[];
@@ -19,9 +20,11 @@ interface McpServerAndEntries {
 }
 const store = $state<{
 	current: McpServerAndEntries;
-	refreshAll: () => void;
-	refreshUserConfiguredServers: () => void;
-	refreshUserInstances: () => void;
+	refreshAll: () => Promise<void>;
+	refreshEntries: () => Promise<void>;
+	refreshUserConfiguredServers: () => Promise<void>;
+	refreshUserInstances: () => Promise<void>;
+	removeServer: (serverID: string) => void;
 	initialize: (forceRefresh?: boolean) => void;
 	fetchData: (forceRefresh?: boolean) => Promise<void>;
 }>({
@@ -35,8 +38,10 @@ const store = $state<{
 		isInitialized: false
 	},
 	refreshAll,
+	refreshEntries,
 	refreshUserConfiguredServers,
 	refreshUserInstances,
+	removeServer,
 	initialize,
 	fetchData
 });
@@ -45,6 +50,19 @@ function filterOutDuplicateAndDeleted(servers: MCPCatalogServer[]) {
 	return servers.filter(
 		(server, index, self) => index === self.findIndex((t) => t.id === server.id) && !server.deleted
 	);
+}
+
+function setCanConnectAndFilterDeleted(
+	entries: MCPCatalogEntry[],
+	userScopedEntries: MCPCatalogEntry[]
+) {
+	const accessibleEntryIds = new Set(userScopedEntries.map((e) => e.id));
+	return entries
+		.filter((entry) => !entry.deleted)
+		.map((entry) => ({
+			...entry,
+			canConnect: accessibleEntryIds.has(entry.id)
+		}));
 }
 
 async function fetchData(forceRefresh = false) {
@@ -82,37 +100,34 @@ async function fetchData(forceRefresh = false) {
 				AdminService.listMCPCatalogServers(DEFAULT_MCP_CATALOG_ID, { all: true }),
 				AdminService.listAllUserWorkspaceCatalogEntries(),
 				AdminService.listAllUserWorkspaceMCPServers(),
-				ChatService.listSingleOrRemoteMcpServers(),
-				ChatService.listMCPs(),
-				ChatService.listMCPCatalogServers()
+				UserService.listSingleOrRemoteMcpServers(),
+				UserService.listMCPs(),
+				UserService.listMCPCatalogServers()
 			]);
 
 			// Create sets of IDs the admin has access to via ACRs
-			const accessibleEntryIds = new Set(userScopedEntries.map((e) => e.id));
 			const accessibleServerIds = new Set(userScopedServers.map((s) => s.id));
 
-			entries = [...adminEntries, ...workspaceEntries]
-				.filter((entry) => !entry.deleted)
-				.map((entry) => ({
-					...entry,
-					canConnect: accessibleEntryIds.has(entry.id)
-				}));
+			entries = setCanConnectAndFilterDeleted(
+				[...adminEntries, ...workspaceEntries],
+				userScopedEntries
+			);
 			servers = [...adminServers, ...workspaceServers].map((server) => ({
 				...server,
 				canConnect: accessibleServerIds.has(server.id)
 			}));
-			userInstances = await ChatService.listMcpServerInstances();
+			userInstances = await UserService.listMcpServerInstances();
 			userConfiguredServers = filterOutDuplicateAndDeleted([...servers, ...ownConfiguredServers]);
 		} else {
 			const [ownConfiguredServers, entriesResult, serversResult] = await Promise.all([
-				ChatService.listSingleOrRemoteMcpServers(),
-				ChatService.listMCPs(),
-				ChatService.listMCPCatalogServers()
+				UserService.listSingleOrRemoteMcpServers(),
+				UserService.listMCPs(),
+				UserService.listMCPCatalogServers()
 			]);
 
 			entries = entriesResult.filter((entry) => !entry.deleted);
 			servers = serversResult;
-			userInstances = await ChatService.listMcpServerInstances();
+			userInstances = await UserService.listMcpServerInstances();
 			userConfiguredServers = filterOutDuplicateAndDeleted([
 				...serversResult,
 				...ownConfiguredServers
@@ -128,7 +143,7 @@ async function fetchData(forceRefresh = false) {
 			isInitialized: true
 		};
 	} catch (error) {
-		console.error('Failed to fetch mcp server, entries, and user configured servers:', error);
+		errors.append(error);
 		store.current.loading = false;
 	}
 }
@@ -141,8 +156,35 @@ async function initialize(forceRefresh = false) {
 	await fetchData(forceRefresh);
 }
 
+async function refreshEntries() {
+	try {
+		if (profile.current.hasAdminAccess?.()) {
+			const [adminEntries, workspaceEntries, userScopedEntries] = await Promise.all([
+				AdminService.listMCPCatalogEntries(DEFAULT_MCP_CATALOG_ID, { all: true }),
+				AdminService.listAllUserWorkspaceCatalogEntries(),
+				UserService.listMCPs()
+			]);
+			store.current = {
+				...store.current,
+				entries: setCanConnectAndFilterDeleted(
+					[...adminEntries, ...workspaceEntries],
+					userScopedEntries
+				)
+			};
+		} else {
+			const entries = await UserService.listMCPs();
+			store.current = {
+				...store.current,
+				entries: entries.filter((entry) => !entry.deleted)
+			};
+		}
+	} catch (error) {
+		errors.append(error);
+	}
+}
+
 async function refreshUserConfiguredServers() {
-	const ownConfiguredServers = await ChatService.listSingleOrRemoteMcpServers();
+	const ownConfiguredServers = await UserService.listSingleOrRemoteMcpServers();
 	const userConfiguredServers = filterOutDuplicateAndDeleted([
 		...store.current.servers,
 		...ownConfiguredServers
@@ -155,10 +197,23 @@ async function refreshUserConfiguredServers() {
 }
 
 async function refreshUserInstances() {
-	const response = await ChatService.listMcpServerInstances();
+	const response = await UserService.listMcpServerInstances();
 	store.current = {
 		...store.current,
 		userInstances: response
+	};
+}
+
+function removeServer(serverID: string) {
+	store.current = {
+		...store.current,
+		servers: store.current.servers.filter((server) => server.id !== serverID),
+		userConfiguredServers: store.current.userConfiguredServers.filter(
+			(server) => server.id !== serverID
+		),
+		userInstances: store.current.userInstances.filter(
+			(instance) => instance.mcpServerID !== serverID
+		)
 	};
 }
 

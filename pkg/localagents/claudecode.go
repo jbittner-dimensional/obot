@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"sort"
-	"strings"
 
-	"github.com/obot-platform/obot/pkg/devicescan"
 	"github.com/obot-platform/obot/pkg/localagents/assets"
 )
 
@@ -44,27 +42,26 @@ func (c ClaudeCode) Detect(ctx context.Context) DetectionResult {
 		return result
 	}
 
-	home, err := c.resolveHome("")
+	home, err := resolveHome("", c.home)
 	if err != nil {
 		result.Reason = err.Error()
 		return result
 	}
 
-	presence := devicescan.DetectClaudeCodePresence(home)
-	switch {
-	case presence.BinaryPath != "":
+	if binary, err := exec.LookPath("claude"); err == nil && binary != "" {
 		result.State = DetectionPresent
-		result.Reason = "found claude binary at " + presence.BinaryPath
-	case presence.ConfigPath != "":
-		result.State = DetectionPresent
-		result.Reason = "found Claude Code config at " + presence.ConfigPath
-	case presence.InstallPath != "":
-		result.State = DetectionPresent
-		result.Reason = "found Claude Code install at " + presence.InstallPath
-	default:
-		result.Reason = "Claude Code was not detected"
+		result.Reason = "found claude binary at " + binary
+		return result
 	}
 
+	configPath := filepath.Join(home, ".claude")
+	if fi, err := os.Stat(configPath); err == nil && fi.IsDir() {
+		result.State = DetectionPresent
+		result.Reason = "found Claude Code config at " + configPath
+		return result
+	}
+
+	result.Reason = "Claude Code was not detected"
 	return result
 }
 
@@ -72,48 +69,20 @@ func (c ClaudeCode) InstallBootstrap(ctx context.Context, home string) (InstallR
 	if err := ctx.Err(); err != nil {
 		return InstallResult{}, err
 	}
-	home, err := c.resolveHome(home)
+	home, err := resolveHome(home, c.home)
 	if err != nil {
 		return InstallResult{}, err
 	}
 
-	rendered, err := assets.RenderClaudeSkills(assets.ClaudeCodeTemplateData())
+	rendered, err := assets.RenderAgentSkills(assets.ClaudeCodeTemplateData())
 	if err != nil {
 		return InstallResult{}, err
 	}
 
-	skillsRoot := claudeCodeSkillsRoot(home)
-	bySkill := make(map[string][]installFile, len(rendered))
-	for _, asset := range rendered {
-		prefix := asset.SkillName + "/"
-		if !strings.HasPrefix(asset.RelPath, prefix) {
-			return InstallResult{}, fmt.Errorf("bootstrap asset path %s is not under %s", asset.RelPath, asset.SkillName)
-		}
-		rel := strings.TrimPrefix(asset.RelPath, prefix)
-		bySkill[asset.SkillName] = append(bySkill[asset.SkillName], installFile{
-			RelPath: rel,
-			Content: asset.Content,
-			Mode:    0644,
-		})
+	installed, err := installBootstrapAssets(claudeCodeSkillsRoot(home), rendered)
+	if err != nil {
+		return InstallResult{}, err
 	}
-
-	skillNames := make([]string, 0, len(bySkill))
-	for skillName := range bySkill {
-		skillNames = append(skillNames, skillName)
-	}
-	sort.Strings(skillNames)
-
-	installed := make([]string, 0, len(rendered))
-	for _, skillName := range skillNames {
-		target := filepath.Join(skillsRoot, skillName)
-		if err := replaceDir(target, bySkill[skillName]); err != nil {
-			return InstallResult{}, fmt.Errorf("install %s bootstrap skill: %w", skillName, err)
-		}
-		for _, file := range bySkill[skillName] {
-			installed = append(installed, filepath.Join(target, filepath.FromSlash(file.RelPath)))
-		}
-	}
-	sort.Strings(installed)
 
 	return InstallResult{
 		AgentID:     c.ID(),
@@ -127,29 +96,14 @@ func (c ClaudeCode) InstallSkill(ctx context.Context, home string, skill SkillAr
 	if err := ctx.Err(); err != nil {
 		return InstallResult{}, err
 	}
-	home, err := c.resolveHome(home)
+	home, err := resolveHome(home, c.home)
 	if err != nil {
 		return InstallResult{}, err
 	}
-	name, err := skill.installName()
+	name, installed, err := installSkillArchiveToRoot(claudeCodeSkillsRoot(home), skill)
 	if err != nil {
 		return InstallResult{}, err
 	}
-
-	target := filepath.Join(claudeCodeSkillsRoot(home), name)
-	if err := skill.ExtractTo(target); err != nil {
-		return InstallResult{}, fmt.Errorf("install %s skill: %w", name, err)
-	}
-
-	installed := make([]string, 0, len(skill.Files))
-	for _, file := range skill.Files {
-		rel, err := cleanArchiveRelPath(file.RelPath)
-		if err != nil {
-			return InstallResult{}, err
-		}
-		installed = append(installed, filepath.Join(target, filepath.FromSlash(rel)))
-	}
-	sort.Strings(installed)
 
 	return InstallResult{
 		AgentID:     c.ID(),
@@ -157,23 +111,6 @@ func (c ClaudeCode) InstallSkill(ctx context.Context, home string, skill SkillAr
 		Installed:   installed,
 		Message:     fmt.Sprintf("Installed %s for Claude Code", name),
 	}, nil
-}
-
-func (c ClaudeCode) resolveHome(explicit string) (string, error) {
-	if strings.TrimSpace(explicit) != "" {
-		return explicit, nil
-	}
-	if strings.TrimSpace(c.home) != "" {
-		return c.home, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve home directory: %w", err)
-	}
-	if home == "" {
-		return "", fmt.Errorf("home directory is empty")
-	}
-	return home, nil
 }
 
 func claudeCodeSkillsRoot(home string) string {

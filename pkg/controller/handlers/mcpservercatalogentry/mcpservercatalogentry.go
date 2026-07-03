@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/gptscript-ai/go-gptscript"
-	"github.com/gptscript-ai/gptscript/pkg/hash"
 	"github.com/obot-platform/nah/pkg/router"
 	"github.com/obot-platform/obot/apiclient/types"
 	"github.com/obot-platform/obot/logger"
+	"github.com/obot-platform/obot/pkg/controller/handlers/mcpserver"
+	gclient "github.com/obot-platform/obot/pkg/gateway/client"
 	v1 "github.com/obot-platform/obot/pkg/storage/apis/obot.obot.ai/v1"
 	"github.com/obot-platform/obot/pkg/system"
+	"github.com/obot-platform/obot/pkg/utils"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -22,43 +23,79 @@ var log = logger.Package()
 
 // Handler handles operations for MCP server catalog entries
 type Handler struct {
-	gClient *gptscript.GPTScript
+	gatewayClient *gclient.Client
 }
 
-// NewHandler creates a new Handler with the given GPTScript client
-func NewHandler(gClient *gptscript.GPTScript) *Handler {
+// NewHandler creates a new Handler with the given gateway client.
+func NewHandler(gatewayClient *gclient.Client) *Handler {
 	return &Handler{
-		gClient: gClient,
+		gatewayClient: gatewayClient,
 	}
 }
 
 // EnsureUserCount ensures that the user count for an MCP server catalog entry is up to date.
+// For single-user entries, this counts unique users who have an MCPServer created from the entry.
+// For multi-user entries, this sums the user count status from each MCPServer created from the entry.
 func (*Handler) EnsureUserCount(req router.Request, _ router.Response) error {
 	entry := req.Object.(*v1.MCPServerCatalogEntry)
+	userCount, err := userCountForEntry(req, *entry)
+	if err != nil {
+		return err
+	}
 
+	return updateEntryUserCount(req, entry, userCount)
+}
+
+func userCountForEntry(req router.Request, entry v1.MCPServerCatalogEntry) (int, error) {
 	var mcpServers v1.MCPServerList
 	if err := req.List(&mcpServers, &kclient.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("spec.mcpServerCatalogEntryName", entry.Name),
 		Namespace:     system.DefaultNamespace,
 	}); err != nil {
-		return fmt.Errorf("failed to list MCP servers: %w", err)
+		return 0, fmt.Errorf("failed to list MCP servers: %w", err)
 	}
 
+	isSingleUser := entry.Spec.Manifest.ServerUserType.IsSingleUser()
 	uniqueUsers := make(map[string]struct{}, len(mcpServers.Items))
+	userCount := 0
 	for _, server := range mcpServers.Items {
-		// Don't count servers that don't have a user ID, are being deleted, or are part of a composite server.
-		if server.Spec.UserID != "" && server.DeletionTimestamp.IsZero() && server.Spec.CompositeName == "" {
+		if !server.DeletionTimestamp.IsZero() || server.Spec.CompositeName != "" {
+			continue
+		}
+		if isSingleUser && server.Spec.UserID != "" {
 			uniqueUsers[server.Spec.UserID] = struct{}{}
+		} else if !isSingleUser {
+			if server.Status.MCPServerInstanceUserCount != nil {
+				userCount += *server.Status.MCPServerInstanceUserCount
+			}
 		}
 	}
+	if isSingleUser {
+		userCount = len(uniqueUsers)
+	}
 
-	if newUserCount := len(uniqueUsers); entry.Status.UserCount != newUserCount {
+	return userCount, nil
+}
+
+func updateEntryUserCount(req router.Request, entry *v1.MCPServerCatalogEntry, newUserCount int) error {
+	if entry.Status.UserCount != newUserCount {
 		log.Infof("Updated MCP catalog entry user count: entry=%s oldCount=%d newCount=%d", entry.Name, entry.Status.UserCount, newUserCount)
 		entry.Status.UserCount = newUserCount
 		return req.Client.Status().Update(req.Ctx, entry)
 	}
 
 	return nil
+}
+
+// EnsureServerUserType backfills the serverUserType field to "singleUser" for
+// existing catalog entries that were created before the field was introduced.
+func (*Handler) EnsureServerUserType(req router.Request, _ router.Response) error {
+	entry := req.Object.(*v1.MCPServerCatalogEntry)
+	if entry.Spec.Manifest.ServerUserType != "" {
+		return nil
+	}
+	entry.Spec.Manifest.ServerUserType = types.ServerUserTypeSingleUser
+	return kclient.IgnoreNotFound(req.Client.Update(req.Ctx, entry))
 }
 
 func (h *Handler) DeleteEntriesWithoutRuntime(req router.Request, _ router.Response) error {
@@ -74,7 +111,7 @@ func (h *Handler) DeleteEntriesWithoutRuntime(req router.Request, _ router.Respo
 // UpdateManifestHashAndLastUpdated updates the manifest hash and last updated timestamp when configuration changes
 func (*Handler) UpdateManifestHashAndLastUpdated(req router.Request, _ router.Response) error {
 	entry := req.Object.(*v1.MCPServerCatalogEntry)
-	currentHash := hash.Digest(entry.Spec.Manifest)
+	currentHash := utils.Digest(entry.Spec.Manifest)
 	if entry.Status.ManifestHash != currentHash {
 		now := metav1.Now()
 		entry.Status.ManifestHash = currentHash
@@ -88,7 +125,7 @@ func (*Handler) UpdateManifestHashAndLastUpdated(req router.Request, _ router.Re
 
 func (*Handler) UpdateSystemManifestHashAndLastUpdated(req router.Request, _ router.Response) error {
 	entry := req.Object.(*v1.SystemMCPServerCatalogEntry)
-	currentHash := hash.Digest(entry.Spec.Manifest)
+	currentHash := utils.Digest(entry.Spec.Manifest)
 	if entry.Status.ManifestHash != currentHash {
 		now := metav1.Now()
 		entry.Status.ManifestHash = currentHash
@@ -127,11 +164,11 @@ func (*Handler) DetectCompositeDrift(req router.Request, _ router.Response) erro
 				return fmt.Errorf("failed to get multi-user server %s: %w", component.MCPServerID, err)
 			}
 
-			var (
-				snapshotHash = hash.Digest(component.Manifest)
-				currentHash  = hash.Digest(server.Spec.Manifest)
-			)
-			if snapshotHash != currentHash {
+			hasDrifted, err := mcpserver.ConfigurationHasDrifted(server.Spec.Manifest, component.Manifest, false)
+			if err != nil {
+				return fmt.Errorf("failed to detect drift for multi-user server %s: %w", component.MCPServerID, err)
+			}
+			if hasDrifted {
 				drifted = true
 				break
 			}
@@ -147,8 +184,8 @@ func (*Handler) DetectCompositeDrift(req router.Request, _ router.Response) erro
 			}
 
 			var (
-				snapshotHash = hash.Digest(component.Manifest)
-				currentHash  = hash.Digest(componentEntry.Spec.Manifest)
+				snapshotHash = utils.Digest(component.Manifest)
+				currentHash  = utils.Digest(componentEntry.Spec.Manifest)
 			)
 			if snapshotHash != currentHash {
 				drifted = true
@@ -213,13 +250,13 @@ func (h *Handler) CleanupUnusedOAuthCredentials(req router.Request, _ router.Res
 		return nil
 	}
 
-	if err := h.gClient.DeleteCredential(req.Ctx, system.MCPOAuthCredentialName(entry.Name), "oauth"); err != nil {
-		if errors.As(err, &gptscript.ErrNotFound{}) {
-			return nil
-		}
+	deleted, err := h.gatewayClient.DeleteCredential(req.Ctx, system.MCPOAuthCredentialName(entry.Name), "oauth")
+	if err != nil {
 		return fmt.Errorf("failed to delete OAuth credential: %w", err)
 	}
-	log.Infof("Deleted unused static OAuth credential for MCP catalog entry: entry=%s", entry.Name)
+	if deleted {
+		log.Infof("Deleted unused static OAuth credential for MCP catalog entry: entry=%s", entry.Name)
+	}
 
 	return nil
 }
@@ -254,12 +291,12 @@ func (h *Handler) EnsureOAuthCredentialStatus(req router.Request, _ router.Respo
 
 	// Check if credentials exist
 	credName := system.MCPOAuthCredentialName(entry.Name)
-	_, err := h.gClient.RevealCredential(req.Ctx, []string{credName}, "oauth")
+	_, err := h.gatewayClient.RevealCredential(req.Ctx, []string{credName}, "oauth")
 
 	var configured bool
 	if err == nil {
 		configured = true
-	} else if !errors.As(err, &gptscript.ErrNotFound{}) {
+	} else if !errors.As(err, &gclient.CredentialNotFoundError{}) {
 		return fmt.Errorf("failed to check credential status: %w", err)
 	}
 
@@ -284,15 +321,13 @@ func (h *Handler) RemoveOAuthCredentials(req router.Request, _ router.Response) 
 	// Build the credential name for this entry
 	credName := system.MCPOAuthCredentialName(entry.Name)
 
-	// Delete the OAuth credential if it exists
-	if err := h.gClient.DeleteCredential(req.Ctx, credName, "oauth"); err != nil {
-		if errors.As(err, &gptscript.ErrNotFound{}) {
-			// Already deleted or never existed, that's fine
-			return nil
-		}
+	deleted, err := h.gatewayClient.DeleteCredential(req.Ctx, credName, "oauth")
+	if err != nil {
 		return fmt.Errorf("failed to delete OAuth credential: %w", err)
 	}
-	log.Infof("Removed static OAuth credential for deleted MCP catalog entry: entry=%s", entry.Name)
+	if deleted {
+		log.Infof("Removed static OAuth credential for deleted MCP catalog entry: entry=%s", entry.Name)
+	}
 
 	return nil
 }
